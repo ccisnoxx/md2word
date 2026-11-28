@@ -1,0 +1,219 @@
+# 中/英/俄三语数据手册声明式语义词表（仅承载词表，不包含可执行正则）。
+# 由 app/services/renderer/datasheet_semantics.py 严格校验并在编译期统一转义（re.escape）。
+# 仅在 single_column_flow/v1 与 allow_inline_caption_split=True 路径启用扩展词表，
+# legacy_source_layout/v1 保持原固定词表以确保历史 plan_sha256 兼容。
+version: "datasheet-semantics/v1"
+
+languages:
+  zh:
+    # 首页或前部以短条目为主、适合在单栏策略下保留双栏的列表区块标题。
+    feature_list_headings:
+      - 产品特征
+      - 产品特性
+      - 产品特点
+      - 产品主要性能
+      - 产品主要特性
+      - 产品性能特点
+      - 产品关键特性
+      - 产品核心特性
+      - 产品应用
+      - 产品应用领域
+      - 产品应用场景
+      - 产品应用与用途
+      - 产品典型应用
+      - 特征
+      - 特性
+      - 特点
+      - 主要性能
+      - 主要特性
+      - 性能特点
+      - 关键特性
+      - 核心特性
+      - 特点与优势
+      - 应用
+      - 应用领域
+      - 应用场景
+      - 应用与用途
+      - 典型应用
+    # 无编号标题层级推断时优先识别为一级主章节的标题词表。
+    major_chapter_headings:
+      - 特征
+      - 特性
+      - 产品特点
+      - 主要性能
+      - 应用
+      - 应用领域
+      - 应用场景
+      - 概述
+      - 产品概况
+      - 架构框图
+      - 功能框图
+      - 目录
+      - 文档历史
+      - 修订历史
+      - 版本历史
+      - 管脚配置和功能
+      - 管脚配置与功能
+      - 引脚配置和功能
+      - 极限参数
+      - 绝对最大额定值
+      - 推荐工作条件
+      - 技术规格
+      - 电气规格
+      - 电气特性
+      - 时序规格
+      - 典型特征
+      - 特征曲线
+      - 工作原理
+      - 功能说明
+      - 功能与模式
+      - 通信接口
+      - 寄存器
+      - 寄存器映射
+      - 应用信息
+      - 封装及订购信息
+      - 封装信息
+      - 订购信息
+    # 首页型号标题辅助识别关键词。
+    cover_doc_keywords:
+      - 数据手册
+      - 用户使用指南
+      - 使用指南
+      - 规格书
+      - 技术手册
+    # 目录标题词表。
+    toc_titles:
+      - 目录
+    # 图注编号标签。
+    figure_labels:
+      - 图
+    # 表题编号标签。
+    table_labels:
+      - 表
+    # 正文引用句排除关键词，避免将“图 22 给出了……”误判为独立短图注。
+    figure_prose_ref_verbs:
+      - 给出了
+      - 如图
+      - 所示
+      - 见图
+      - 如下
+      - 详见
+      - 请参考
+      - 分别
+      - 比较
+
+  en:
+    feature_list_headings:
+      - key features
+      - key feature
+      - features
+      - feature
+      - highlights
+      - highlight
+      - typical applications
+      - typical application
+      - applications
+      - application
+    major_chapter_headings:
+      - features
+      - feature
+      - applications
+      - application
+      - description
+      - table of contents
+      - revision history
+      - pin configuration
+      - specifications
+      - specification
+      - electrical characteristics
+      - typical characteristics
+      - detailed description
+      - application and implementation
+      - package
+      - ordering information
+    cover_doc_keywords:
+      - datasheet
+      - data sheet
+      - user guide
+      - manual
+    toc_titles:
+      - table of contents
+      - contents
+    figure_labels:
+      - Figure
+      - Fig.
+    table_labels:
+      - Table
+    figure_prose_ref_verbs:
+      - shows
+      - illustrates
+      - depicts
+      - presents
+
+  ru:
+    feature_list_headings:
+      - основные характеристики
+      - ключевые характеристики
+      - характеристики
+      - основные особенности
+      - особенности
+      - область применения
+      - области применения
+      - типовые применения
+      - типовое применение
+      - применение
+      - применения
+    major_chapter_headings:
+      - основные характеристики
+      - характеристики
+      - особенности
+      - применение
+      - область применения
+      - общее описание
+      - описание
+      - функциональная схема
+      - структурная схема
+      - содержание
+      - оглавление
+      - история изменений
+      - назначение выводов
+      - расположение выводов
+      - предельные параметры
+      - предельно допустимые параметры
+      - рекомендуемые условия эксплуатации
+      - электрические характеристики
+      - типовые характеристики
+      - принцип работы
+      - регистры
+      - карта регистров
+      - корпус
+      - информация для заказа
+    cover_doc_keywords:
+      - техническое описание
+      - руководство пользователя
+      - спецификация
+      - справочный листок
+    toc_titles:
+      - содержание
+      - оглавление
+    figure_labels:
+      - Рисунок
+      - Рис.
+    table_labels:
+      - Таблица
+      - Табл.
+    figure_prose_ref_verbs:
+      - показано
+      - показана
+      - показан
+      - показаны
+      - показывает
+      - приведена
+      - приведен
+      - приведён
+      - приведено
+      - приведены
+      - представлена
+      - представлен
+      - иллюстрирует
+      - см.

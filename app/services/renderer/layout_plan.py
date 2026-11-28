@@ -12,20 +12,18 @@ from typing import Literal
 
 from app.services.document_ir.integrity import is_visible_body_block
 from app.services.document_ir.models import DocumentIR, DocumentIRBlock, DocumentIRPage
+from app.services.renderer.datasheet_semantics import (
+    feature_list_heading_regex,
+    is_feature_list_heading_text,
+)
 
 
 LayoutStrategy = Literal["legacy_source_layout/v1", "single_column_flow/v1"]
 LEGACY_LAYOUT_STRATEGY: LayoutStrategy = "legacy_source_layout/v1"
 SINGLE_COLUMN_LAYOUT_STRATEGY: LayoutStrategy = "single_column_flow/v1"
 SUPPORTED_LAYOUT_STRATEGIES = frozenset({LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY})
-# 特征/应用等以短条目列表为主的首页双栏区块标题白名单（仅此类纯文本/列表对称双栏区在单栏策略下保留双栏）。
-FEATURE_LIST_SECTION_HEADING_RE = re.compile(
-    r"^\s*(?:(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[.、\s]+)?"
-    r"(?:产品)?(?:特征|特性|特点|主要性能|主要特性|性能特点|关键特性|核心特性|"
-    r"应用|应用领域|应用场景|应用与用途|典型应用|"
-    r"features?|key\s+features?|highlights?|applications?|typical\s+applications?)\b",
-    re.IGNORECASE,
-)
+# 特征/应用等以短条目列表为主的双栏区块标题正则（由三语 YAML 外置词表确定性编译）。
+FEATURE_LIST_SECTION_HEADING_RE = feature_list_heading_regex()
 _LIST_GLYPH_PREFIX_RE = re.compile(r"^\s*(?:[•■●▪◆○*]|[-–—])\s*")
 
 
@@ -407,7 +405,7 @@ def _is_feature_list_two_col_region(blocks: list[DocumentIRBlock], page_width: f
     if left_count < 2 or right_count < 2:
         return False
     has_feature_heading = any(
-        block.type == "heading" and FEATURE_LIST_SECTION_HEADING_RE.match((block.text or "").strip())
+        block.type == "heading" and is_feature_list_heading_text(block.text or "")
         for block in blocks
     )
     if not has_feature_heading:
@@ -448,7 +446,7 @@ def _build_single_column_regions(body_blocks: list[DocumentIRBlock], page_width:
             bbox = _bbox(block)
             if (bbox is None or block.type != "heading" or bbox[1] < end or bbox[1] >= next_barrier):
                 continue
-            if FEATURE_LIST_SECTION_HEADING_RE.match((block.text or "").strip()):
+            if is_feature_list_heading_text(block.text or ""):
                 continue
             next_block = body_blocks[idx + 1] if idx + 1 < len(body_blocks) else None
             next_is_barrier = next_block is not None and (

@@ -16,8 +16,17 @@ from app.services.document_ir.table_annotations import (
     annotation_items, preserves_annotation_positions, read_table_annotation_source,
 )
 from app.services.document_ir.table_figure import FIGURE_SECTION_ROLE
+from app.services.renderer.datasheet_semantics import (
+    caption_prefix_regex,
+    cover_doc_keyword_regex,
+    figure_prose_ref_regex,
+    is_feature_list_heading_text,
+    is_multilang_toc_title_text,
+    major_chapter_heading_regex,
+    standalone_figure_caption_regex,
+)
 from app.services.renderer.layout_plan import (
-    FEATURE_LIST_SECTION_HEADING_RE, LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY,
+    LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY,
     LayoutPage, LayoutPlan, LayoutRegion, LayoutStrategy,
     build_image_plan, complete_two_column_tails, image_annotations,
     is_exclusive_degraded_block, is_exclusive_page, split_two_col_blocks, text_annotation_style, text_annotations,
@@ -34,14 +43,14 @@ TOC_FORMULA_POLICY_VERSION = "word-renderer-policy/v3"
 TEXT_MODE = Literal["paragraph", "heading", "bullet", "toc_title", "toc", "coalesced", "table_context", "formula"]
 
 _PART_CODE_RE = re.compile(r"\b[A-Z]{2,}[A-Za-z0-9]*\d[A-Za-z0-9\-/]*\b")
-_COVER_DOC_KEYWORD_RE = re.compile(r"(?:数据手册|用户使用指南|使用指南|规格书|技术手册|datasheet|user\s+guide|manual)", re.IGNORECASE)
+_COVER_DOC_KEYWORD_RE = cover_doc_keyword_regex()
 _SECTION_NUMBER_PREFIX_RE = re.compile(
     r"^\s*(?:\d+(?:\.\d+)+(?:\s+(?!(?:[kMG]?Hz|[mμu]?[VAW]|bits?|位)\b)|[.、])|\d+[.、]\s*|"
     r"\d{1,2}\s+(?:features?|applications?|description|specifications?|pin|package|overview|introduction)\b|"
     r"第[一二三四五六七八九十\d]+[章节部分]|[一二三四五六七八九十]+、|chapter\s+\d+|section\s+\d+)",
     re.IGNORECASE,
 )
-_CAPTION_PREFIX_RE = re.compile(r"^\s*(?:图|表|figure|table)\s*\d", re.IGNORECASE)
+_CAPTION_PREFIX_RE = caption_prefix_regex()
 _CHINESE_LEVEL1_RE = re.compile(r"^\s*(?:第[一二三四五六七八九十百千\d]+章|[一二三四五六七八九十]+、)")
 _CHINESE_LEVEL2_RE = re.compile(r"^\s*[（(][一二三四五六七八九十]+[)）]")
 _ARABIC_DUNHAO_RE = re.compile(r"^\s*\d+、")
@@ -49,25 +58,10 @@ _ARABIC_DUNHAO_RE = re.compile(r"^\s*\d+、")
 _ENUM_VALUE_HEADING_RE = re.compile(
     r"^\s*(?:\$?\s*(?:0x[0-9A-Fa-f]+|[01]+|\d+)\s*\$?\s*(?:[-–—=:]|：)\s*\S|\$\s*\d+\s*=\s*\$\s*\S)"
 )
-# 独立段落形态的短图注（如 MinerU 在图与图注间夹有“说明：”而拆出的“图 46 数据直读”），套用居中图注样式。
-_STANDALONE_FIGURE_CAPTION_RE = re.compile(
-    r"^\s*(?:图\s*\d+(?:[\u4e00-\u9fff]|\s|$|[:：.\-—（(])|Figure\s+\d+(?:\s|$|[:：.\-—(]))",
-    re.IGNORECASE,
-)
-_FIGURE_PROSE_REF_RE = re.compile(
-    r"(?:给出了|如图|所示|见图|如下|详见|请参考|分别|比较|shows\b|illustrates\b|depicts\b)",
-    re.IGNORECASE,
-)
-_MAJOR_CHAPTER_TITLE_RE = re.compile(
-    r"^\s*(?:特征|特性|产品特点|主要性能|应用|应用领域|应用场景|概述|产品概况|架构框图|功能框图|目录|"
-    r"文档历史|修订历史|版本历史|管脚配置和功能|管脚配置与功能|引脚配置和功能|极限参数|绝对最大额定值|"
-    r"推荐工作条件|技术规格|电气规格|电气特性|时序规格|典型特征|特征曲线|工作原理|功能说明|功能与模式|"
-    r"通信接口|寄存器|寄存器映射|应用信息|封装及订购信息|封装信息|订购信息|"
-    r"features?|applications?|description|table of contents|revision history|pin configuration|"
-    r"specifications?|electrical characteristics|typical characteristics|detailed description|"
-    r"application and implementation|package|ordering information)\b",
-    re.IGNORECASE,
-)
+# 独立段落形态的短图注与正文引用排除（由三语 YAML 外置词表确定性编译，仅在 single_column_flow/v1 生效）。
+_STANDALONE_FIGURE_CAPTION_RE = standalone_figure_caption_regex()
+_FIGURE_PROSE_REF_RE = figure_prose_ref_regex()
+_MAJOR_CHAPTER_TITLE_RE = major_chapter_heading_regex()
 
 
 def detect_cover_style_blocks(document_ir: DocumentIR) -> dict[str, Literal["part_number", "category"]]:
@@ -90,8 +84,8 @@ def detect_cover_style_blocks(document_ir: DocumentIR) -> dict[str, Literal["par
         if block.type != "heading":
             continue
         text = (block.text or "").strip()
-        if (not text or len(text) > 90 or is_toc_title_text(text)
-                or FEATURE_LIST_SECTION_HEADING_RE.match(text)
+        if (not text or len(text) > 90 or is_multilang_toc_title_text(text)
+                or is_feature_list_heading_text(text)
                 or _SECTION_NUMBER_PREFIX_RE.match(text)
                 or _CAPTION_PREFIX_RE.match(text)):
             continue
@@ -105,8 +99,8 @@ def detect_cover_style_blocks(document_ir: DocumentIR) -> dict[str, Literal["par
         nxt = page0[part_index + 1]
         text = (nxt.text or "").strip()
         if (nxt.type in {"heading", "paragraph"} and text and "\n" not in text and len(text) <= 48
-                and not is_list_item_text(text) and not is_toc_title_text(text)
-                and not FEATURE_LIST_SECTION_HEADING_RE.match(text)
+                and not is_list_item_text(text) and not is_multilang_toc_title_text(text)
+                and not is_feature_list_heading_text(text)
                 and not _SECTION_NUMBER_PREFIX_RE.match(text)
                 and not _CAPTION_PREFIX_RE.match(text)
                 and not text.endswith(("。", ".", "：", ":", "；", ";"))
@@ -128,7 +122,7 @@ def non_outline_heading_block_ids(
         if block.type != "heading" or not is_visible_body_block(block) or block.id in result:
             continue
         text = (block.text or "").strip()
-        if is_toc_title_text(text):
+        if is_multilang_toc_title_text(text):
             result[block.id] = "toc_title"
         elif _ENUM_VALUE_HEADING_RE.match(text):
             result[block.id] = "demoted_body"
@@ -504,12 +498,14 @@ def read_render_plan(value: Any) -> RenderPlan | RenderPlanV2:
 
 
 def select_text_policy(text: str, *, list_item: bool = False, allow_heading_inference: bool = True,
-                       allow_toc: bool = True) -> TextPolicy:
+                       allow_toc: bool = True, single_column: bool = False) -> TextPolicy:
     """保留原自动文字分派优先级，writer 只执行这里选定的策略。
 
     ``allow_toc=False`` 用于目录区域外：跳过目录标题/目录项分支，原文按列表项或正文输出。
+    ``single_column=True`` 启用三语外置目录标题词表，历史双栏策略保持原词表兼容。
     """
-    if allow_toc and is_toc_title_text(text):
+    toc_matcher = is_multilang_toc_title_text if single_column else is_toc_title_text
+    if allow_toc and toc_matcher(text):
         return TextPolicy(mode="toc_title", style_group="toc_title")
     parsed = parse_toc_entry_text(text) if allow_toc else None
     if parsed is not None:
@@ -526,7 +522,7 @@ def select_text_policy(text: str, *, list_item: bool = False, allow_heading_infe
 TOC_TEXT_MODES = frozenset({"toc_title", "toc", "coalesced", "toc_formula", "toc_formula_first"})
 
 
-def toc_region_block_ids(document_ir: DocumentIR, operations: list[Any]) -> frozenset[str]:
+def toc_region_block_ids(document_ir: DocumentIR, operations: list[Any], *, single_column: bool = False) -> frozenset[str]:
     """按写入顺序确定全文唯一的目录区域，目录类文本策略只允许出现在区域内。
 
     区域从首个含目录标题或目录项的正文块开始，到其后首个非目录正文标题为止（该标题不入区）。
@@ -535,6 +531,7 @@ def toc_region_block_ids(document_ir: DocumentIR, operations: list[Any]) -> froz
     """
     blocks = {block.id: block for block in document_ir.blocks}
     infer_headings = document_ir.schema_version == "document-ir/v1"
+    toc_matcher = is_multilang_toc_title_text if single_column else is_toc_title_text
     region: set[str] = set()
     inside = False
     for operation in operations:
@@ -549,9 +546,9 @@ def toc_region_block_ids(document_ir: DocumentIR, operations: list[Any]) -> froz
             texts = [block.text or ""]
         else:
             continue
-        tocish = any(is_toc_title_text(text) or parse_toc_entry_text(text) is not None for text in texts)
+        tocish = any(toc_matcher(text) or parse_toc_entry_text(text) is not None for text in texts)
         if inside and not tocish and (block.type == "heading" or block.type == "paragraph" and select_text_policy(
-                texts[0], allow_heading_inference=infer_headings).mode == "heading"):
+                texts[0], allow_heading_inference=infer_headings, single_column=single_column).mode == "heading"):
             break
         if tocish:
             inside = True
@@ -805,7 +802,7 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
                     "annotation_count": len(decision.annotation_styles)}
                 decision.reason_codes = list(first.reason_codes)
     representative = None
-    toc_region = toc_region_block_ids(document_ir, operations)
+    toc_region = toc_region_block_ids(document_ir, operations, single_column=single_column)
     non_outline_headings = non_outline_heading_block_ids(document_ir) if single_column else {}
     inferred_heading_levels = infer_document_heading_levels(document_ir, non_outline_headings) if single_column else {}
     in_feature_list_section = False
@@ -836,7 +833,7 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
             level = inferred_heading_levels.get(block.id, max(1, min(block.level or 1, 3)))
             policies = [TextPolicy(mode="heading", style_group=f"heading{level}", heading_level=level)]
             in_feature_list_section = bool(
-                single_column and FEATURE_LIST_SECTION_HEADING_RE.match((block.text or "").strip())
+                single_column and is_feature_list_heading_text(block.text or "")
             )
         elif block.type == "formula":
             policies = [TextPolicy(mode="formula", style_group="normal")]
@@ -849,7 +846,7 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
             else:
                 texts = block.list_items or [] if block.type == "list" else [block.text or ""]
                 policies = [select_text_policy(text, list_item=block.type == "list", allow_heading_inference=document_ir.schema_version == "document-ir/v1",
-                                              allow_toc=block.id in toc_region) for text in texts]
+                                              allow_toc=block.id in toc_region, single_column=single_column) for text in texts]
                 # 特征/应用区块内丢失项目符号的短独立条目统一按无序列表缩进，避免套用正文首行两汉字缩进。
                 if (single_column and in_feature_list_section and block.type == "paragraph"
                         and len(policies) == 1 and policies[0].mode == "paragraph"):
@@ -861,7 +858,7 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
                         and len(policies) == 1 and policies[0].mode == "paragraph"
                         and block.metadata.get("annotation_role") != "table_context"):
                     raw_text = (texts[0] or "").strip()
-                    if (raw_text and "\n" not in raw_text and len(raw_text) <= 60
+                    if (raw_text and "\n" not in raw_text and len(raw_text) <= 72
                             and not raw_text.endswith(("。", "."))
                             and _STANDALONE_FIGURE_CAPTION_RE.match(raw_text)
                             and not _FIGURE_PROSE_REF_RE.search(raw_text)):
