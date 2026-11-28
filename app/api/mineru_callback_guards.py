@@ -18,6 +18,8 @@ def verify_mineru_callback_identity(request: Request, runtime: AppRuntime) -> No
 
 
 def verify_mineru_callback_request(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="回调 payload 必须是 JSON 对象")
     normalized = normalize_mineru_callback_payload(payload)
     if not normalized.get("batch_id") and not normalized.get("data_id"):
         raise HTTPException(status_code=400, detail="回调 payload 缺少 batch_id/data_id")
@@ -35,9 +37,12 @@ def verify_mineru_callback_result_url(payload: dict, runtime: AppRuntime) -> Non
 
 
 def normalize_mineru_callback_payload(payload: dict) -> dict:
+    """归一化回调载荷；存在签名 content 时，业务字段仅来自 content 且拒绝外层冲突。"""
+
     content_raw = payload.get("content")
+    has_signed_content = content_raw is not None
     content_dict = _parse_mineru_callback_content(content_raw)
-    if content_dict is None and isinstance(payload.get("data"), dict):
+    if not has_signed_content and isinstance(payload.get("data"), dict):
         content_dict = payload.get("data")
 
     normalized = dict(payload)
@@ -51,20 +56,56 @@ def normalize_mineru_callback_payload(payload: dict) -> dict:
         if isinstance(first, dict):
             matched_item = first
 
-    batch_id = payload.get("batch_id") or content_dict.get("batch_id")
-    data_id = payload.get("data_id") or content_dict.get("data_id")
-    state = payload.get("state") or content_dict.get("state")
-    full_zip_url = payload.get("full_zip_url") or content_dict.get("full_zip_url")
+    signed_batch_id = content_dict.get("batch_id")
+    signed_data_id = content_dict.get("data_id")
+    signed_state = content_dict.get("state")
+    signed_full_zip_url = content_dict.get("full_zip_url")
 
     if matched_item is not None:
-        data_id = data_id or matched_item.get("data_id")
-        state = state or matched_item.get("state")
-        full_zip_url = (
-            full_zip_url
+        signed_data_id = signed_data_id or matched_item.get("data_id")
+        signed_state = signed_state or matched_item.get("state")
+        signed_full_zip_url = (
+            signed_full_zip_url
             or matched_item.get("full_zip_url")
             or matched_item.get("full_zip_oss_url")
             or matched_item.get("result_zip_url")
         )
+
+    if has_signed_content:
+        if "data" in payload and payload["data"] is not None and payload["data"] != content_dict:
+            raise HTTPException(status_code=400, detail="回调外层字段 data 与签名 content 不一致")
+        # 签名只覆盖 content；外层携带的业务字段不得覆盖或补造签名内容。
+        for field, signed_value, case_insensitive in (
+            ("batch_id", signed_batch_id, False),
+            ("data_id", signed_data_id, False),
+            ("state", signed_state, True),
+            ("full_zip_url", signed_full_zip_url, False),
+        ):
+            _assert_outer_field_matches_signed(
+                payload,
+                field=field,
+                signed_value=signed_value,
+                case_insensitive=case_insensitive,
+            )
+        if (
+            "uid" in payload
+            and payload["uid"] is not None
+            and content_dict.get("uid") is not None
+            and str(payload["uid"]).strip() != str(content_dict["uid"]).strip()
+        ):
+            raise HTTPException(status_code=400, detail="回调外层字段 uid 与签名 content 不一致")
+
+        batch_id = signed_batch_id
+        data_id = signed_data_id
+        state = signed_state
+        full_zip_url = signed_full_zip_url
+        for field in ("batch_id", "data_id", "state", "full_zip_url"):
+            normalized.pop(field, None)
+    else:
+        batch_id = payload.get("batch_id") or signed_batch_id
+        data_id = payload.get("data_id") or signed_data_id
+        state = payload.get("state") or signed_state
+        full_zip_url = payload.get("full_zip_url") or signed_full_zip_url
 
     normalized["data"] = content_dict
     if batch_id is not None:
@@ -76,6 +117,26 @@ def normalize_mineru_callback_payload(payload: dict) -> dict:
     if full_zip_url is not None:
         normalized["full_zip_url"] = full_zip_url
     return normalized
+
+
+def _assert_outer_field_matches_signed(
+    payload: dict,
+    *,
+    field: str,
+    signed_value: object,
+    case_insensitive: bool,
+) -> None:
+    if field not in payload or payload[field] is None:
+        return
+    if signed_value is None:
+        raise HTTPException(status_code=400, detail=f"回调外层字段 {field} 未出现在签名 content 中")
+    outer_text = str(payload[field]).strip()
+    signed_text = str(signed_value).strip()
+    if case_insensitive:
+        outer_text = outer_text.lower()
+        signed_text = signed_text.lower()
+    if outer_text != signed_text:
+        raise HTTPException(status_code=400, detail=f"回调外层字段 {field} 与签名 content 不一致")
 
 
 def verify_mineru_callback_checksum_for_job(payload: dict, job, runtime: AppRuntime) -> None:

@@ -412,13 +412,16 @@ class FileUploadService:
         file_type: DocumentFileType,
         filename: str,
         mime_type: str,
-        content: bytes,
+        content: bytes | None = None,
+        source_path: Path | None = None,
         metadata: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
         object_version: str | None = None,
     ) -> DocumentFileRecord:
-        """登记 Worker 产物；预览先登记候选，独立证据支持受控 object_version。"""
+        """登记 Worker 产物；支持内存字节或本地文件流式写入，避免大包整文件进内存。"""
 
+        if (content is None) == (source_path is None):
+            raise ValueError("content 与 source_path 必须且只能提供一个。")
         file_id = f"file_{uuid4().hex[:12]}"
         provider = self._storage_provider()
         bucket = self._bucket_for(provider)
@@ -435,7 +438,12 @@ class FileUploadService:
             object_version=object_version,
         )
         now = utc_now()
-        checksum_sha256 = f"sha256:{hashlib.sha256(content).hexdigest()}"
+        if source_path is not None:
+            size_bytes, checksum_sha256 = _hash_and_size_file(source_path)
+        else:
+            assert content is not None
+            size_bytes = len(content)
+            checksum_sha256 = f"sha256:{hashlib.sha256(content).hexdigest()}"
         record = DocumentFileRecord(
             id=file_id,
             tenant_id=tenant_id,
@@ -447,7 +455,7 @@ class FileUploadService:
             object_key=object_key,
             original_filename=Path(filename).name,
             mime_type=mime_type,
-            size_bytes=len(content),
+            size_bytes=size_bytes,
             checksum_sha256=checksum_sha256,
             status="pending_upload" if preview else "uploaded",
             expires_at=expires_at or now + timedelta(days=self.retention_days_resolver(file_type)),
@@ -460,7 +468,11 @@ class FileUploadService:
             if preview:
                 # 插入失败时尚无对象；对象或确认失败时保留 metadata 与独立 key 供恢复/清理。
                 self.repository.create_document_file(record)
-            etag = self._write_object(record, content)
+            if source_path is not None:
+                etag = self._write_object_from_path(record, source_path, checksum=checksum_sha256)
+            else:
+                assert content is not None
+                etag = self._write_object(record, content)
             if preview:
                 return self.repository.update_document_file(record.id, status="uploaded", etag=etag, updated_at=utc_now())
             stored = record.model_copy(update={"etag": etag, "updated_at": utc_now()})
@@ -934,6 +946,59 @@ class FileUploadService:
             temporary.unlink(missing_ok=True)
         return checksum
 
+    def _write_object_from_path(
+        self,
+        record: DocumentFileRecord,
+        source_path: Path,
+        *,
+        checksum: str,
+    ) -> str | None:
+        """按分块流式写入本地文件对象，保持创建后永不覆盖与同内容幂等复用。"""
+        current = self.repository.get_document_file(record.id)
+        if current is not None and (current.status in {"expired", "deleted"} or current.deletion_claim is not None
+                or current.expires_at is not None and current.expires_at <= utc_now()):
+            raise ApplicationError("conflict", "文件生命周期已失效，不能写入对象。")
+        if record.storage_provider == "s3":
+            try:
+                with source_path.open("rb") as handle:
+                    response = self._s3_client().put_object(
+                        Bucket=record.bucket,
+                        Key=record.object_key,
+                        Body=handle,
+                        ContentType=record.mime_type,
+                        IfNoneMatch="*",
+                    )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") not in {"PreconditionFailed", "412"}:
+                    raise
+                existing_body = self._s3_client().get_object(Bucket=record.bucket, Key=record.object_key)["Body"]
+                try:
+                    if not _stream_equals_file(existing_body, source_path):
+                        raise ApplicationError("conflict", "既有对象内容不同，不能覆盖。") from None
+                finally:
+                    close = getattr(existing_body, "close", None)
+                    if callable(close):
+                        close()
+                return current.etag if current is not None else record.etag
+            etag = response.get("ETag") if isinstance(response, dict) else None
+            return str(etag).strip('"') if etag else None
+        target_path = self.resolve_file_object_path(record)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=target_path.name + ".", suffix=".tmp", dir=target_path.parent)
+        temporary = Path(temporary_name)
+        try:
+            with source_path.open("rb") as src, os.fdopen(descriptor, "wb") as dst:
+                while chunk := src.read(_STREAM_CHUNK_BYTES):
+                    dst.write(chunk)
+            try:
+                os.link(temporary, target_path)
+            except FileExistsError:
+                if not _files_equal(target_path, source_path):
+                    raise ApplicationError("conflict", "既有对象内容不同，不能覆盖。") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+        return checksum
+
     def _local_object_root(self) -> Path:
         if self.settings.jobs_artifact_storage_backend == "local_object":
             return self.settings.jobs_artifact_object_store_dir
@@ -962,6 +1027,53 @@ class FileUploadService:
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
+
+
+_STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+def _hash_and_size_file(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size_bytes = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(_STREAM_CHUNK_BYTES):
+            size_bytes += len(chunk)
+            digest.update(chunk)
+    return size_bytes, f"sha256:{digest.hexdigest()}"
+
+
+def _files_equal(first: Path, second: Path) -> bool:
+    if first.stat().st_size != second.stat().st_size:
+        return False
+    with first.open("rb") as left, second.open("rb") as right:
+        while True:
+            left_chunk = left.read(_STREAM_CHUNK_BYTES)
+            right_chunk = right.read(_STREAM_CHUNK_BYTES)
+            if left_chunk != right_chunk:
+                return False
+            if not left_chunk:
+                return True
+
+
+def _stream_equals_file(stream: Any, path: Path) -> bool:
+    with path.open("rb") as handle:
+        while expected := handle.read(_STREAM_CHUNK_BYTES):
+            actual = _read_exact(stream, len(expected))
+            if actual != expected:
+                return False
+        return not stream.read(1)
+
+
+def _read_exact(stream: Any, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _safe_object_filename(filename: str) -> str:

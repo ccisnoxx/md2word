@@ -88,8 +88,12 @@ class MinerUDownloadBoundaryTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.root = Path(self.temp_dir.name)
-        # 防止测试读取开发机 netrc；代理和 CA 合并仍走 Requests 的真实入口。
-        self.environment = patch.dict(os.environ, {"NETRC": str(self.root / "absent.netrc")}, clear=True)
+        # 防止测试读取开发机 netrc 与代理变量，同时保留 PATH 供 pdfinfo 校验真实上传 PDF。
+        self.environment = patch.dict(
+            os.environ,
+            {"NETRC": str(self.root / "absent.netrc"), "PATH": os.environ.get("PATH", "")},
+            clear=True,
+        )
         self.environment.start()
         self.addCleanup(self.environment.stop)
         self.log_text = io.StringIO()

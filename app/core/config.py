@@ -145,6 +145,7 @@ class Settings(BaseSettings):
     mineru_poll_interval_seconds: int = Field(default=10, ge=5, le=300)
     mineru_uid: str = ""
     mineru_result_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn"
+    mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
     openai_base_url: str = ""
     openai_api_key: str = ""

@@ -549,6 +549,8 @@ class MinerUExecution:
             return updated or self.job_repository.get_document_job(job.id) or latest
         raw_zip_path = temp_dir / "mineru_raw_result.zip"
         client.download_result_zip(full_zip_url, raw_zip_path)
+        if raw_zip_path.stat().st_size > self.settings.mineru_result_max_bytes:
+            raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.settings.mineru_result_max_bytes} bytes")
         latest, can_continue = self._refresh_mineru_parse_attempt(job, trace_id=trace_id)
         if not can_continue:
             return latest
@@ -575,7 +577,7 @@ class MinerUExecution:
             file_type="mineru_raw_result",
             filename="mineru_raw_result.zip",
             mime_type="application/zip",
-            content=raw_zip_path.read_bytes(),
+            source_path=raw_zip_path,
             metadata=metadata,
         )
         parsed = self.job_repository.update_document_job_if_current(
@@ -690,4 +692,5 @@ class MinerUExecution:
             result_host_allowlist=self.settings.allowed_mineru_result_hosts,
             model_version=self.settings.mineru_model_version,
             user_token=config.uid or "",
+            max_result_bytes=self.settings.mineru_result_max_bytes,
         )

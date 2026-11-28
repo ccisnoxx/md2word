@@ -19,6 +19,18 @@ class MinerUError(RuntimeError):
     pass
 
 
+DEFAULT_MAX_RESULT_BYTES = 256 * 1024 * 1024
+
+
+def _parse_content_length(raw_value: str | None) -> int | None:
+    if raw_value is None:
+        return None
+    text = raw_value.strip()
+    if not text or not text.isdigit():
+        return None
+    return int(text)
+
+
 class _MinerUResultSession(requests.Session):
     """在真实发送边界约束首跳和 Requests 自动生成的每次跳转。"""
 
@@ -43,12 +55,16 @@ class MinerUClient:
         result_host_allowlist: Sequence[str],
         model_version: str = "vlm",
         user_token: str = "",
+        max_result_bytes: int = DEFAULT_MAX_RESULT_BYTES,
     ) -> None:
         if not api_token:
             raise ValueError("api_token 不能为空")
+        if type(max_result_bytes) is not int or max_result_bytes <= 0:
+            raise ValueError("max_result_bytes 必须为正整数")
         self.api_token = api_token
         self.result_host_allowlist = tuple(result_host_allowlist)
         self.model_version = model_version
+        self.max_result_bytes = max_result_bytes
         self.logger = logging.getLogger("system")
         self.session = requests.Session()
         self.session.headers.update(
@@ -142,11 +158,25 @@ class MinerUClient:
                 response = session.get(result_url, stream=True, timeout=300)
                 if response.status_code != 200:
                     raise MinerUError(f"下载结果 zip 失败: HTTP {response.status_code}")
+                declared_length = _parse_content_length(response.headers.get("Content-Length"))
+                if declared_length is not None and declared_length > self.max_result_bytes:
+                    raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.max_result_bytes} bytes")
                 output_path.parent.mkdir(parents=True, exist_ok=True)
+                downloaded_bytes = 0
+                exceeded = False
+                chunk_size = min(1024 * 1024, self.max_result_bytes + 1)
                 with output_path.open("wb") as handle:
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        if chunk:
-                            handle.write(chunk)
+                    for chunk in response.iter_content(chunk_size=chunk_size):
+                        if not chunk:
+                            continue
+                        if downloaded_bytes + len(chunk) > self.max_result_bytes:
+                            exceeded = True
+                            break
+                        handle.write(chunk)
+                        downloaded_bytes += len(chunk)
+                if exceeded:
+                    output_path.unlink(missing_ok=True)
+                    raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.max_result_bytes} bytes")
         except requests.RequestException as exc:
             if exc.response is not None:
                 exc.response.close()

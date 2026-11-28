@@ -112,7 +112,10 @@ Current dominant convention for new application code is `ApiError`, but `HTTPExc
 
 ### 5. 正常、基线与拒绝案例
 
-- 正常：名单内源站经相对 Location 或名单内 CDN HTTPS 跳转，最终 200 字节完整写入。
+- 正常：名单内源站经相对 Location 或名单内 CDN HTTPS 跳转，最终 200 字节完整写入；结果 ZIP 大小受 `Settings.mineru_result_max_bytes`（默认 256 MiB）硬上限约束，在 `Content-Length` 预检与流式分块下载双边界强制中止并清理半成品，Worker 经 `source_path` 流式登记，不整包 `read_bytes()` 进内存。
+- 回调验签与字段绑定：`app/api/mineru_callback_guards.py` 在存在签名 `content` 时严格从已验签的 `content` 提取 `batch_id`/`data_id`/`state`/`full_zip_url`/`data`/`uid`，并拒绝外层与签名载荷冲突或夹带的未签名字段（HTTP 400）。
+- PDF 页数读取：`app/domains/files/validation.py::read_pdf_page_count` 改由 Poppler `pdfinfo` 读取真实页数，不再依赖 `/Type /Page` 正则扫描；损坏/加密/0 页 PDF 按 HTTP 400 `invalid_request` 失败关闭，`pdfinfo` 不可用时返回 HTTP 503 `service_unavailable`。
+- 定向验证：`tests.test_input_resource_boundaries`。
 - 基线：无跳转结果仍按原分块方式下载，状态/CAS/checksum/ZIP 校验不变。
 - 拒绝：合法首跳返回名单外 Location，先前合法请求可以发生，但违规目标收到零次请求，文件和状态不能伪装成功。
 
