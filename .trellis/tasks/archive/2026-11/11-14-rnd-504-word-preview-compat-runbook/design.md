@@ -14,4 +14,4 @@
 
 在 `docs/runbooks/backend.md` 增补 Word 预览小节。以 `app/core/config.py:76`、`app/services/preview/sandbox_adapter.py:38` 和任务快照构造为准，说明默认关闭且可选、页图默认关闭，启用时需核对 launcher、profile、哈希和沙箱能力。运行诊断以当前 run、attempt 与已选 DOCX 凭据为依据，区分明确的过期或缺失与未知存储错误。说明未确认的产物保持不可下载、历史请求与新请求的处理差别，以及已签发 S3 URL 的有效期边界。
 
-通过现有[页映射合同](../../../docs/contracts/pdf-ir-word-page-mapping-contract.md#b1-回退待验证)引用 B1 待验证条件。file、SQLite 和 S3 替身仅用于验证本任务的离线行为，真实沙箱、对象存储、InnoDB 和 B1 恢复资格仍需相应环境证据。
+通过现有[页映射合同](../../../../../docs/contracts/pdf-ir-word-page-mapping-contract.md#b1-回退待验证)引用 B1 待验证条件。file、SQLite 和 S3 替身仅用于验证本任务的离线行为，真实沙箱、对象存储、InnoDB 和 B1 恢复资格仍需相应环境证据。
