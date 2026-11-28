@@ -33,7 +33,7 @@ TABLE_SOURCE_POINTER = "/1"
 
 class ReviewableTableStructureFallbackTests(unittest.TestCase):
     @contextmanager
-    def _direct_job(self, html, *, reference=None, rasterizer=None, preview=False):
+    def _direct_job(self, html, *, reference=None, rasterizer=None, preview=False, layout_strategy=None):
         blocks = [
             {"type": "text", "text": "Body before table.", "page_idx": 0,
              "bbox": [50, 70, 760, 120], "column_hint": "wide"},
@@ -57,6 +57,8 @@ class ReviewableTableStructureFallbackTests(unittest.TestCase):
                 auth_internal_users_json=fixtures.build_auth_users_json(),
                 document_jobs_worker_backend="eager",
             )
+            if layout_strategy is not None:
+                runtime.settings.default_render_layout_strategy = layout_strategy
             execution = runtime.document_job_execution_service
             execution.fake_mineru_client.result_zip_bytes = package.getvalue()
             execution.document_ir_service.page_rasterizer = rasterizer
@@ -137,15 +139,20 @@ class ReviewableTableStructureFallbackTests(unittest.TestCase):
         self.assertFalse(word.inline_shapes)
 
     def test_illegal_merge_preserves_the_verified_reference_and_downloads(self):
+        # 该回归测试验证旧策略下非法合并表格回退到参考图的契约。
         reference = make_png("blue")
-        with self._direct_job(ILLEGAL_MERGE, reference=reference, preview=True) as context:
+        with self._direct_job(
+            ILLEGAL_MERGE, reference=reference, preview=True, layout_strategy="legacy_source_layout/v1",
+        ) as context:
             content = self._download_warning(*context, reason="invalid_table_merge", preserved_as="reference_image")
         word = self._assert_image_preserved(content, reference)
         self.assertTrue(any(paragraph.text == "Body before table." for paragraph in word.paragraphs))
 
     @unittest.skipUnless(shutil.which("pdftoppm"), "整页回退验证需要 Poppler pdftoppm")
     def test_empty_table_without_crop_preserves_the_single_pdf_page_and_downloads(self):
-        with self._direct_job("", rasterizer=PopplerPdfPageRasterizer(), preview=True) as context:
+        # 该回归测试验证旧策略回退时的整页栅格保留行为。
+        with self._direct_job("", rasterizer=PopplerPdfPageRasterizer(), preview=True,
+                              layout_strategy="legacy_source_layout/v1") as context:
             runtime, _, _, _, job = context
             content = self._download_warning(*context, reason="empty_table_html", preserved_as="pdf_page")
             raster, = [file for file in runtime.document_file_repository.list_document_files()
@@ -155,7 +162,8 @@ class ReviewableTableStructureFallbackTests(unittest.TestCase):
         self._assert_image_preserved(content, page_bytes)
 
     def test_empty_table_without_reliable_fallback_fails_with_page_location(self):
-        with self._direct_job("") as context:
+        # 该回归测试验证旧策略在无源图且无整页栅格能力时失败关闭。
+        with self._direct_job("", layout_strategy="legacy_source_layout/v1") as context:
             job = context[-1]
             self._assert_no_downloadable_result(*context)
             self.assertEqual(job["error_code"], "document_ir_failed")
@@ -171,7 +179,10 @@ class ReviewableTableStructureFallbackTests(unittest.TestCase):
             return make_png("red") if record.metadata.get("asset_role") == TABLE_REFERENCE_ROLE else content
 
         with patch.object(FileUploadService, "read_file_content", read_changed_reference):
-            with self._direct_job(ILLEGAL_MERGE, reference=make_png("blue"), rasterizer=PopplerPdfPageRasterizer()) as context:
+            with self._direct_job(
+                ILLEGAL_MERGE, reference=make_png("blue"), rasterizer=PopplerPdfPageRasterizer(),
+                layout_strategy="legacy_source_layout/v1",
+            ) as context:
                 self._assert_no_downloadable_result(*context)
                 self.assertIn("table_placeholder_integrity_failed", context[-1]["error_message"])
 

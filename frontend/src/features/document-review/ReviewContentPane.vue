@@ -223,7 +223,11 @@
                   <el-tag size="small" effect="plain">
                     {{ tableItem.source_grid.rows }} 行 × {{ tableItem.source_grid.columns }} 列
                   </el-tag>
-                  <el-tag size="small" type="info" effect="plain">
+                  <el-tag
+                    size="small"
+                    :type="tableItem.render_state === 'missing_notice' ? 'danger' : 'info'"
+                    effect="plain"
+                  >
                     {{ tableRenderStateText[tableItem.render_state] || tableItem.render_state }}
                   </el-tag>
                   <el-tag
@@ -235,6 +239,9 @@
                   </el-tag>
                 </div>
               </div>
+              <p v-if="tableItem.render_state === 'missing_notice'" class="missing-notice-banner">
+                该表格结构异常且无可用源图，Word 草稿中已输出可见缺失提示并阻断正式发布，请对照源 PDF 手动补表。
+              </p>
               <p class="table-grid-stats">
                 表头行：{{ tableItem.source_grid.header_rows.length ? tableItem.source_grid.header_rows.map((r) => r + 1).join("、") : "无" }} ·
                 跨行合并：{{ tableItem.source_grid.rowspan_count }} ·
@@ -761,6 +768,17 @@ function triggerTermProposal(prefillSource = "", prefillTarget = ""): void {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.missing-notice-banner {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid var(--app-color-danger, #dc2626);
+  background: rgba(220, 38, 38, 0.06);
+  color: var(--app-color-danger, #dc2626);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .batch-meta,

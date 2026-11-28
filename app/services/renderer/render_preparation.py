@@ -11,7 +11,9 @@ from app.services.document_ir.models import DocumentIR, DocumentIRBlock
 from app.services.document_ir.source_item_ledger import validate_source_item_ledgers
 from app.services.failure_context import attach_failure_context
 from app.services.renderer.block_evidence import RenderCollector
-from app.services.renderer.layout_plan import LayoutPlan, _block_page_index, build_layout_plan
+from app.services.renderer.layout_plan import (
+    LEGACY_LAYOUT_STRATEGY, LayoutPlan, LayoutStrategy, _block_page_index, build_layout_plan,
+)
 from app.services.renderer.logical_table_plan import LogicalTableRenderPlan, build_content_table_plan
 from app.services.renderer.render_evidence_validation import render_contract_failure
 from app.services.renderer.render_plan import RenderPlan, ResourceIdentity, build_render_plan
@@ -52,13 +54,18 @@ def _attach_plan_failure_context(error: BaseException, document_ir: DocumentIR, 
                            **_source_page_context(document_ir))
 
 
-def prepare_render(document_ir: DocumentIR, template_config: TemplateConfigPackage,
-                   resources: ResourceIdentity) -> PreparedRender:
+def prepare_render(
+    document_ir: DocumentIR,
+    template_config: TemplateConfigPackage,
+    resources: ResourceIdentity,
+    *,
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
+) -> PreparedRender:
     """依次构建布局计划、内容表格计划、表格输入和 RenderPlan；每一步失败都带计划阶段定位后原样抛出。"""
 
     validate_source_item_ledgers(document_ir)
     try:
-        layout_plan = build_layout_plan(document_ir)
+        layout_plan = build_layout_plan(document_ir, layout_strategy=layout_strategy)
     except Exception as error:
         _attach_plan_failure_context(error, document_ir, "layout_plan")
         raise

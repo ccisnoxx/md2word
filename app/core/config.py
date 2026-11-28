@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     page_degradation_allow_single_page: bool = False
     # 每轮都要完整重渲染，上限防止耗尽 Worker 时限；0 表示关闭渲染阶段降级。
     render_degradation_max_attempts: int = Field(default=5, ge=0, le=20)
+    # 新任务默认采用纵向单栏自然重排；可通过环境变量切回 legacy_source_layout/v1。
+    default_render_layout_strategy: Literal["legacy_source_layout/v1", "single_column_flow/v1"] = "single_column_flow/v1"
     document_jobs_worker_backend: Literal["disabled", "celery", "eager"] = "disabled"
     document_table_value_pdf_binding_enabled: bool = False
     document_table_value_pdf_binding_company_allowlist: frozenset[

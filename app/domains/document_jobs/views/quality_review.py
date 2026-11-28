@@ -305,7 +305,7 @@ class DocumentQualityTableItemResponse(QualityReviewModel):
     references: list[DocumentQualityTableReferenceResponse]
     outputs: list[DocumentQualityNativeTableResponse]
     placeholders: list[DocumentQualityPlaceholderResponse]
-    render_state: Literal["native", "placeholder", "mixed", "excluded_margin_artifact"]
+    render_state: Literal["native", "placeholder", "mixed", "missing_notice", "excluded_margin_artifact"]
     flags: list[DocumentQualityTableFlagResponse]
     unknown_flag_count: QualityCount
     status: DocumentJobQualityStatus

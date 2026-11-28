@@ -1,0 +1,3 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "Word 生成权威规则与历史兼容合同"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "对象级失败诊断与完整性门禁边界"}

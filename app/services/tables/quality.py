@@ -394,10 +394,21 @@ class TableValidationReport(_QualityModel):
             coverage = fragment.upstream_coverage
             if coverage is not None:
                 primary = fragments.get(coverage.primary_fragment_id)
+                is_v2 = coverage.schema_version == "mineru-premerged-table-coverage/v2"
+                page_ok = (
+                    primary is not None and primary.page_index is not None and fragment.page_index is not None
+                    and (fragment.page_index > primary.page_index if is_v2
+                         else fragment.page_index == primary.page_index + 1)
+                )
+                row_ok = (
+                    primary is not None and (
+                        0 < coverage.row_start < coverage.row_end <= primary.row_count
+                        if is_v2
+                        else 0 < coverage.row_start < coverage.row_end == primary.row_count
+                    )
+                )
                 if (primary is None or primary.html_state != "present" or primary.source_index >= fragment.source_index
-                        or primary.page_index is None or fragment.page_index != primary.page_index + 1
-                        or coverage.content_list_sha256 != self.source_content_sha256
-                        or not 0 < coverage.row_start < coverage.row_end == primary.row_count):
+                        or not page_ok or coverage.content_list_sha256 != self.source_content_sha256 or not row_ok):
                     _invalid()
             offset += fragment.row_count
         raw_hash = canonical_sha256(["table-raw-html-set/v1", [

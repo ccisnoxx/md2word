@@ -36,16 +36,19 @@ from app.domains.templates.read_service import TemplateVersionSelection
 from app.domains.translation.modes import is_translation_document_job_mode
 from app.services.document_ir import MinerUToDocumentIRService
 from app.services.document_ir.integrity import DocumentIntegrityError
-from app.services.document_ir.models import DocumentIR
+from app.services.document_ir.models import DocumentIR, MissingAssetNotice, TableStructureReview
 from app.services.document_ir.page_degradation import (
     PAGE_RASTER_SOURCE_PATH,
     degradation_closure,
     drop_degraded_table_groups,
     replace_degraded_pages,
 )
+from app.services.document_ir.table_figure import TABLE_FIGURE_FIELD
 from app.services.document_ir.table_placeholder import TablePlaceholderError, checksum as placeholder_checksum
 from app.services.renderer import DocumentIRRenderOptions, DocumentIRWordRenderer, image_evidence
-from app.services.renderer.layout_plan import build_layout_plan
+from app.services.renderer.layout_plan import (
+    SINGLE_COLUMN_LAYOUT_STRATEGY, build_layout_plan, normalize_layout_strategy,
+)
 from app.services.renderer.render_event_summary import build_renderer_event_summary
 from app.services.renderer.render_evidence import build_renderer_evidence
 from app.services.renderer.render_evidence_validation import ensure_renderer_integrity
@@ -206,6 +209,8 @@ class WordRenderExecution:
                 if render_resources is not None else None
             )
 
+            layout_strategy = normalize_layout_strategy(rendering.request_snapshot.get("layout_strategy"))
+
             def render(job: DocumentJobRecord, document: DocumentIR):
                 return self.word_renderer.render_to_result(
                     document,
@@ -222,6 +227,7 @@ class WordRenderExecution:
                         resource_inputs=verified_inputs,
                         layout_asset_dir=render_resources.layout_asset_dir if render_resources is not None else None,
                         expected_layout_config_sha256=job.request_snapshot.get("template_layout_config_sha256"),
+                        layout_strategy=layout_strategy,
                     ),
                 )
 
@@ -233,7 +239,13 @@ class WordRenderExecution:
                 except Exception as exc:
                     if degradation_attempts >= self.settings.render_degradation_max_attempts:
                         raise
-                    degraded = self._degrade_render_failure_page(rendering, ir_file, document_ir, exc, trace_id=trace_id)
+                    degraded = None
+                    if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+                        degraded = self._degrade_render_failure_object(
+                            rendering, ir_file, document_ir, exc, trace_id=trace_id,
+                        )
+                    if degraded is None:
+                        degraded = self._degrade_render_failure_page(rendering, ir_file, document_ir, exc, trace_id=trace_id)
                     if degraded is None:
                         raise
                     if isinstance(degraded, DocumentJobRecord):
@@ -247,7 +259,7 @@ class WordRenderExecution:
                 or replace(render_result.resource_inputs, logo=None) != verified_inputs
             ):
                 raise JobResourceSnapshotError("渲染未使用本次认证的任务资源。", category="conflict")
-            layout_plan = build_layout_plan(document_ir)
+            layout_plan = build_layout_plan(document_ir, layout_strategy=layout_strategy)
             word_content = render_result.content
             checking = self.job_repository.update_document_job_if_current(
                 rendering.id,
@@ -377,6 +389,135 @@ class WordRenderExecution:
             if failed.status == "running" and failed.retry_count == attempt.retry_count and failed.prepared_result is not None:
                 return self.results.finish_prepared_result(failed, trace_id=trace_id)
             return failed
+
+    def _degrade_render_failure_object(
+        self, job: DocumentJobRecord, ir_file: DocumentFileRecord, document_ir: DocumentIR, error: Exception,
+        *, trace_id: str | None,
+    ) -> tuple[DocumentJobRecord, DocumentFileRecord, bytes, DocumentIR] | DocumentJobRecord | None:
+        """单栏对象级容错：将可精确定位的单个出错表/图块转为可见缺失提示并从干净 Document 重渲染。
+
+        同时适用于直转与翻译模式，不拖垮同页正常正文，也不重调上游解析或翻译模型。
+        """
+        context = failure_policy.worker_failure_evidence(error).get("failure_context")
+        if (not isinstance(context, dict)
+                or isinstance(error, (ApplicationError, OSError, MinerUError, TablePlaceholderError, DocumentIntegrityError,
+                                      SoftTimeLimitExceeded))):
+            return None
+        block_ids = context.get("block_ids") or []
+        if len(block_ids) != 1:
+            return None
+        target_block_id = block_ids[0]
+        target_block = next((block for block in document_ir.blocks if block.id == target_block_id), None)
+        if (target_block is None or target_block.type not in {"table", "image"}
+                or target_block.metadata.get("missing_asset_notice") is True
+                or TABLE_FIGURE_FIELD in target_block.metadata):
+            return None
+        if target_block.type == "table" and document_ir.metadata.legacy_value_column_replay is not None:
+            return None
+        try:
+            candidate = document_ir.model_copy(deep=True)
+            block = next(item for item in candidate.blocks if item.id == target_block_id)
+            source_pointer = (
+                block.metadata.get("mineru_source", {}).get("json_pointer")
+                if isinstance(block.metadata.get("mineru_source"), dict) else None
+            )
+            if block.type == "table":
+                block.html = None
+                block.metadata["missing_asset_notice"] = True
+                matched_fragments = [
+                    fragment for group in candidate.metadata.logical_table_groups for fragment in group.fragments
+                    if fragment.block_id == block.id or fragment.render_owner_block_id == block.id
+                ]
+                matched_fids = {fragment.fragment_id for fragment in matched_fragments}
+                reviews_by_pointer = {
+                    review.source_pointer: review for review in candidate.metadata.table_structure_reviews
+                }
+                for fragment in matched_fragments:
+                    fragment.structure_recovery = "render_failed"
+                    fragment.value_column_review = None
+                    span = fragment.source_span
+                    if source_pointer is None:
+                        source_pointer = span.json_pointer
+                    reviews_by_pointer[span.json_pointer] = TableStructureReview(
+                        source_pointer=span.json_pointer,
+                        page_index=span.page_index,
+                        block_id=block.id,
+                        reason="render_failed",
+                        preserved_as="missing_notice",
+                    )
+                if matched_fragments:
+                    candidate.metadata.table_structure_reviews = list(reviews_by_pointer.values())
+                    candidate.metadata.pdf_value_column_unresolved = tuple(
+                        item for item in candidate.metadata.pdf_value_column_unresolved
+                        if item.fragment_id not in matched_fids
+                    )
+                removed_bindings = [
+                    binding for binding in candidate.metadata.table_placeholders
+                    if binding.fragment_id in matched_fids or binding.owner_block_id == block.id
+                ]
+                if removed_bindings:
+                    removed_ids = {binding.fragment_id for binding in removed_bindings}
+                    candidate.metadata.table_placeholders = [
+                        binding for binding in candidate.metadata.table_placeholders
+                        if binding.fragment_id not in removed_ids and binding.owner_block_id != block.id
+                    ]
+                    if not candidate.metadata.table_placeholders:
+                        candidate.metadata.table_placeholders_version = None
+                    dropped_assets = {
+                        binding.asset_ref for binding in removed_bindings
+                        if binding.asset_ref.startswith("table-placeholder:")
+                    }
+                    candidate.assets = [asset for asset in candidate.assets if asset.id not in dropped_assets]
+                candidate.metadata.missing_asset_notices.append(
+                    MissingAssetNotice(
+                        block_id=block.id,
+                        object_kind="table",
+                        source_pointer=source_pointer,
+                        page_index=block.page_index,
+                        reason="render_failed",
+                    )
+                )
+            else:
+                block.asset_ref = None
+                block.metadata["missing_asset_notice"] = True
+                candidate.metadata.missing_asset_notices.append(
+                    MissingAssetNotice(
+                        block_id=block.id,
+                        object_kind="image",
+                        source_pointer=source_pointer,
+                        page_index=block.page_index,
+                        reason="render_failed",
+                    )
+                )
+            candidate = DocumentIR.model_validate(candidate.model_dump(mode="python"))
+        except (TablePlaceholderError, ValueError):
+            return None
+        ir_content = candidate.model_dump_json(indent=2).encode("utf-8")
+        new_ir_file = self.file_service.register_generated_content(
+            tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
+            file_type="document_ir", filename=ir_file.original_filename,
+            object_version=f"g{job.retry_count}_{uuid4().hex}", mime_type="application/json", content=ir_content,
+            metadata={**ir_file.metadata, **document_ir_layout_metadata(candidate),
+                      "degraded_from_document_ir_file_id": ir_file.id},
+        )
+        switched = self.job_repository.update_document_job_if_current(
+            job.id, allowed_statuses={"running"}, allowed_stages={"rendering"},
+            expected_retry_count=job.retry_count, expected_document_ir_file_id=ir_file.id,
+            require_no_prepared_result=True, document_ir_file_id=new_ir_file.id,
+            updated_at=utc_now(),
+        )
+        if switched is None:
+            return job
+        object_label = "表格" if target_block.type == "table" else "图片"
+        self.lifecycle.record_event(
+            switched, event_type="file_registered", stage="rendering",
+            message=f"{object_label}块渲染失败，已切换为对象级缺失提示并重新渲染。",
+            payload={"file_id": new_ir_file.id, "file_type": "document_ir", "document_ir_file_id": new_ir_file.id,
+                     "degraded_from_document_ir_file_id": ir_file.id, "missing_notice_block_id": target_block_id,
+                     "failure_context": context},
+            trace_id=trace_id,
+        )
+        return switched, new_ir_file, ir_content, candidate
 
     def _degrade_render_failure_page(
         self, job: DocumentJobRecord, ir_file: DocumentFileRecord, document_ir: DocumentIR, error: Exception,

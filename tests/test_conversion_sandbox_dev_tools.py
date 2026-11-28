@@ -234,8 +234,46 @@ class LocalMinerUConversionCliTests(TestCase):
         self.assertEqual(kwargs["input_path"], "mineru-package")
         self.assertEqual(kwargs["output_path"], "out.docx")
         self.assertEqual(kwargs["layout_config_path"], "layout.yaml")
+        self.assertEqual(kwargs["layout_strategy"], "single_column_flow/v1")
+        self.assertIs(kwargs["allow_missing_asset_notices"], True)
         self.assertEqual(kwargs["translation_mode"], "en2zh")
         self.assertEqual(kwargs["translation_trace_output"], "trace.json")
+
+    def test_build_conversion_kwargs_supports_legacy_layout_strategy_override(self) -> None:
+        args = run_local_mineru_conversion.parse_args(
+            ["--layout-strategy", "legacy_source_layout/v1", "mineru-package"]
+        )
+        kwargs = run_local_mineru_conversion.build_conversion_kwargs(args)
+        self.assertEqual(kwargs["layout_strategy"], "legacy_source_layout/v1")
+        self.assertIs(kwargs["allow_missing_asset_notices"], False)
+
+    def test_formal_adapter_single_column_strategy_with_missing_notice_outputs_openable_docx(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "missing-notice.zip"
+            payload = [
+                {"type": "text", "text": "Editable body before missing image.", "page_idx": 0},
+                {"type": "image", "img_path": "images/absent.png", "image_caption": ["Figure 1. Absent"], "page_idx": 0},
+            ]
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("sample_content_list_v2.json", json.dumps(payload))
+            result = formal_mineru_conversion.run_conversion(
+                input_path=str(package),
+                output_path=str(root / "single_col.docx"),
+                template_path=None,
+                layout_config_path=None,
+                subscript_config=None,
+                no_template=True,
+                use_mineru_header_footer=False,
+                document_language="en",
+                translation_mode="direct",
+                layout_strategy="single_column_flow/v1",
+                allow_missing_asset_notices=True,
+            )
+            self.assertEqual(result.renderer_metadata["layout_strategy"], "single_column_flow/v1")
+            texts = [p.text for p in Document(result.output_docx_path).paragraphs if p.text.strip()]
+            self.assertIn("Editable body before missing image.", texts)
+            self.assertTrue(any("图片缺失或无法提取" in text for text in texts))
 
     def test_build_conversion_kwargs_accepts_ru2zh_alias(self) -> None:
         args = run_local_mineru_conversion.parse_args(

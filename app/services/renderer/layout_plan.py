@@ -7,9 +7,35 @@ from collections import Counter
 import hashlib
 import json
 import math
+import re
+from typing import Literal
 
 from app.services.document_ir.integrity import is_visible_body_block
 from app.services.document_ir.models import DocumentIR, DocumentIRBlock, DocumentIRPage
+
+
+LayoutStrategy = Literal["legacy_source_layout/v1", "single_column_flow/v1"]
+LEGACY_LAYOUT_STRATEGY: LayoutStrategy = "legacy_source_layout/v1"
+SINGLE_COLUMN_LAYOUT_STRATEGY: LayoutStrategy = "single_column_flow/v1"
+SUPPORTED_LAYOUT_STRATEGIES = frozenset({LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY})
+# 特征/应用等以短条目列表为主的首页双栏区块标题白名单（仅此类纯文本/列表对称双栏区在单栏策略下保留双栏）。
+FEATURE_LIST_SECTION_HEADING_RE = re.compile(
+    r"^\s*(?:(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[.、\s]+)?"
+    r"(?:产品)?(?:特征|特性|特点|主要性能|主要特性|性能特点|关键特性|核心特性|"
+    r"应用|应用领域|应用场景|应用与用途|典型应用|"
+    r"features?|key\s+features?|highlights?|applications?|typical\s+applications?)\b",
+    re.IGNORECASE,
+)
+_LIST_GLYPH_PREFIX_RE = re.compile(r"^\s*(?:[•■●▪◆○*]|[-–—])\s*")
+
+
+def normalize_layout_strategy(value: object) -> LayoutStrategy:
+    """校验并归一化渲染布局策略；缺省表示历史双栏源布局策略。"""
+    if value is None:
+        return LEGACY_LAYOUT_STRATEGY
+    if isinstance(value, str) and value in SUPPORTED_LAYOUT_STRATEGIES:
+        return value  # type: ignore[return-value]
+    raise ValueError(f"不支持的渲染布局策略: {value}")
 
 
 IMAGE_GROUP_VERSION = "image-group/v1"
@@ -87,9 +113,15 @@ def _aligned(metrics: dict[str, float]) -> bool:
             and metrics["top_offset"] <= IMAGE_GROUP_THRESHOLDS["top_offset"])
 
 
-def build_image_plan(document_ir: DocumentIR) -> tuple[ImageSpan, ...]:
-    """仅用最终 IR 判定图片组，不重排源块，也不读取资产或运行时配置。"""
+def build_image_plan(
+    document_ir: DocumentIR,
+    *,
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
+) -> tuple[ImageSpan, ...]:
+    """仅用最终 IR 判定图片组；单栏策略支持同页 2×N 曲线图按行优先配对并与图注不确定解耦。"""
 
+    single_column = normalize_layout_strategy(layout_strategy) == SINGLE_COLUMN_LAYOUT_STRATEGY
+    gap_threshold = 0.12 if single_column else IMAGE_GROUP_THRESHOLDS["gap"]
     pages = {page.index: page for page in document_ir.pages}
     source = sorted(document_ir.blocks, key=lambda block: block.order)
     duplicate_orders = {order for order, count in Counter(b.order for b in source).items() if count > 1}
@@ -150,26 +182,43 @@ def build_image_plan(document_ir: DocumentIR) -> tuple[ImageSpan, ...]:
             members = [run[i] for i in indices]
             metrics = image_row_metrics(members, page.height)
             reasons: list[str] = []
-            if indices != list(range(indices[0], indices[-1] + 1)) or not _aligned(metrics):
+            non_contiguous = indices != list(range(indices[0], indices[-1] + 1))
+            if not _aligned(metrics):
+                reasons.append("competing_row_membership")
+            elif non_contiguous and not single_column:
                 reasons.append("competing_row_membership")
             if len(indices) == 1:
                 box = _bbox(members[0])
                 if any(min(box[3], _bbox(other)[3]) > max(box[1], _bbox(other)[1]) for other in run if other is not members[0]):
                     reasons.append("row_alignment_insufficient")
             if len(indices) > 1:
-                boxes = [_bbox(member) for member in members]
-                if any(right[0] <= left[0] for left, right in zip(boxes, boxes[1:])):
+                # 单栏模式下按左到右几何坐标排序，使先左栏后右栏输出的 2×N 曲线图能正确形成左右双栏组。
+                ordered_members = (
+                    sorted(members, key=lambda member: (_bbox(member)[0], member.order))
+                    if single_column
+                    else members
+                )
+                boxes = [_bbox(member) for member in ordered_members]
+                if not single_column and any(right[0] <= left[0] for left, right in zip(boxes, boxes[1:])):
                     reasons.append("source_order_conflict")
                 elif any(right[0] < left[2] for left, right in zip(boxes, boxes[1:])):
                     reasons.append("horizontal_overlap")
-                if any((right[0] - left[2]) / page.width > IMAGE_GROUP_THRESHOLDS["gap"] for left, right in zip(boxes, boxes[1:])):
+                if any((right[0] - left[2]) / page.width > gap_threshold for left, right in zip(boxes, boxes[1:])):
                     reasons.append("gap_too_large")
-                if global_uncertain or any((receipt := member.metadata.get("caption_reconciliation", {})).get("status") == "uncertain" or receipt.get("candidates") for member in members):
+                if not single_column and (
+                    global_uncertain
+                    or any((receipt := member.metadata.get("caption_reconciliation", {})).get("status") == "uncertain"
+                           or receipt.get("candidates") for member in ordered_members)
+                ):
                     reasons.append("caption_binding_uncertain")
-                if any(receipt.get("evidence_only") for member in members for receipt in member.metadata.get("caption_reconciliation", {}).get("bindings", [])):
+                if any(receipt.get("evidence_only") for member in ordered_members
+                       for receipt in member.metadata.get("caption_reconciliation", {}).get("bindings", [])):
                     reasons.append("external_caption_binding")
-            # 非连续竞争分量不能作为原子单元移动；逐块展开，保留每个源位置。
-            if indices != list(range(indices[0], indices[-1] + 1)):
+                members = ordered_members
+            # 非连续竞争分量仅在单栏且几何完全通过归组时作为原子行组输出；否则逐块展开保留原位。
+            if non_contiguous and not (single_column and len(indices) > 1 and not reasons):
+                if non_contiguous and not reasons:
+                    reasons.append("competing_row_membership")
                 for index in indices:
                     decisions[index] = ImageSpan((run[index].id,), page_index, "single_sequence", tuple(dict.fromkeys(reasons)))
             else:
@@ -218,15 +267,21 @@ class LayoutPlan:
 
     mode: str
     pages: list[LayoutPage]
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY
 
 
-def build_layout_plan(document_ir: DocumentIR) -> LayoutPlan:
-    """从 DocumentIR 构造布局计划；v1 或缺布局字段时回退到顺序渲染。"""
+def build_layout_plan(
+    document_ir: DocumentIR,
+    *,
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
+) -> LayoutPlan:
+    """从 DocumentIR 构造布局计划；支持历史源布局与纵向单栏自然重排两种版本化策略。"""
 
+    strategy = normalize_layout_strategy(layout_strategy)
     if document_ir.schema_version != "document-ir/v2" or not document_ir.pages:
-        return _build_legacy_plan(document_ir)
+        return _build_legacy_plan(document_ir, layout_strategy=strategy)
     if not any(block.layout is not None for block in document_ir.blocks):
-        return _build_legacy_plan(document_ir)
+        return _build_legacy_plan(document_ir, layout_strategy=strategy)
 
     from app.services.document_ir.table_placeholder import decode_placeholders
     unknown_owners = {item.owner_block_id for item in decode_placeholders(document_ir) if item.page_index is None}
@@ -234,13 +289,25 @@ def build_layout_plan(document_ir: DocumentIR) -> LayoutPlan:
     landscape_pages = {page.index for page in document_ir.pages if _page_is_landscape(page)}
     page_indices = set(page_sizes)
     page_indices.update(_block_page_index(block) for block in document_ir.blocks)
+    single_column = strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
     pages: list[LayoutPage] = []
     for page_index in sorted(index for index in page_indices if index is not None):
         page_blocks = [block for block in document_ir.blocks if _block_page_index(block) == page_index]
-        header_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "page_header"])
-        footer_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "page_footer"])
-        page_number_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "page_number"])
-        body_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "body"])
+        if single_column:
+            header_blocks = sorted([block for block in page_blocks if _block_role(block) == "page_header"], key=lambda item: item.order)
+            footer_blocks = sorted([block for block in page_blocks if _block_role(block) == "page_footer"], key=lambda item: item.order)
+            page_number_blocks = sorted([block for block in page_blocks if _block_role(block) == "page_number"], key=lambda item: item.order)
+            body_blocks = sorted([block for block in page_blocks if _block_role(block) == "body"], key=lambda item: item.order)
+            regions = _build_single_column_regions(body_blocks, page_sizes.get(page_index, (None, None))[0])
+            # 纵向单栏策略下，普通正文与表格页固定纵向，绝不因表格宽或内容长自动切横向页。
+            landscape = page_index in landscape_pages if any(is_exclusive_degraded_block(b) for b in body_blocks) else False
+        else:
+            header_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "page_header"])
+            footer_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "page_footer"])
+            page_number_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "page_number"])
+            body_blocks = _sort_blocks([block for block in page_blocks if _block_role(block) == "body"])
+            regions = _build_regions(body_blocks, page_sizes.get(page_index, (None, None))[0])
+            landscape = page_index in landscape_pages
         width, height = page_sizes.get(page_index, (None, None))
         pages.append(
             LayoutPage(
@@ -250,8 +317,8 @@ def build_layout_plan(document_ir: DocumentIR) -> LayoutPlan:
                 header_blocks=header_blocks,
                 footer_blocks=footer_blocks,
                 page_number_blocks=page_number_blocks,
-                regions=_build_regions(body_blocks, width),
-                landscape=page_index in landscape_pages,
+                regions=regions,
+                landscape=landscape,
             )
         )
     _place_unlocated_placeholders(pages, [block for block in document_ir.blocks
@@ -259,7 +326,7 @@ def build_layout_plan(document_ir: DocumentIR) -> LayoutPlan:
             block.type == "paragraph" and block.metadata.get("annotation_role") == "table_context"
             and block.metadata.get("source_block_id") in unknown_owners))
         and _block_page_index(block) is None and _block_role(block) == "body"])
-    return LayoutPlan(mode="layout_v2", pages=pages)
+    return LayoutPlan(mode="layout_v2", pages=pages, layout_strategy=strategy)
 
 
 def is_exclusive_degraded_block(block: DocumentIRBlock) -> bool:
@@ -312,7 +379,11 @@ def _place_unlocated_placeholders(pages: list[LayoutPage], blocks: list[Document
         page.regions[:] = output
 
 
-def _build_legacy_plan(document_ir: DocumentIR) -> LayoutPlan:
+def _build_legacy_plan(
+    document_ir: DocumentIR,
+    *,
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
+) -> LayoutPlan:
     return LayoutPlan(
         mode="legacy_v1_fallback",
         pages=[
@@ -323,7 +394,111 @@ def _build_legacy_plan(document_ir: DocumentIR) -> LayoutPlan:
                 regions=[LayoutRegion(kind="one_col", blocks=sorted(document_ir.blocks, key=lambda item: item.order))],
             )
         ],
+        layout_strategy=layout_strategy,
     )
+
+
+def _is_feature_list_two_col_region(blocks: list[DocumentIRBlock], page_width: float) -> bool:
+    """仅对无表格/无图片的对称特征/应用列表双栏区保留双栏，不把正文双栏或跨栏图表重新碎片化。"""
+    if len(blocks) < 4 or any(block.type in {"table", "image"} for block in blocks):
+        return False
+    left_count = sum(1 for block in blocks if _classify_body_block(block, page_width) == "left")
+    right_count = sum(1 for block in blocks if _classify_body_block(block, page_width) == "right")
+    if left_count < 2 or right_count < 2:
+        return False
+    has_feature_heading = any(
+        block.type == "heading" and FEATURE_LIST_SECTION_HEADING_RE.match((block.text or "").strip())
+        for block in blocks
+    )
+    if not has_feature_heading:
+        return False
+    short_list_items = 0
+    for block in blocks:
+        if block.type == "list":
+            short_list_items += len(block.list_items or [])
+        elif block.type == "paragraph":
+            text = (block.text or "").strip()
+            if text and (_LIST_GLYPH_PREFIX_RE.match(text) or ("\n" not in text and len(text) <= 80)):
+                short_list_items += 1
+    return short_list_items >= 3
+
+
+def _build_single_column_regions(body_blocks: list[DocumentIRBlock], page_width: float | None) -> list[LayoutRegion]:
+    """主体保持单栏自然流，仅对符合条件的特征/应用列表双栏区保留局部双栏。"""
+    if not body_blocks:
+        return []
+    if page_width is None or page_width <= 0 or any(is_exclusive_degraded_block(block) for block in body_blocks):
+        return [LayoutRegion(kind="one_col", blocks=body_blocks)]
+    two_col_bands = _detect_two_col_bands(body_blocks, page_width)
+    if not two_col_bands:
+        return [LayoutRegion(kind="one_col", blocks=body_blocks)]
+    # 特征/应用双栏常出现左栏比右栏更长（或反之）；将双栏纵向范围延伸至下方首个通栏/表/图屏障之前，
+    # 但下方紧邻通栏图/表的新章节标题（如首页“架构框图”）作为截断屏障留在单栏，不吸入左栏末尾。
+    raw_barrier_tops = sorted(
+        bbox[1]
+        for block in body_blocks
+        if (bbox := _bbox(block)) is not None
+        and (block.type in {"table", "image"} or _classify_body_block(block, page_width) == "wide")
+    )
+    extended_bands: list[tuple[float, float]] = []
+    for start, end in two_col_bands:
+        next_barrier = next((top for top in raw_barrier_tops if top >= end), float("inf"))
+        heading_cutoff = next_barrier
+        for idx, block in enumerate(body_blocks):
+            bbox = _bbox(block)
+            if (bbox is None or block.type != "heading" or bbox[1] < end or bbox[1] >= next_barrier):
+                continue
+            if FEATURE_LIST_SECTION_HEADING_RE.match((block.text or "").strip()):
+                continue
+            next_block = body_blocks[idx + 1] if idx + 1 < len(body_blocks) else None
+            next_is_barrier = next_block is not None and (
+                next_block.type in {"table", "image"} or _classify_body_block(next_block, page_width) == "wide"
+            )
+            has_col_content_below = any(
+                (other_box := _bbox(other)) is not None
+                and other.type not in {"heading", "table", "image"}
+                and _classify_body_block(other, page_width) in {"left", "right"}
+                and other_box[1] >= bbox[3] - 2 and other_box[3] <= next_barrier
+                for other in body_blocks
+            )
+            if next_is_barrier or not has_col_content_below:
+                heading_cutoff = min(heading_cutoff, bbox[1])
+        max_bottom = end
+        for block in body_blocks:
+            bbox = _bbox(block)
+            if (bbox is not None and block.type not in {"table", "image"}
+                    and _classify_body_block(block, page_width) in {"left", "right"}
+                    and bbox[1] >= start - 4 and bbox[3] <= heading_cutoff):
+                max_bottom = max(max_bottom, bbox[3])
+        extended_bands.append((start, max_bottom))
+    raw_regions: list[LayoutRegion] = []
+    for block in body_blocks:
+        bbox = _bbox(block)
+        mid_y = ((bbox[1] + bbox[3]) / 2) if bbox is not None else None
+        block_class = _classify_body_block(block, page_width)
+        kind = (
+            "two_col"
+            if block_class != "wide" and block.type not in {"table", "image"}
+            and mid_y is not None and any(start <= mid_y <= end for start, end in extended_bands)
+            else "one_col"
+        )
+        if raw_regions and raw_regions[-1].kind == kind:
+            raw_regions[-1].blocks.append(block)
+        else:
+            raw_regions.append(LayoutRegion(kind=kind, blocks=[block]))
+    # 仅保留真正属于特征/应用列表的双栏区，其余全部合回单栏流。
+    merged: list[LayoutRegion] = []
+    for region in raw_regions:
+        effective_kind = (
+            "two_col"
+            if region.kind == "two_col" and _is_feature_list_two_col_region(region.blocks, page_width)
+            else "one_col"
+        )
+        if merged and merged[-1].kind == effective_kind:
+            merged[-1].blocks.extend(region.blocks)
+        else:
+            merged.append(LayoutRegion(kind=effective_kind, blocks=list(region.blocks)))
+    return merged
 
 
 def _build_regions(body_blocks: list[DocumentIRBlock], page_width: float | None) -> list[LayoutRegion]:

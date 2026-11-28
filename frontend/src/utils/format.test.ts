@@ -369,6 +369,9 @@ describe("document job quality evidence", () => {
     expect(documentJobQualityFlagText("docx_plain_toc_entries:1")).toBe("纯文本目录项 · docx_plain_toc_entries:1");
     expect(documentJobQualityFlagText("docx_unstyled_heading_candidates:1")).toBe("疑似标题未样式化 · docx_unstyled_heading_candidates:1");
     expect(documentJobQualityFlagText("docx_wide_table_without_landscape:1")).toBe("宽表未横版 · docx_wide_table_without_landscape:1");
+    expect(documentJobQualityFlagText("table_missing_source_notice")).toBe("表格缺失提示（无源图） · table_missing_source_notice");
+    expect(documentJobQualityFlagText("image_missing_source_notice")).toBe("图片缺失提示（无源图） · image_missing_source_notice");
+    expect(documentJobQualityFlagText("invalid_table_merge")).toBe("表格合并结构异常 · invalid_table_merge");
   });
 
   it("keeps successful output in manual review until an admin signs off outside automatic evidence", () => {

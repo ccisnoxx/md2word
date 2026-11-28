@@ -4,18 +4,22 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from app.conversion.docx_rules.formula import content_math_spans
+from app.services.document_ir.integrity import is_visible_body_block
 from app.services.document_ir.models import DocumentIR, DocumentIRBlock
 from app.services.document_ir.table_annotations import (
     annotation_items, preserves_annotation_positions, read_table_annotation_source,
 )
 from app.services.document_ir.table_figure import FIGURE_SECTION_ROLE
 from app.services.renderer.layout_plan import (
-    LayoutPage, LayoutPlan, LayoutRegion, build_image_plan, complete_two_column_tails, image_annotations,
+    FEATURE_LIST_SECTION_HEADING_RE, LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY,
+    LayoutPage, LayoutPlan, LayoutRegion, LayoutStrategy,
+    build_image_plan, complete_two_column_tails, image_annotations,
     is_exclusive_degraded_block, is_exclusive_page, split_two_col_blocks, text_annotation_style, text_annotations,
 )
 from app.services.renderer.semantic_text import (
@@ -28,6 +32,231 @@ Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 POLICY_VERSION = "word-renderer-policy/v1"
 TOC_FORMULA_POLICY_VERSION = "word-renderer-policy/v3"
 TEXT_MODE = Literal["paragraph", "heading", "bullet", "toc_title", "toc", "coalesced", "table_context", "formula"]
+
+_PART_CODE_RE = re.compile(r"\b[A-Z]{2,}[A-Za-z0-9]*\d[A-Za-z0-9\-/]*\b")
+_COVER_DOC_KEYWORD_RE = re.compile(r"(?:数据手册|用户使用指南|使用指南|规格书|技术手册|datasheet|user\s+guide|manual)", re.IGNORECASE)
+_SECTION_NUMBER_PREFIX_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)+(?:\s+(?!(?:[kMG]?Hz|[mμu]?[VAW]|bits?|位)\b)|[.、])|\d+[.、]\s*|"
+    r"\d{1,2}\s+(?:features?|applications?|description|specifications?|pin|package|overview|introduction)\b|"
+    r"第[一二三四五六七八九十\d]+[章节部分]|[一二三四五六七八九十]+、|chapter\s+\d+|section\s+\d+)",
+    re.IGNORECASE,
+)
+_CAPTION_PREFIX_RE = re.compile(r"^\s*(?:图|表|figure|table)\s*\d", re.IGNORECASE)
+_CHINESE_LEVEL1_RE = re.compile(r"^\s*(?:第[一二三四五六七八九十百千\d]+章|[一二三四五六七八九十]+、)")
+_CHINESE_LEVEL2_RE = re.compile(r"^\s*[（(][一二三四五六七八九十]+[)）]")
+_ARABIC_DUNHAO_RE = re.compile(r"^\s*\d+、")
+# 寄存器位描述枚举值（如“0 - 禁止多寄存器访问”、“$1 =$ 固定通道模式”）不应作为文档大纲标题。
+_ENUM_VALUE_HEADING_RE = re.compile(
+    r"^\s*(?:\$?\s*(?:0x[0-9A-Fa-f]+|[01]+|\d+)\s*\$?\s*(?:[-–—=:]|：)\s*\S|\$\s*\d+\s*=\s*\$\s*\S)"
+)
+# 独立段落形态的短图注（如 MinerU 在图与图注间夹有“说明：”而拆出的“图 46 数据直读”），套用居中图注样式。
+_STANDALONE_FIGURE_CAPTION_RE = re.compile(
+    r"^\s*(?:图\s*\d+(?:[\u4e00-\u9fff]|\s|$|[:：.\-—（(])|Figure\s+\d+(?:\s|$|[:：.\-—(]))",
+    re.IGNORECASE,
+)
+_FIGURE_PROSE_REF_RE = re.compile(
+    r"(?:给出了|如图|所示|见图|如下|详见|请参考|分别|比较|shows\b|illustrates\b|depicts\b)",
+    re.IGNORECASE,
+)
+_MAJOR_CHAPTER_TITLE_RE = re.compile(
+    r"^\s*(?:特征|特性|产品特点|主要性能|应用|应用领域|应用场景|概述|产品概况|架构框图|功能框图|目录|"
+    r"文档历史|修订历史|版本历史|管脚配置和功能|管脚配置与功能|引脚配置和功能|极限参数|绝对最大额定值|"
+    r"推荐工作条件|技术规格|电气规格|电气特性|时序规格|典型特征|特征曲线|工作原理|功能说明|功能与模式|"
+    r"通信接口|寄存器|寄存器映射|应用信息|封装及订购信息|封装信息|订购信息|"
+    r"features?|applications?|description|table of contents|revision history|pin configuration|"
+    r"specifications?|electrical characteristics|typical characteristics|detailed description|"
+    r"application and implementation|package|ordering information)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_cover_style_blocks(document_ir: DocumentIR) -> dict[str, Literal["part_number", "category"]]:
+    """识别首页型号标题（part_number）与紧随品类/副标题行（category），供计划与证据计数共用。"""
+    pages = {page.index: page for page in document_ir.pages}
+    page0 = sorted(
+        (
+            block for block in document_ir.blocks
+            if is_visible_body_block(block)
+            and ((block.layout.page_index if block.layout and block.layout.page_index is not None else block.page_index) or 0) == 0
+        ),
+        key=lambda item: item.order,
+    )
+    if not page0:
+        return {}
+    page_height = pages[0].height if 0 in pages and pages[0].height else None
+    result: dict[str, Literal["part_number", "category"]] = {}
+    part_index: int | None = None
+    for idx, block in enumerate(page0[:4]):
+        if block.type != "heading":
+            continue
+        text = (block.text or "").strip()
+        if (not text or len(text) > 90 or is_toc_title_text(text)
+                or FEATURE_LIST_SECTION_HEADING_RE.match(text)
+                or _SECTION_NUMBER_PREFIX_RE.match(text)
+                or _CAPTION_PREFIX_RE.match(text)):
+            continue
+        if page_height and block.layout and block.layout.bbox and block.layout.bbox[1] > page_height * 0.40:
+            continue
+        if _PART_CODE_RE.search(text) or _COVER_DOC_KEYWORD_RE.search(text):
+            result[block.id] = "part_number"
+            part_index = idx
+            break
+    if part_index is not None and part_index + 1 < len(page0):
+        nxt = page0[part_index + 1]
+        text = (nxt.text or "").strip()
+        if (nxt.type in {"heading", "paragraph"} and text and "\n" not in text and len(text) <= 48
+                and not is_list_item_text(text) and not is_toc_title_text(text)
+                and not FEATURE_LIST_SECTION_HEADING_RE.match(text)
+                and not _SECTION_NUMBER_PREFIX_RE.match(text)
+                and not _CAPTION_PREFIX_RE.match(text)
+                and not text.endswith(("。", ".", "：", ":", "；", ";"))
+                and not ("，" in text and len(text) > 30)
+                and not (nxt.type == "paragraph" and "。" in text)
+                and (not page_height or not nxt.layout or not nxt.layout.bbox or nxt.layout.bbox[1] <= page_height * 0.45)):
+            result[nxt.id] = "category"
+    return result
+
+
+def non_outline_heading_block_ids(
+    document_ir: DocumentIR,
+) -> dict[str, Literal["part_number", "category", "toc_title", "demoted_body"]]:
+    """集中识别不进入 Word 标题大纲的首页型号/品类、目录标题及寄存器枚举值误标块，供计划与证据计数共用。"""
+    result: dict[str, Literal["part_number", "category", "toc_title", "demoted_body"]] = dict(
+        detect_cover_style_blocks(document_ir)
+    )
+    for block in document_ir.blocks:
+        if block.type != "heading" or not is_visible_body_block(block) or block.id in result:
+            continue
+        text = (block.text or "").strip()
+        if is_toc_title_text(text):
+            result[block.id] = "toc_title"
+        elif _ENUM_VALUE_HEADING_RE.match(text):
+            result[block.id] = "demoted_body"
+    return result
+
+
+def _cluster_heading_heights(single_line_h: list[float]) -> tuple[float | None, float | None]:
+    """用百分位截断的一维最小方差聚类把单行标题高度拆为 2–3 档，吸收 MinerU bbox ±1px 抖动与极小离群值。"""
+    if len(single_line_h) < 6:
+        return None, None
+    p15 = single_line_h[int(len(single_line_h) * 0.15)]
+    p95 = single_line_h[min(len(single_line_h) - 1, int(len(single_line_h) * 0.95))]
+    if p95 - p15 < 3.0:
+        return None, None
+    clamped = [max(p15, min(p95, value)) for value in single_line_h]
+    counts: dict[float, int] = {}
+    for value in clamped:
+        counts[value] = counts.get(value, 0) + 1
+    uniq = sorted(counts)
+    if len(uniq) < 2:
+        return None, None
+
+    def _sse(values: list[float]) -> tuple[float, float]:
+        total_w = sum(counts[v] for v in values)
+        mean = sum(v * counts[v] for v in values) / total_w
+        return sum(counts[v] * (v - mean) ** 2 for v in values), mean
+
+    if len(uniq) >= 3:
+        best_3: tuple[float, int, int, float, float, float] | None = None
+        for i in range(1, len(uniq) - 1):
+            sse3, m3 = _sse(uniq[:i])
+            for j in range(i + 1, len(uniq)):
+                sse2, m2 = _sse(uniq[i:j])
+                sse1, m1 = _sse(uniq[j:])
+                if m1 < p95 - 1.0 or (m1 - m2) < 1.2 or (m2 - m3) < 1.2:
+                    continue
+                total_sse = sse3 + sse2 + sse1
+                if best_3 is None or total_sse < best_3[0]:
+                    best_3 = (total_sse, i, j, m3, m2, m1)
+        if best_3 is not None:
+            _, i, j, _m3, _m2, _m1 = best_3
+            return (uniq[j - 1] + uniq[j]) / 2.0, (uniq[i - 1] + uniq[i]) / 2.0
+
+    best_2: tuple[float, int, float, float] | None = None
+    for i in range(1, len(uniq)):
+        sse2, m2 = _sse(uniq[:i])
+        sse1, m1 = _sse(uniq[i:])
+        total_sse = sse2 + sse1
+        if best_2 is None or total_sse < best_2[0]:
+            best_2 = (total_sse, i, m2, m1)
+    if best_2 is not None and (best_2[3] - best_2[2]) >= 1.5:
+        cut = (uniq[best_2[1] - 1] + uniq[best_2[1]]) / 2.0
+        return cut, cut
+    return None, None
+
+
+def infer_document_heading_levels(
+    document_ir: DocumentIR,
+    excluded_headings: dict[str, Any],
+) -> dict[str, int]:
+    """当整篇 IR 标题全部塌缩为单一层级时，结合编号规则与源 PDF bbox 行高聚类确定性推断 1–3 级标题。"""
+    headings = sorted(
+        (
+            block for block in document_ir.blocks
+            if block.type == "heading" and is_visible_body_block(block) and block.id not in excluded_headings
+        ),
+        key=lambda item: item.order,
+    )
+    if not headings:
+        return {}
+    raw_levels = {max(1, min(block.level or 1, 3)) for block in headings}
+    if len(raw_levels) > 1:
+        return {block.id: max(1, min(block.level or 1, 3)) for block in headings}
+
+    texts = {block.id: (block.text or "").strip() for block in headings}
+    has_chinese_major = any(_CHINESE_LEVEL1_RE.match(t) for t in texts.values())
+    has_chinese_sub = any(_CHINESE_LEVEL2_RE.match(t) for t in texts.values())
+
+    heights: dict[str, float] = {}
+    for block in headings:
+        bbox = block.layout.bbox if block.layout else None
+        if bbox is not None and math.isfinite(bbox[1]) and math.isfinite(bbox[3]) and bbox[3] > bbox[1]:
+            heights[block.id] = round(bbox[3] - bbox[1], 1)
+    valid_h = sorted(heights.values())
+    median_h = valid_h[len(valid_h) // 2] if valid_h else 0.0
+    single_line_h = sorted(h for h in valid_h if median_h <= 0 or h <= median_h * 1.55)
+    top_cut, mid_cut = _cluster_heading_heights(single_line_h)
+
+    levels: dict[str, int] = {}
+    last_level = 0
+    # 当一级标题下直接出现连续同级三级标题时，将整组连续兄弟统一抬升为二级，避免仅首项升二级导致兄弟错级。
+    promoting_direct_h3_siblings = False
+    for block in headings:
+        text = texts[block.id]
+        explicit_level: int | None = None
+        if _CHINESE_LEVEL1_RE.match(text):
+            explicit_level = 1
+        elif _CHINESE_LEVEL2_RE.match(text):
+            explicit_level = 2
+        elif (has_chinese_major or has_chinese_sub) and _ARABIC_DUNHAO_RE.match(text):
+            explicit_level = 3
+        elif re.match(r"^\s*\d+\.\d+", text):
+            explicit_level = max(1, min(infer_heading_level(text), 3))
+        if explicit_level is not None:
+            level = explicit_level
+        elif _MAJOR_CHAPTER_TITLE_RE.match(text):
+            level = 1
+        elif top_cut is not None and mid_cut is not None and block.id in heights:
+            h = heights[block.id]
+            if h > median_h * 1.55 or h >= top_cut:
+                level = 1
+            elif h >= mid_cut:
+                level = 2
+            else:
+                level = 3
+        else:
+            level = 1
+        if last_level == 0 and level > 1:
+            level = 1
+            promoting_direct_h3_siblings = False
+        elif explicit_level is None and level == 3 and (last_level == 1 or promoting_direct_h3_siblings):
+            level = 2
+            promoting_direct_h3_siblings = True
+        else:
+            promoting_direct_h3_siblings = False
+        levels[block.id] = level
+        last_level = level
+    return levels
 
 
 def canonical_bytes(value: Any) -> bytes:
@@ -244,6 +473,10 @@ class RenderDecisionV2(RenderDecision):
 class RenderPlanV2(RenderPlan):
     schema_version: Literal["render-plan/v2"] = "render-plan/v2"
     renderer_policy_version: Literal["word-renderer-policy/v2", "word-renderer-policy/v3"] = "word-renderer-policy/v2"
+    layout_strategy: LayoutStrategy = Field(
+        default=LEGACY_LAYOUT_STRATEGY,
+        exclude_if=lambda value: value == LEGACY_LAYOUT_STRATEGY,
+    )
     decisions: list[RenderDecisionV2]
     operations: list[RenderOperationV2]
     table_units: list[TableUnitPlan]
@@ -379,7 +612,11 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
     ) for block in document_ir.blocks}
     sections, operations = [], []
     from app.services.renderer.image_evidence import IMAGE_GENERATION_POLICY, source_image_position
-    spans = {block_id: span for span in build_image_plan(document_ir) for block_id in span.block_ids}
+    spans = {
+        block_id: span
+        for span in build_image_plan(document_ir, layout_strategy=layout_plan.layout_strategy)
+        for block_id in span.block_ids
+    }
     source_blocks = sorted(document_ir.blocks, key=lambda block: block.order)
     figure_sections: dict[str, list[DocumentIRBlock]] = {}
     for block in source_blocks:
@@ -389,11 +626,15 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
     figure_section_ids = {block.id for headings in figure_sections.values() for block in headings}
     consumed_images = set()
     legacy = layout_plan.mode == "legacy_v1_fallback"
+    single_column = layout_plan.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
 
     def section(page, *, columns=1, start="initial", landscape=False):
         section_id = f"section_{len(sections)}"
+        planned_columns: Literal[1, 2, "inherit"] = (
+            columns if start == "continuous" or (single_column and not legacy) else "inherit"
+        )
         sections.append(RenderSection(section_id=section_id, source_page_indices=[page.index],
-            orientation="inherit" if legacy else "landscape" if landscape else "portrait", columns=columns if start == "continuous" else "inherit",
+            orientation="inherit" if legacy else "landscape" if landscape else "portrait", columns=planned_columns,
             paper_policy="inherit_or_configured" if legacy else "configured_or_a4",
             start_kind=start, page_setup=config.page_setup.model_dump(mode="json"),
             header_policy="linked_replace" if config.header.enabled else "inherit",
@@ -433,13 +674,14 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
         break_id = None
         regions = list(enumerate(page.regions))
         if not legacy:
-            text_region = _complete_two_column_text_region(page, source_blocks)
-            if text_region is not None:
-                regions = [(0, text_region)]
-            else:
-                regions = list(enumerate(complete_two_column_tails(page, source_blocks)))
-            if page_index > 0 and not new_page:
-                break_id = semantic_page_break_block_id(page, regions=[region for _, region in regions])
+            if not single_column:
+                text_region = _complete_two_column_text_region(page, source_blocks)
+                if text_region is not None:
+                    regions = [(0, text_region)]
+                else:
+                    regions = list(enumerate(complete_two_column_tails(page, source_blocks)))
+                if page_index > 0 and not new_page:
+                    break_id = semantic_page_break_block_id(page, regions=[region for _, region in regions])
             # 复用 RND-503 的图片调度：仅抽出确认组或与原生栏读序冲突的 span。
             body_ids = {block.id for region in page.regions for block in region.blocks}
             source_images = [block.id for block in source_blocks if block.id in body_ids and block.type == "image"]
@@ -483,7 +725,7 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
                     else:
                         pending.add(block.id)
                 flush_pending()
-                if anchored_spans and page_index > 0 and not new_page:
+                if not single_column and anchored_spans and page_index > 0 and not new_page:
                     break_id = semantic_page_break_block_id(page, regions=[region for _, region in regions])
         for region_index, region in regions:
             if region.kind == "two_col":
@@ -564,7 +806,13 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
                 decision.reason_codes = list(first.reason_codes)
     representative = None
     toc_region = toc_region_block_ids(document_ir, operations)
+    non_outline_headings = non_outline_heading_block_ids(document_ir) if single_column else {}
+    inferred_heading_levels = infer_document_heading_levels(document_ir, non_outline_headings) if single_column else {}
+    in_feature_list_section = False
     for operation in operations:
+        if operation.kind in {"section", "column_break", "logical_table"}:
+            in_feature_list_section = False
+            continue
         if operation.kind != "block":
             continue
         block = blocks_by_id[operation.block_ids[0]]
@@ -574,28 +822,64 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
             decision.style_group = text_annotation_style(block, "captions", alias)
             decision.named_style = (config.heading_word_style_name_for_level(block.level)
                                     if block.type == "heading" else config.normal.word_style_name)
+            in_feature_list_section = False
+        elif block.id in non_outline_headings:
+            kind = non_outline_headings[block.id]
+            if kind == "toc_title":
+                policies = [TextPolicy(mode="toc_title", style_group="toc_title")]
+            elif kind == "demoted_body":
+                policies = [TextPolicy(mode="paragraph", style_group="normal")]
+            else:
+                policies = [TextPolicy(mode="paragraph", style_group=kind)]
+            in_feature_list_section = False
         elif block.type == "heading":
-            level = max(1, min(block.level or 1, 3))
+            level = inferred_heading_levels.get(block.id, max(1, min(block.level or 1, 3)))
             policies = [TextPolicy(mode="heading", style_group=f"heading{level}", heading_level=level)]
+            in_feature_list_section = bool(
+                single_column and FEATURE_LIST_SECTION_HEADING_RE.match((block.text or "").strip())
+            )
         elif block.type == "formula":
             policies = [TextPolicy(mode="formula", style_group="normal")]
             decision.formula_strategy = "omml_subset_or_text"
+            in_feature_list_section = False
         elif block.type in {"paragraph", "list"}:
-            texts = block.list_items or [] if block.type == "list" else [block.text or ""]
-            policies = [select_text_policy(text, list_item=block.type == "list", allow_heading_inference=document_ir.schema_version == "document-ir/v1",
-                                          allow_toc=block.id in toc_region) for text in texts]
-            # table_context 原实现先占用 TOC 槽位，再采用 context 样式；保持该顺序。
-            for index, policy in enumerate(policies):
-                if policy.mode == "toc":
-                    if representative is not None:
-                        policy.mode = "coalesced"
-                        policy.representative_block_id, policy.representative_item_index = representative
-                    else:
-                        representative = (block.id, index)
-                if block.type == "paragraph" and block.metadata.get("annotation_role") == "table_context" and policy.mode != "coalesced":
-                    policy.mode, policy.style_group = "table_context", "normal"
+            # 单栏策略下忽略跨页合并残留的纯空段落（无正文且无注释），避免在 Word 中输出多余空行。
+            if single_column and block.type == "paragraph" and not (block.text or "").strip() and not text_annotations(block):
+                policies = []
+            else:
+                texts = block.list_items or [] if block.type == "list" else [block.text or ""]
+                policies = [select_text_policy(text, list_item=block.type == "list", allow_heading_inference=document_ir.schema_version == "document-ir/v1",
+                                              allow_toc=block.id in toc_region) for text in texts]
+                # 特征/应用区块内丢失项目符号的短独立条目统一按无序列表缩进，避免套用正文首行两汉字缩进。
+                if (single_column and in_feature_list_section and block.type == "paragraph"
+                        and len(policies) == 1 and policies[0].mode == "paragraph"):
+                    raw_text = (texts[0] or "").strip()
+                    if (raw_text and "\n" not in raw_text and len(raw_text) <= 80
+                            and raw_text.count("。") <= 1 and not raw_text.endswith("。")):
+                        policies[0] = TextPolicy(mode="bullet", style_group="normal")
+                elif (single_column and block.type == "paragraph"
+                        and len(policies) == 1 and policies[0].mode == "paragraph"
+                        and block.metadata.get("annotation_role") != "table_context"):
+                    raw_text = (texts[0] or "").strip()
+                    if (raw_text and "\n" not in raw_text and len(raw_text) <= 60
+                            and not raw_text.endswith(("。", "."))
+                            and _STANDALONE_FIGURE_CAPTION_RE.match(raw_text)
+                            and not _FIGURE_PROSE_REF_RE.search(raw_text)):
+                        policies[0] = TextPolicy(mode="paragraph", style_group="caption")
+                # table_context 原实现先占用 TOC 槽位，再采用 context 样式；保持该顺序。
+                for index, policy in enumerate(policies):
+                    if policy.mode == "toc":
+                        if representative is not None:
+                            policy.mode = "coalesced"
+                            policy.representative_block_id, policy.representative_item_index = representative
+                        else:
+                            representative = (block.id, index)
+                    if block.type == "paragraph" and block.metadata.get("annotation_role") == "table_context" and policy.mode != "coalesced":
+                        policy.mode, policy.style_group = "table_context", "normal"
         else:
             policies = []
+            if block.type in {"table", "image"}:
+                in_feature_list_section = False
         decision.text_policies = policies
         if policies:
             decision.style_group = policies[0].style_group
@@ -604,9 +888,13 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
     for decision in decisions.values():
         if decision.mode == "unassigned":
             decision.reason_codes = ["unassigned_layout"]
-    styles = {name: getattr(config, name).model_dump(mode="json") for name in (
+    style_names = (
         "normal", "heading1", "heading2", "heading3", "toc_title", "toc_level1", "toc_level2", "toc_level3",
-        "table_content", "table_style", "table_note", "caption", "long_table_caption")}
+        "table_content", "table_style", "table_note", "caption", "long_table_caption",
+    )
+    if single_column:
+        style_names = ("part_number", "category", *style_names)
+    styles = {name: getattr(config, name).model_dump(mode="json") for name in style_names}
     value = dict(input_ir_sha256=document_ir_hash(document_ir), resource_identity=resource_identity.model_dump(mode="json"),
         layout_mode=layout_plan.mode, styles=styles, sections=[s.model_dump(mode="json") for s in sections],
         decisions=[d.model_dump(mode="json") for d in decisions.values()], operations=[o.model_dump(mode="json") for o in operations],
@@ -656,6 +944,8 @@ def build_render_plan(document_ir: DocumentIR, *, layout_plan: LayoutPlan, effec
         decisions=list(serialized_decisions.values()),
         operations=[operation.model_dump(mode="json") for operation in operations],
         table_units=[unit.model_dump(mode="json") for unit in units])
+    if layout_plan.layout_strategy != LEGACY_LAYOUT_STRATEGY:
+        value["layout_strategy"] = layout_plan.layout_strategy
     return RenderPlanV2.model_validate({**value, "plan_sha256": content_hash(value)})
 
 

@@ -32,7 +32,8 @@ FIXED_FLAGS = frozenset({"formula_text_fallback", "image_group_uncertain", "capt
     "ir_docx_integrity:heading_count_mismatch",
     "ir_docx_integrity:table_anchor_mismatch", "ir_docx_integrity:table_row_count_mismatch", "ir_docx_integrity:table_header_mismatch",
     "ir_docx_integrity:table_geometry_mismatch", "ir_docx_integrity:table_fragment_anchor_mismatch",
-    "ir_docx_integrity:table_fragment_map_mismatch", "table_placeholder_integrity_failed", "table_noneditable_placeholder"
+    "ir_docx_integrity:table_fragment_map_mismatch", "table_placeholder_integrity_failed", "table_noneditable_placeholder",
+    "table_missing_source_notice", "image_missing_source_notice",
 }) | RENDER_EVIDENCE_CODES | QUALITY_BLOCKERS | QUALITY_WARNINGS | RENDER_RESOURCE_ERROR_CODES | TEMPLATE_CONFORMANCE_FLAGS
 COUNT_FLAG_RE = re.compile(r"(?:docx_latex_residue|docx_manual_list_markers|docx_plain_toc_entries|docx_unstyled_heading_candidates|final_promotional_page_filtered):[0-9]+\Z")
 
@@ -119,6 +120,8 @@ def build_renderer_event_summary(evidence: dict[str, Any]) -> dict[str, Any]:
         summary["schema_version"] = evidence["schema_version"]
     if evidence.get("renderer_mode") in {"layout_v2", "legacy_v1_fallback"}:
         summary["renderer_mode"] = evidence["renderer_mode"]
+    if evidence.get("layout_strategy") in {"legacy_source_layout/v1", "single_column_flow/v1"}:
+        summary["layout_strategy"] = evidence["layout_strategy"]
     for key in ("quality_flags", "layout_quality_flags", "blocking_quality_flags"):
         if key in evidence:
             value = evidence[key]
@@ -187,7 +190,7 @@ def build_renderer_event_summary(evidence: dict[str, Any]) -> dict[str, Any]:
         ("formula_summary", "formula-summary/v1", {"formula_count", "omml_count", "semantic_count", "fallback_count"}, FORMULA_REASONS),
         ("image_layout_summary", "image-layout/v1", {"accepted_group_count", "single_image_count", "uncertain_span_count", "omitted_example_count"},
          {"geometry_unavailable", "geometry_invalid", "page_or_section_boundary", "source_order_conflict", "row_alignment_insufficient",
-          "horizontal_overlap", "gap_too_large", "competing_row_membership", "caption_binding_uncertain", "external_caption_binding", "asset_unavailable", "image_size_unfit"}),
+          "horizontal_overlap", "gap_too_large", "competing_row_membership", "caption_binding_uncertain", "external_caption_binding", "asset_unavailable", "image_size_unfit", "missing_notice"}),
     )
     for key, version, numeric_fields, reasons in report_fields:
         value = evidence.get(key)
@@ -248,8 +251,8 @@ REPORT_CODES = frozenset({
     "mineru_page_gap", "mineru_block_invalid", "mineru_block_payload_invalid", "unsupported_block_type",
     "legacy_page_index_coerced", "mineru_page_order_nonmonotonic", "mineru_bbox_missing", "mineru_bbox_invalid",
     "report_limit_exceeded", "mineru_margin_payload_empty", "mineru_merged_paragraph_empty", "missing_image_asset", "invalid_image_asset",
-    "missing_table_reference", "invalid_table_reference", "empty_table_html", "invalid_table_html", "suspicious_table_html",
-    "image_asset_normalized", "image_asset_pdf_fallback",
+    "missing_table_reference", "invalid_table_reference", "empty_table_html", "invalid_table_html", "invalid_table_merge", "suspicious_table_html",
+    "image_asset_normalized", "image_asset_pdf_fallback", "render_failed",
 })
 REPORT_REASONS = frozenset({
     "absolute_or_traversal", "actual_expanded_bytes", "ambiguous_asset_reference", "conflicting_index",
@@ -489,8 +492,14 @@ def is_valid_table_rendering_evidence(value: Any) -> bool:
                     owners[fragment["block_id"]] = interval
                 cursor = interval[1]
             fragments.append(fragment)
-        if (cursor != table["expected_rows"] or any(owner not in owners
-                or not owners[owner][0] <= rows[0] < rows[1] == owners[owner][1] for owner, rows in covered_ranges)):
+        if cursor != table["expected_rows"]:
+            return False
+        max_covered_end: dict[str, int] = {}
+        for owner, rows in covered_ranges:
+            if owner not in owners or not owners[owner][0] <= rows[0] < rows[1] <= owners[owner][1]:
+                return False
+            max_covered_end[owner] = max(max_covered_end.get(owner, 0), rows[1])
+        if any(end != owners[owner][1] for owner, end in max_covered_end.items()):
             return False
         if has_missing_fragment != ("table_fragment_missing" in table_blockers):
             return False
@@ -499,9 +508,12 @@ def is_valid_table_rendering_evidence(value: Any) -> bool:
     if set(blockers) != local_blockers or set(warnings) != local_warnings:
         return False
     ids = [fragment["fragment_id"] for fragment in fragments]
+    placeholder_count = value.get("placeholder_table_block_count", 0)
+    missing_notice_count = value.get("missing_notice_table_block_count", 0)
     return (len(set(ids)) == len(ids) and
-            type(value.get("placeholder_table_block_count", 0)) is int and value.get("placeholder_table_block_count", 0) >= 0 and
-            sum(fragment.get("block_id") is not None for fragment in fragments) + value.get("placeholder_table_block_count", 0) == value["source_table_block_count"] and
-            value["source_table_block_count"] - value["consumed_block_count"] - value.get("placeholder_table_block_count", 0) == value["output_table_count"] and
+            type(placeholder_count) is int and placeholder_count >= 0 and
+            type(missing_notice_count) is int and missing_notice_count >= 0 and
+            sum(fragment.get("block_id") is not None for fragment in fragments) + placeholder_count + missing_notice_count == value["source_table_block_count"] and
+            value["source_table_block_count"] - value["consumed_block_count"] - placeholder_count - missing_notice_count == value["output_table_count"] and
             sum(fragment.get("status") == "empty" for fragment in fragments) == value["empty_fragment_count"] and
             sum(fragment.get("status") == "missing" for fragment in fragments) == value["missing_fragment_count"])

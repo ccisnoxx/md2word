@@ -23,9 +23,13 @@ TableOutputKey = Annotated[str, Field(pattern=r"^md2word-table-[0-9a-f]{32}$")]
 Checksum = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 Status = Literal["pending", "passed", "warning", "blocked"]
 NATIVE_BLOCKERS = frozenset({"table_fragment_missing", "table_render_layout_incompatible"})
-NATIVE_WARNINGS = frozenset({"table_render_header_not_removed", "table_render_continuation_uncertain"})
+NATIVE_WARNINGS = frozenset({
+    "table_render_header_not_removed", "table_render_continuation_uncertain", "table_merge_geometry_repaired",
+})
 REFERENCE_WARNINGS = frozenset({"missing_table_reference", "invalid_table_reference"})
-ISSUE_CODES = CODES | NATIVE_BLOCKERS | NATIVE_WARNINGS | REFERENCE_WARNINGS | {"table_noneditable_placeholder"}
+ISSUE_CODES = CODES | NATIVE_BLOCKERS | NATIVE_WARNINGS | REFERENCE_WARNINGS | {
+    "table_noneditable_placeholder", "table_missing_source_notice",
+}
 
 
 class TableEvidenceError(ValueError):
@@ -189,7 +193,8 @@ class EvidenceFlag(EvidenceModel):
     @model_validator(mode="after")
     def _fixed_code(self) -> Self:
         allowed = {"table_validator": CODES, "table_rendering": NATIVE_BLOCKERS | NATIVE_WARNINGS,
-                   "table_reference": REFERENCE_WARNINGS, "table_placeholder": {"table_noneditable_placeholder"}}
+                   "table_reference": REFERENCE_WARNINGS,
+                   "table_placeholder": {"table_noneditable_placeholder", "table_missing_source_notice"}}
         if (self.code not in allowed[self.producer]
                 or self.producer == "table_rendering" and self.severity != ("blocker" if self.code in NATIVE_BLOCKERS else "warning")
                 or self.producer == "table_reference" and self.severity != "warning"):
@@ -234,7 +239,8 @@ class TableEvidence(EvidenceModel):
     references: list[ReferenceEvidence]
     outputs: list[NativeOutput]
     placeholders: list[PlaceholderEvidence]
-    render_state: Literal["native", "placeholder", "mixed", "excluded_margin_artifact"]
+    missing_notice_fragment_ids: list[FragmentId] = Field(default_factory=list, exclude_if=lambda value: not value)
+    render_state: Literal["native", "placeholder", "mixed", "missing_notice", "excluded_margin_artifact"]
     flags: list[EvidenceFlag]
     status: Status
     value_column_corrections: Annotated[list[ValueColumnCorrectionEvidence], Field(min_length=1)] | None = Field(
@@ -309,16 +315,27 @@ class TableEvidence(EvidenceModel):
             _invalid("table_evidence_input")
         native = [item for output in self.outputs for item in output.fragments]
         placeholder_ids = [item.fragment_id for item in self.placeholders]
+        missing_ids = list(self.missing_notice_fragment_ids)
         native_ids = [item.fragment_id for item in native]
         if (len(set(native_ids)) != len(native_ids) or len(set(placeholder_ids)) != len(placeholder_ids)
-                or not set(native_ids + placeholder_ids) <= fragments.keys()
+                or len(set(missing_ids)) != len(missing_ids)
+                or not set(native_ids + placeholder_ids + missing_ids) <= fragments.keys()
+                or not set(missing_ids).isdisjoint(placeholder_ids)
                 or any(item.logical_group_id != self.table_id or item.owner_block_id not in self.member_block_ids for item in self.placeholders)
                 or any(item.render_owner_block_id not in self.member_block_ids for item in native)):
             _invalid("table_evidence_input")
-        expected_state = "mixed" if self.outputs and self.placeholders else "native" if self.outputs else "placeholder" if self.placeholders else "excluded_margin_artifact"
+        has_non_native = bool(self.placeholders or missing_ids)
+        expected_state = (
+            "mixed" if self.outputs and has_non_native
+            else "native" if self.outputs
+            else "mixed" if self.placeholders and missing_ids
+            else "placeholder" if self.placeholders
+            else "missing_notice" if missing_ids
+            else "excluded_margin_artifact"
+        )
         if self.render_state != expected_state:
             _invalid("table_evidence_input")
-        if self.render_state != "excluded_margin_artifact" and set(native_ids + placeholder_ids) != fragments.keys():
+        if self.render_state != "excluded_margin_artifact" and set(native_ids + placeholder_ids + missing_ids) != fragments.keys():
             _invalid("table_evidence_input")
         for output in self.outputs:
             owners = {item.fragment_id: item for item in output.fragments if item.block_id is not None}
@@ -330,13 +347,22 @@ class TableEvidence(EvidenceModel):
                     _invalid("table_evidence_input")
                 coverage = source.upstream_coverage
                 if coverage is None:
-                    if item.upstream_covered_rows is not None or item.fragment_id not in placeholder_ids:
+                    if item.upstream_covered_rows is not None or (
+                        item.fragment_id not in placeholder_ids and item.fragment_id not in missing_ids
+                    ):
                         _invalid("table_evidence_input")
                     continue
                 primary = owners.get(coverage.primary_fragment_id)
+                is_v2 = coverage.schema_version == "mineru-premerged-table-coverage/v2"
+                end_ok = (
+                    primary is not None and (
+                        coverage.row_end <= primary.retained_source_rows[1]
+                        if is_v2
+                        else coverage.row_end == primary.retained_source_rows[1]
+                    )
+                )
                 if (primary is None or item.render_owner_block_id != primary.block_id or item.fragment_id in placeholder_ids
-                        or coverage.row_start < primary.retained_source_rows[0]
-                        or coverage.row_end != primary.retained_source_rows[1]):
+                        or coverage.row_start < primary.retained_source_rows[0] or not end_ok):
                     _invalid("table_evidence_input")
                 offset = primary.output_rows[0] - primary.retained_source_rows[0]
                 if item.upstream_covered_rows != [offset + coverage.row_start, offset + coverage.row_end]:
@@ -359,6 +385,16 @@ class TableEvidence(EvidenceModel):
         expected_placeholder = [EvidenceFlag(producer="table_placeholder", code="table_noneditable_placeholder",
             severity="warning" if item.structure_recovery is not None else "blocker",
             identity=item.placeholder_id, fragment_id=item.fragment_id) for item in self.placeholders]
+        expected_placeholder.extend(
+            EvidenceFlag(
+                producer="table_placeholder",
+                code="table_missing_source_notice",
+                severity="blocker",
+                identity="table-observation:" + canonical_sha256(["table_missing_source_notice", fid]),
+                fragment_id=fid,
+            )
+            for fid in missing_ids
+        )
         if ([f for f in self.flags if f.producer == "table_reference"] != expected_reference
                 or [f for f in self.flags if f.producer == "table_placeholder"] != expected_placeholder):
             _invalid("table_evidence_input")

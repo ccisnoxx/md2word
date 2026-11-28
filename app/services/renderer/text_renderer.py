@@ -117,6 +117,13 @@ class WordTextRendererMixin:
             self._fill_list_paragraph(paragraph, text, template_config, reference_bookmarks=reference_bookmarks)
         elif policy.mode == "heading":
             self._fill_heading_paragraph(paragraph, text, policy.heading_level, template_config)
+        elif policy.mode == "toc_title":
+            # 目录标题使用 TOC Heading 样式（不在大纲 1–3 级内），避免“目录”自身被 Word 更新目录收录。
+            self._fill_paragraph(
+                paragraph, text, template_config.toc_title,
+                word_style_name=template_config.toc_title.word_style_name or "TOC Heading",
+                terminology=template_config.terminology, reference_bookmarks=reference_bookmarks,
+            )
         elif policy.mode == "formula":
             self._fill_formula_paragraph(paragraph, text, template_config)
         elif policy.mode == "table_context":
@@ -363,6 +370,53 @@ class WordTextRendererMixin:
             if config.color:
                 word_style.font.color.rgb = self._parse_color(config.color)
 
+            paragraph_format = word_style.paragraph_format
+            if config.alignment:
+                paragraph_format.alignment = self._parse_alignment(config.alignment)
+            if config.space_before is not None:
+                paragraph_format.space_before = Pt(config.space_before)
+            if config.space_after is not None:
+                paragraph_format.space_after = Pt(config.space_after)
+            if config.line_spacing is not None:
+                paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+                paragraph_format.line_spacing = config.line_spacing
+            if config.first_line_indent_pt is not None:
+                paragraph_format.first_line_indent = Pt(config.first_line_indent_pt)
+            if config.left_indent_pt is not None:
+                paragraph_format.left_indent = Pt(config.left_indent_pt)
+            if config.right_indent_pt is not None:
+                paragraph_format.right_indent = Pt(config.right_indent_pt)
+
+    def _configure_document_styles(self, styles: Any, template_config: TemplateConfigPackage) -> None:
+        """将模板 YAML 中的正文与 1–3 级标题配置同步写入 DOCX styles.xml，避免内置样式残留旧字体/字号。"""
+        targets = (
+            ("Normal", "Normal", template_config.normal),
+            ("Heading1", "Heading 1", template_config.heading1),
+            ("Heading2", "Heading 2", template_config.heading2),
+            ("Heading3", "Heading 3", template_config.heading3),
+            ("TOCHeading", "TOC Heading", template_config.toc_title),
+        )
+        for style_id, style_name, config in targets:
+            word_style = next(
+                (style for style in styles if style.style_id == style_id or style.name == style_name),
+                None,
+            )
+            if word_style is None:
+                continue
+            apply_run_fonts(
+                word_style,
+                font_name=config.font_name,
+                western_font_name=config.western_font_name,
+                complex_script_font_name=config.complex_script_font_name,
+            )
+            if config.font_size is not None:
+                word_style.font.size = Pt(config.font_size)
+            if config.bold is not None:
+                word_style.font.bold = config.bold
+            if config.italic is not None:
+                word_style.font.italic = config.italic
+            if config.color:
+                word_style.font.color.rgb = self._parse_color(config.color)
             paragraph_format = word_style.paragraph_format
             if config.alignment:
                 paragraph_format.alignment = self._parse_alignment(config.alignment)

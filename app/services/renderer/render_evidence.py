@@ -21,7 +21,11 @@ from app.services.renderer.docx_quality import (
     validate_formula_report,
     verify_docx_formula_report,
 )
-from app.services.renderer.layout_plan import LayoutPlan, build_layout_plan, image_annotations, text_annotations
+from app.services.renderer.render_plan import non_outline_heading_block_ids
+from app.services.renderer.layout_plan import (
+    LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutPlan, LayoutStrategy, build_layout_plan,
+    image_annotations, normalize_layout_strategy, text_annotations,
+)
 from app.services.renderer.image_evidence import verify_image_report
 from app.services.renderer.render_evidence_validation import (
     ensure_renderer_integrity,
@@ -78,10 +82,15 @@ LEGACY_RENDERER_EVIDENCE_KEYS = frozenset({
 _UNSET = object()
 
 
-def build_renderer_metadata(document_ir: DocumentIR, layout_plan: LayoutPlan | None = None) -> dict[str, Any]:
+def build_renderer_metadata(
+    document_ir: DocumentIR,
+    layout_plan: LayoutPlan | None = None,
+    *,
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
+) -> dict[str, Any]:
     """构造产物和事件共用的布局证据，输入质量与执行完整性分开。"""
 
-    resolved_layout_plan = layout_plan or build_layout_plan(document_ir)
+    resolved_layout_plan = layout_plan or build_layout_plan(document_ir, layout_strategy=layout_strategy)
     body_blocks = [block for block in document_ir.blocks if is_visible_body_block(block)]
     layout_block_ids = [
         block.id for page in resolved_layout_plan.pages for region in page.regions for block in region.blocks
@@ -107,6 +116,8 @@ def build_renderer_metadata(document_ir: DocumentIR, layout_plan: LayoutPlan | N
                               if document_ir.metadata.mineru_validation is not None else None),
         "mineru_validation_input": document_ir.metadata.mineru_validation_input,
     }
+    if resolved_layout_plan.layout_strategy != LEGACY_LAYOUT_STRATEGY:
+        metadata["layout_strategy"] = resolved_layout_plan.layout_strategy
     caption_blocks = [block for block in document_ir.blocks if not block.metadata.get("source_block_id")
                       and isinstance(block.metadata.get("caption_reconciliation"), dict)]
     if caption_blocks:
@@ -163,10 +174,12 @@ def build_renderer_aggregate_evidence(
     _v2_content: bool = False,
     _legacy_ir_identity: bool = False,
     _placeholder_ownership=None,
+    _layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
 ) -> dict[str, Any]:
     """生成 DOCX 证据；新报告严格核验，历史无报告保持原字段。"""
 
-    evidence = build_renderer_metadata(document_ir, layout_plan)
+    resolved_strategy = layout_plan.layout_strategy if layout_plan is not None else normalize_layout_strategy(_layout_strategy)
+    evidence = build_renderer_metadata(document_ir, layout_plan, layout_strategy=resolved_strategy)
     literal_identifiers: set[str] = set()
     if formula_report is not None:
         summary = validate_formula_report(formula_report)
@@ -186,7 +199,8 @@ def build_renderer_aggregate_evidence(
             _table_contracts=table_unit_contracts(document_ir, _table_plan) if _v2_content else None,
             _table_primary_block_ids={document_ir.blocks[unit.anchor_block_index].id
                 for unit in _table_plan.units if unit.is_group_primary} if _v2_content else None,
-            _placeholder_ownership=_placeholder_ownership, _verified_formula_report=formula_report)
+            _placeholder_ownership=_placeholder_ownership, _verified_formula_report=formula_report,
+            _layout_strategy=resolved_strategy)
         evidence["image_layout_report"] = image_layout_report
     annotation_anchors = frozenset(annotation["anchor"] for span in image_layout_report["spans"]
         for image in span["images"] for annotation in image["annotations"]) if image_layout_report is not None else frozenset()
@@ -201,11 +215,26 @@ def build_renderer_aggregate_evidence(
         evidence["quality_flags"].append("formula_text_fallback")
     if image_layout_report is not None and evidence["image_layout_summary"]["uncertain_span_count"]:
         evidence["quality_flags"].append("image_group_uncertain")
+    from app.services.document_ir.table_placeholder import (
+        missing_notice_image_block_ids, missing_notice_table_block_ids,
+    )
+    noticed_images = missing_notice_image_block_ids(document_ir)
+    noticed_tables = missing_notice_table_block_ids(document_ir)
     body_blocks = [block for block in document_ir.blocks if is_visible_body_block(block)]
-    expected_inline_shapes = sum(1 for block in body_blocks if block.type == "image") + _placeholder_count
-    expected_tables = (sum(1 for block in body_blocks if block.type == "table")
-                       if _table_plan is None else len(_table_plan.units))
-    expected_headings = sum(1 for block in body_blocks if block.type == "heading")
+    expected_inline_shapes = (
+        sum(1 for block in body_blocks if block.type == "image" and block.id not in noticed_images)
+        + _placeholder_count
+    )
+    expected_tables = (
+        sum(1 for block in body_blocks if block.type == "table" and block.id not in noticed_tables)
+        if _table_plan is None else len(_table_plan.units)
+    )
+    excluded_headings = (
+        non_outline_heading_block_ids(document_ir)
+        if resolved_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        else {}
+    )
+    expected_headings = sum(1 for block in body_blocks if block.type == "heading" and block.id not in excluded_headings)
     actual_inline_shapes = int(docx_quality.get("inline_shape_count") or 0)
     actual_tables = int(docx_quality.get("table_count") or 0)
     actual_headings = int(docx_quality.get("heading_paragraphs") or 0)
@@ -228,7 +257,11 @@ def build_renderer_aggregate_evidence(
     if evidence["layout_duplicate_block_ids"]:
         flags.append("ir_layout_integrity:duplicate_blocks")
     asset_ids = {asset.id for asset in document_ir.assets}
-    if any(block.type == "image" and (not block.asset_ref or block.asset_ref not in asset_ids) for block in body_blocks):
+    if any(
+        block.type == "image" and block.id not in noticed_images
+        and (not block.asset_ref or block.asset_ref not in asset_ids)
+        for block in body_blocks
+    ):
         flags.append("ir_docx_integrity:image_asset_missing")
     if actual_inline_shapes != expected_inline_shapes:
         flags.append("ir_docx_integrity:inline_shape_count_mismatch")
@@ -330,7 +363,8 @@ def build_renderer_evidence(document_ir: DocumentIR, word_content: bytes, layout
                             template_conformance: Any = _UNSET,
                             _table_validator_version: ValidatorVersion | None = None,
                             _table_validation_policy: TableValidationPolicy | None = None,
-                            _legacy_value_column_replay: LegacyValueColumnReplay | None = None) -> dict[str, Any]:
+                            _legacy_value_column_replay: LegacyValueColumnReplay | None = None,
+                            _layout_strategy: LayoutStrategy | None = None) -> dict[str, Any]:
     """原内容认证保持严格；恢复时只消费已存 trace，可选锚点失败局部降级。"""
     if render_result is not None:
         if formula_report is not None and formula_report != render_result.formula_report or image_layout_report is not None and image_layout_report != render_result.image_layout_report:
@@ -348,6 +382,20 @@ def build_renderer_evidence(document_ir: DocumentIR, word_content: bytes, layout
         renderer_content_contract_version = render_result.renderer_content_contract_version
         formula_source_coverage = render_result.formula_source_coverage
     from app.services.renderer.content_contract import CONTENT_VERSION, build_v2_content_evidence, content_failure
+    if render_result is not None:
+        resolved_strategy = normalize_layout_strategy(getattr(render_result.plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY))
+        if layout_plan is not None and layout_plan.layout_strategy != resolved_strategy:
+            raise render_contract_failure(ValueError("ir_render_evidence:binding_mismatch"))
+    elif _layout_strategy is not None:
+        resolved_strategy = normalize_layout_strategy(_layout_strategy)
+    elif layout_plan is not None:
+        resolved_strategy = layout_plan.layout_strategy
+    elif isinstance(render_plan, dict) and "layout_strategy" in render_plan:
+        resolved_strategy = normalize_layout_strategy(render_plan.get("layout_strategy"))
+    elif render_plan is not None and hasattr(render_plan, "layout_strategy"):
+        resolved_strategy = normalize_layout_strategy(getattr(render_plan, "layout_strategy"))
+    else:
+        resolved_strategy = LEGACY_LAYOUT_STRATEGY
     v2 = renderer_content_contract_version is not _UNSET
     if v2:
         if renderer_content_contract_version != CONTENT_VERSION or formula_source_coverage is _UNSET:
@@ -357,13 +405,15 @@ def build_renderer_evidence(document_ir: DocumentIR, word_content: bytes, layout
             expected_template_version_id=expected_template_version_id, expected_generation_policy=expected_generation_policy,
             table_validator_version=_table_validator_version or document_table_validator_version(document_ir),
             table_validation_policy=_table_validation_policy,
-            legacy_value_column_replay=_legacy_value_column_replay)
+            legacy_value_column_replay=_legacy_value_column_replay,
+            layout_strategy=resolved_strategy)
     else:
         if formula_source_coverage is not _UNSET or _has_value_column_reviews(document_ir):
             raise content_failure()
         evidence = build_renderer_aggregate_evidence(document_ir, word_content, layout_plan,
             formula_report=formula_report, image_layout_report=image_layout_report,
-            expected_template_version_id=expected_template_version_id, expected_generation_policy=expected_generation_policy)
+            expected_template_version_id=expected_template_version_id, expected_generation_policy=expected_generation_policy,
+            _layout_strategy=resolved_strategy)
     if render_result is not None:
         if v2 and (render_result.plan.schema_version != "render-plan/v2"
                    or render_result.block_evidence.schema_version != "block-render-evidence/v2"):
@@ -456,6 +506,10 @@ def validate_persisted_renderer_content(document_ir: DocumentIR, word_content: b
             legacy_policy = TableValidationPolicy(rule_severities={VALUE_COLUMN_SPAN_AMBIGUOUS: "blocker"})
             if stored.get("policy") == legacy_policy.model_dump(mode="json"):
                 table_validation_policy = legacy_policy
+    try:
+        stored_strategy = normalize_layout_strategy(metadata.get("layout_strategy"))
+    except ValueError:
+        raise content_failure("ir_render_evidence:binding_mismatch") from None
     v2 = "renderer_content_contract_version" in metadata
     if not v2 and (document_ir.metadata.source_item_ledger_scope is not None
                    or "formula_source_coverage" in metadata or _has_value_column_reviews(document_ir)):
@@ -463,6 +517,9 @@ def validate_persisted_renderer_content(document_ir: DocumentIR, word_content: b
     if v2:
         if metadata["renderer_content_contract_version"] != CONTENT_VERSION:
             raise content_failure()
+        stored_plan = metadata.get("render_plan")
+        if isinstance(stored_plan, dict) and stored_plan.get("layout_strategy", LEGACY_LAYOUT_STRATEGY) != stored_strategy:
+            raise content_failure("ir_render_evidence:binding_mismatch")
         actual = build_renderer_evidence(document_ir, word_content,
             renderer_content_contract_version=metadata["renderer_content_contract_version"],
             formula_source_coverage=metadata.get("formula_source_coverage"),
@@ -472,7 +529,8 @@ def validate_persisted_renderer_content(document_ir: DocumentIR, word_content: b
             block_anchor_evidence=metadata.get("block_anchor_evidence"),
             template_conformance=metadata.get("template_conformance", _UNSET),
             _table_validator_version=table_validator_version, _table_validation_policy=table_validation_policy,
-            _legacy_value_column_replay=legacy_value_column_replay)
+            _legacy_value_column_replay=legacy_value_column_replay,
+            _layout_strategy=stored_strategy)
         _restore_legacy_docx_quality(actual, word_content, metadata)
         ensure_renderer_integrity(actual)
         optional = {"render_trace_status", "render_plan", "block_render_evidence", "block_anchor_evidence", "block_anchor_summary"}
@@ -490,12 +548,12 @@ def validate_persisted_renderer_content(document_ir: DocumentIR, word_content: b
     if table_contract:
         from app.services.renderer.logical_table_plan import build_logical_table_render_plan
         from app.services.document_ir.table_placeholder import decode_placeholders
-        table_plan = build_logical_table_render_plan(document_ir, build_layout_plan(document_ir))
+        table_plan = build_logical_table_render_plan(document_ir, build_layout_plan(document_ir, layout_strategy=stored_strategy))
         placeholders = decode_placeholders(document_ir)
     actual = build_renderer_aggregate_evidence(document_ir, word_content,
         formula_report=metadata.get("formula_report"), image_layout_report=metadata.get("image_layout_report"),
         expected_template_version_id=expected_template_version_id, _table_plan=table_plan,
-        _placeholder_count=len(placeholders), _legacy_ir_identity=True)
+        _placeholder_count=len(placeholders), _legacy_ir_identity=True, _layout_strategy=stored_strategy)
     if table_contract:
         from app.services.renderer.table_content_evidence import _table_rendering_evidence, _build_table_evidence
         from app.services.renderer.table_placeholder_evidence import build_placeholder_evidence

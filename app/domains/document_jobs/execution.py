@@ -55,6 +55,7 @@ from app.domains.document_jobs.repository import (
 )
 from app.services.document_ir import MinerUToDocumentIRService
 from app.services.renderer import DocumentIRWordRenderer
+from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY, normalize_layout_strategy
 from app.domains.translation.audit import TranslationAuditService
 from app.domains.translation.modes import is_translation_document_job_mode
 from app.domains.translation.document_ir_translator import DocumentIRTranslationService
@@ -385,6 +386,10 @@ class DocumentJobExecutionService:
                     value_column_options = {}
                 raw_zip_path.write_bytes(raw_bytes)
                 del raw_bytes
+                single_column = (
+                    normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
+                    == SINGLE_COLUMN_LAYOUT_STRATEGY
+                )
                 result = self.document_ir_service.convert_zip(
                     raw_zip_path,
                     job_id=job.id,
@@ -392,8 +397,9 @@ class DocumentJobExecutionService:
                     document_language=job.document_language,
                     placeholder_source_loader=load_source,
                     translation_item_scope=None if direct else "annotations-v1",
-                    reviewable_table_structure=direct and replay is None,
+                    reviewable_table_structure=(direct or single_column) and replay is None,
                     table_structure_source_loader=lambda: self.rendering.placeholders.load_source(job, strict_identity=True),
+                    allow_missing_asset_notices=single_column and replay is None,
                     **value_column_options,
                 )
                 if result.document.metadata.table_structure_reviews and (

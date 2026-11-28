@@ -725,6 +725,21 @@ class FormulaRenderEvidenceTests(unittest.TestCase):
         self.assertEqual([value["formula_summary"]["fallback_count"] for value in evidence], [1, 0])
         self.assertEqual([value["formula_report"]["entries"][0]["source"]["block_id"] for value in evidence], ["f0", "f1"])
 
+    def test_datasheet_greek_quad_bracket_tag_and_cjk_numeric_footnote_render_natively(self):
+        # 显式数学边界内的常用希腊字母、\quad、方括号公式号与中文词尾数字上标脚注均原生输出，不触发文本降级。
+        for expr in (r"$\Delta\Sigma$", r"$\tau$", r"$f_{CLK}=16MHz,\quad Chop=0。$", r"$\frac{a}{b}\tag{[4]}$"):
+            with self.subTest(expr=expr):
+                span, = scan_math_spans(expr)
+                result = render_formula(span)
+                self.assertEqual(result.mode, "omml")
+        cjk_span, = scan_math_spans("表 6 噪声性能$^{1}$")
+        cjk_result = render_formula(cjk_span)
+        self.assertEqual(cjk_result.mode, "semantic_runs")
+        self.assertEqual("".join(text_of(node) for node in cjk_result.elements), "能1")
+        # 翻译保护边界仍只保护 $^{1}$ 自身，不吞并前面的中文词尾字符。
+        protected, = scan_math_spans("表 6 噪声性能$^{1}$", standalone_footnote_markers=True)
+        self.assertEqual(protected.source, "$^{1}$")
+
 
 if __name__ == "__main__":
     unittest.main()

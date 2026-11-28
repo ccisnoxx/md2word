@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 
 from docx import Document
 from docx.oxml.ns import qn
-from docx.shared import Twips
+from docx.shared import Cm, Twips
 from docx.image.exceptions import InvalidImageStreamError, UnexpectedEndOfFileError, UnrecognizedImageError
 
 from app.conversion.docx_rules.formula import canonical_sha256, output_sha256, replay_formula_output, sha256_text
@@ -24,7 +24,10 @@ from app.services.document_ir.models import DocumentIR
 from app.services.document_ir.table_annotations import (
     annotation_items, preserves_annotation_positions, read_table_annotation_source,
 )
-from app.services.renderer.layout_plan import IMAGE_GROUP_VERSION, IMAGE_GROUP_THRESHOLDS, build_image_plan, build_layout_plan, image_annotations
+from app.services.renderer.layout_plan import (
+    IMAGE_GROUP_THRESHOLDS, IMAGE_GROUP_VERSION, LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY,
+    build_image_plan, build_layout_plan, image_annotations,
+)
 from app.services.renderer.template_config import TemplateConfigPackage, TemplateParagraphStyleConfig
 from app.services.renderer.formula_renderer import WordFormulaRendererMixin
 from app.services.renderer.text_renderer import WordTextRendererMixin
@@ -35,6 +38,11 @@ IMAGE_PROJECTION_VERSION = "image-annotation-output/v1"
 IMAGE_WRITER_VERSION = "image-writer/v1"
 # B1 构建仅替换此生成常量；reader 始终解释两种原文件策略。
 IMAGE_GENERATION_POLICY = "grouped/v1"
+SINGLE_COLUMN_SIZING_POLICY = "single_column_readable/v1"
+SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU = int(Cm(2.5))
+SINGLE_COLUMN_PDF_WIDTH_BOOST = 1.15
+SINGLE_COLUMN_REFERENCE_DPI = 144
+SINGLE_COLUMN_CAPTION_RESERVE_PER_ITEM_EMU = int(Cm(0.7))
 IMAGE_TABLE_PREFIX = "md2w_image_layout:"
 IMAGE_EVIDENCE_KEYS = frozenset({"image_layout_report", "image_layout_summary", "expected_layout_table_count",
     "layout_table_count", "layout_table_count_delta", "expected_content_table_count", "content_table_count",
@@ -51,6 +59,12 @@ class _AnnotationTextRenderer(WordTextRendererMixin, WordFormulaRendererMixin):
 
 def image_anchor(block_id: str, field: str = "image") -> str:
     return "md2w_img_" + hashlib.sha256(f"{block_id}/{field}".encode()).hexdigest()[:28]
+
+
+def image_missing_notice_text(block: Any) -> str:
+    """生成无可用源图图片块的确定性可见缺失提示，供渲染器与证据校验共用。"""
+    page_hint = f"第 {block.page_index + 1} 页" if block.page_index is not None else "未知页"
+    return f"【原 PDF {page_hint}图片缺失或无法提取，请对照原 PDF 人工补图】"
 
 
 def source_image_position(block: Any) -> dict:
@@ -115,8 +129,43 @@ def section_geometry(sect_pr: Any) -> dict[str, Any]:
     return geometry
 
 
-def image_slots(blocks: list, page_width: float, geometry: dict) -> tuple[int, list[dict]]:
-    """以相邻间隔中点划 slot，半间隔已经包含在列宽内。"""
+def image_slots(
+    blocks: list,
+    page_width: float,
+    geometry: dict,
+    *,
+    single_column_sizing: bool = False,
+) -> tuple[int, list[dict]]:
+    """计算图片布局表列宽与内边距；单栏策略下采用居中满宽等分槽与上下排间距。"""
+    if single_column_sizing and blocks and page_width and page_width > 0:
+        boxes = [block.layout.bbox for block in blocks]
+        scale = geometry["effective_width"] / page_width
+        min_raw_emu = min((box[2] - box[0]) * scale for box in boxes)
+        # 源图自身过窄（单图不足 2.5 cm）时不强行拉满，保留原始比例槽以便触发 image_size_unfit 降级为单图。
+        if min_raw_emu >= SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU:
+            total_width = max(1, int(geometry["effective_width"] // 635))
+            count = len(blocks)
+            base, remainder = divmod(total_width, count)
+            outer_lr = 100
+            inner_gap_half = 180
+            top_margin = 60
+            bottom_margin = 140
+            slots = []
+            for idx in range(count):
+                width = base + (1 if idx < remainder else 0)
+                left = outer_lr if idx == 0 else inner_gap_half
+                right = outer_lr if idx == count - 1 else inner_gap_half
+                if width - left - right <= 0:
+                    left = right = 0
+                slots.append({
+                    "width": width,
+                    "left": left,
+                    "right": right,
+                    "top": top_margin,
+                    "bottom": bottom_margin,
+                    "inner_width": int(Twips(width - left - right)),
+                })
+            return total_width, slots
     boxes = [block.layout.bbox for block in blocks]
     scale = geometry["effective_width"] / page_width
     boundaries = [boxes[0][0]] + [(left[2] + right[0]) / 2 for left, right in zip(boxes, boxes[1:])] + [boxes[-1][2]]
@@ -135,9 +184,18 @@ def image_dimensions(pixel_width: int, pixel_height: int, width: int, height: in
     return round(pixel_width * scale), round(pixel_height * scale)
 
 
-def image_available_height(block: Any, geometry: dict) -> int:
-    """写入与校验共用；整页降级图要与提示同页，须让出预留高度，否则提示或分节段落会被挤到下一页。"""
-    return geometry["effective_height"] - int(block.metadata.get("notice_reserve_emu") or 0)
+def image_available_height(
+    block: Any, geometry: dict, *, annotation_count: int = 0, single_column_sizing: bool = False,
+) -> int:
+    """写入与校验共用；预留整页降级提示或单栏图注高度，避免图注被挤到下一页。"""
+    available = geometry["effective_height"] - int(block.metadata.get("notice_reserve_emu") or 0)
+    if single_column_sizing and annotation_count > 0 and not block.metadata.get("exclusive_page"):
+        reserve = min(
+            int(geometry["effective_height"] * 0.25),
+            annotation_count * SINGLE_COLUMN_CAPTION_RESERVE_PER_ITEM_EMU,
+        )
+        available = max(1, available - reserve)
+    return available
 
 
 def single_image_width(block: Any, page_width: float | None, geometry: dict) -> int:
@@ -147,6 +205,19 @@ def single_image_width(block: Any, page_width: float | None, geometry: dict) -> 
             or not all(math.isfinite(value) for value in box) or box[2] <= box[0]):
         return available
     return max(1, min(available, int(available * (box[2] - box[0]) / (page_width / geometry["columns"]))))
+
+
+def single_column_image_width(block: Any, decoded_px_width: int, page_width: float | None, geometry: dict) -> int:
+    """单栏按比例受控缩放：尊重原 PDF 占页宽比例与自然像素清晰度，避免原半栏图被拉满整页。"""
+    available = geometry["effective_width"]
+    natural_width = max(1, round(decoded_px_width * 914400 / SINGLE_COLUMN_REFERENCE_DPI))
+    box = block.layout.bbox if block.layout else None
+    if (box is not None and page_width is not None and math.isfinite(page_width) and page_width > 0
+            and all(math.isfinite(value) for value in box) and box[2] > box[0]):
+        bbox_ratio = (box[2] - box[0]) / page_width
+        pdf_proportional = max(1, round(available * bbox_ratio * SINGLE_COLUMN_PDF_WIDTH_BOOST))
+        return max(1, min(available, natural_width, pdf_proportional))
+    return max(1, min(available, natural_width))
 
 
 def annotation_projection(paragraph: Any) -> str:
@@ -184,7 +255,8 @@ def expected_annotation(text: str, inputs: dict, bookmarks: dict, *, formula_ent
 
 
 def new_image_report(document_ir: DocumentIR, *, template_config: TemplateConfigPackage, template_content: bytes | None,
-                     config_content: bytes | None, template_version_id: str | None, language: str) -> dict:
+                     config_content: bytes | None, template_version_id: str | None, language: str,
+                     layout_strategy: str = LEGACY_LAYOUT_STRATEGY) -> dict:
     terminology = template_config.terminology
     inputs = {"schema_version": IMAGE_INPUTS_VERSION, "projection_version": IMAGE_PROJECTION_VERSION,
               "writer_version": IMAGE_WRITER_VERSION, "rule_version": IMAGE_GROUP_VERSION,
@@ -196,6 +268,8 @@ def new_image_report(document_ir: DocumentIR, *, template_config: TemplateConfig
               "format_rules": {"kind": "file" if terminology is not None and terminology.content_sha256 else "builtin/format-rules/v1",
                   "content_sha256": terminology.content_sha256 if terminology is not None else None,
                   "rules": terminology.freeze_rules() if terminology is not None else []}, "spans": []}
+    if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+        inputs["sizing_policy"] = SINGLE_COLUMN_SIZING_POLICY
     return {"schema_version": IMAGE_REPORT_VERSION, "rule_version": IMAGE_GROUP_VERSION,
             "thresholds": dict(IMAGE_GROUP_THRESHOLDS), "source_ir_sha256": canonical_sha256(document_ir.model_dump(mode="json")),
             "render_inputs": inputs, "render_inputs_sha256": None, "spans": []}
@@ -227,7 +301,8 @@ def _actual_section(body: Any, child: Any) -> Any:
 def verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, *, expected_template_version_id: str | None = None,
                         expected_generation_policy: str | None = None, _legacy_ir_identity: bool = False,
                         _table_contracts=None, _placeholder_ownership=None, _table_primary_block_ids=None,
-                        _verified_formula_report: dict | None = None) -> dict:
+                        _verified_formula_report: dict | None = None,
+                        _layout_strategy: str = "legacy_source_layout/v1") -> dict:
     """源计划、冻结输入、实际包三方核验；失败不得降级为历史报告。"""
     try:
         return _verify_image_report(document_ir, content, report, expected_template_version_id=expected_template_version_id,
@@ -235,7 +310,8 @@ def verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, *
                                     legacy_ir_identity=_legacy_ir_identity, table_contracts=_table_contracts,
                                     placeholder_ownership=_placeholder_ownership,
                                     table_primary_block_ids=_table_primary_block_ids,
-                                    verified_formula_report=_verified_formula_report)
+                                    verified_formula_report=_verified_formula_report,
+                                    layout_strategy=_layout_strategy)
     except _ImageEvidenceError:
         raise
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, re.error, zipfile.BadZipFile,
@@ -246,7 +322,8 @@ def verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, *
 
 def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, *, expected_template_version_id: str | None,
                          expected_generation_policy: str | None, legacy_ir_identity: bool = False, table_contracts=None,
-                         placeholder_ownership=None, table_primary_block_ids=None, verified_formula_report: dict | None = None) -> dict:
+                         placeholder_ownership=None, table_primary_block_ids=None, verified_formula_report: dict | None = None,
+                         layout_strategy: str = "legacy_source_layout/v1") -> dict:
     _check(isinstance(report, dict) and report["schema_version"] == IMAGE_REPORT_VERSION, "报告版本")
     _check(report["rule_version"] == IMAGE_GROUP_VERSION and report["thresholds"] == IMAGE_GROUP_THRESHOLDS, "归组规则")
     from app.services.renderer.render_plan import legacy_document_ir_payload
@@ -268,8 +345,15 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
             matches_ir = source_ir_sha256 == canonical_sha256(ir_payload)
     _check(matches_ir, "原始 IR 绑定")
     inputs = report["render_inputs"]
-    _check(set(inputs) == {"schema_version", "projection_version", "writer_version", "rule_version", "generation_policy",
-                          "document_language", "template", "caption_style", "format_rules", "spans"}, "输入字段白名单")
+    base_input_keys = {"schema_version", "projection_version", "writer_version", "rule_version", "generation_policy",
+                       "document_language", "template", "caption_style", "format_rules", "spans"}
+    expected_input_keys = (
+        base_input_keys | {"sizing_policy"} if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY else base_input_keys
+    )
+    _check(set(inputs) == expected_input_keys, "输入字段白名单")
+    single_column_sizing = inputs.get("sizing_policy") == SINGLE_COLUMN_SIZING_POLICY
+    if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+        _check(single_column_sizing, "单栏图片缩放策略")
     _check(inputs["schema_version"] == IMAGE_INPUTS_VERSION and inputs["projection_version"] == IMAGE_PROJECTION_VERSION
            and inputs["writer_version"] == IMAGE_WRITER_VERSION and inputs["rule_version"] == IMAGE_GROUP_VERSION, "输入或投影版本")
     _check(report["render_inputs_sha256"] == canonical_sha256(inputs), "冻结输入 hash")
@@ -290,12 +374,14 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
            or (format_rules["kind"] == "builtin/format-rules/v1" and format_rules["content_sha256"] is None), "格式来源 hash")
     TerminologyReplacer.from_frozen_rules(format_rules["rules"])
     TemplateParagraphStyleConfig.model_validate(inputs["caption_style"])
-    plan = build_image_plan(document_ir)
+    plan = build_image_plan(document_ir, layout_strategy=layout_strategy)
     _check(len(report["spans"]) == len(plan) == len(inputs["spans"]), "span 覆盖")
+    from app.services.document_ir.table_placeholder import missing_notice_image_block_ids
+    noticed_images = missing_notice_image_block_ids(document_ir)
     blocks = {block.id: block for block in document_ir.blocks}
     assets = {asset.id: asset for asset in document_ir.assets}
     pages = {page.index: page for page in document_ir.pages}
-    legacy_layout = build_layout_plan(document_ir).mode == "legacy_v1_fallback"
+    legacy_layout = build_layout_plan(document_ir, layout_strategy=layout_strategy).mode == "legacy_v1_fallback"
     bookmarks = caption_bookmark_inventory(document_ir, table_contracts=table_contracts,
         primary_table_block_ids=table_primary_block_ids)
     formula_by_annotation: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -321,8 +407,9 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
             _check(entry["planned_mode"] == decision.mode and entry["page_index"] == decision.page_index and entry["metrics"] == dict(decision.metrics), "源计划")
             mode = entry["mode"]
             allowed = "group" if decision.mode == "group" and inputs["generation_policy"] == "grouped/v1" else "single_sequence"
-            _check(mode == allowed or (allowed == "group" and mode == "single_sequence" and entry["reasons"] in [["asset_unavailable"], ["image_size_unfit"]]), "实际写入策略")
-            _check(entry["reasons"] == list(decision.reasons) or (allowed == "group" and mode == "single_sequence" and entry["reasons"] in [["asset_unavailable"], ["image_size_unfit"]]), "拒绝原因")
+            allowed_reasons = [["asset_unavailable"], ["image_size_unfit"], ["missing_notice"]]
+            _check(mode == allowed or (allowed == "group" and mode == "single_sequence" and entry["reasons"] in allowed_reasons), "实际写入策略")
+            _check(entry["reasons"] == list(decision.reasons) or (allowed == "group" and mode == "single_sequence" and entry["reasons"] in allowed_reasons), "拒绝原因")
             geometry = frozen["geometry"]
             members = [blocks[block_id] for block_id in decision.block_ids]
             image_geometries = frozen.get("image_geometries", {})
@@ -332,10 +419,16 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
             group_slots = None
             size_unfit = False
             if downgraded:
-                # 缺资产的真实回退最终必须失败；完整图片不能借报告原因伪造缺图回退。
-                _check(entry["reasons"] != ["asset_unavailable"], "缺失资产不能作为完整产物登记")
-                group_width, group_slots = image_slots(members, pages[decision.page_index].width, geometry)
-                size_unfit = group_width <= 0 or any(slot["inner_width"] <= 0 for slot in group_slots)
+                if entry["reasons"] == ["missing_notice"]:
+                    _check(any(member.id in noticed_images for member in members), "缺失提示降级缺少实际依据")
+                else:
+                    # 缺资产的真实回退最终必须失败；完整图片不能借报告原因伪造缺图回退。
+                    _check(entry["reasons"] != ["asset_unavailable"], "缺失资产不能作为完整产物登记")
+                    group_width, group_slots = image_slots(
+                        members, pages[decision.page_index].width, geometry, single_column_sizing=single_column_sizing,
+                    )
+                    min_slot_width = SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU if single_column_sizing else 1
+                    size_unfit = group_width <= 0 or any(slot["inner_width"] < min_slot_width for slot in group_slots)
             slots = None
             table = None
             if mode == "group":
@@ -351,7 +444,9 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
                 last_body_position = table_position
                 _check(section_geometry(_actual_section(body, table)) == geometry, "所属 section 几何")
                 found_markers.add(marker)
-                width, slots = image_slots(members, pages[decision.page_index].width, geometry)
+                width, slots = image_slots(
+                    members, pages[decision.page_index].width, geometry, single_column_sizing=single_column_sizing,
+                )
                 _verify_table(table, width, slots, styles)
                 cells = table.findall("./w:tr/w:tc", _NS)
             else:
@@ -386,52 +481,75 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
                     _check(position > previous_position and position > last_body_position, "单图源顺序")
                     previous_position = position
                     last_body_position = position
+                annotations = image_annotations(block, preserve_positions=preserves_annotation_positions(document_ir))
                 inlines = paragraph.findall(".//wp:inline", _NS)
                 _check(not paragraph.findall(".//wp:anchor", _NS), "浮动图片")
-                _check(len(inlines) == 1, "图片缺失或重复")
-                from app.services.renderer.block_anchors import _paragraph_projection
-                image_nodes = _paragraph_projection(root, paragraph)
-                _check(len(image_nodes) == 3 and image_nodes[1].tag == qn("w:r")
-                       and len(image_nodes[1]) == 1 and image_nodes[1][0].tag == qn("w:drawing")
-                       and len(image_nodes[1][0]) == 1, "图片段含未登记内容")
-                inline = inlines[0]
-                _check(all(inline.get(key) == "0" for key in ("distT", "distB", "distL", "distR")), "图片对象外距")
-                _check(inline.find("./wp:docPr", _NS).get("name") == anchor, "图片对象身份")
-                extent = inline.find("./wp:extent", _NS)
-                actual_size = (int(extent.get("cx")), int(extent.get("cy")))
-                picture = inline.find("./a:graphic/a:graphicData/pic:pic", _NS)
-                transform = picture.find("./pic:spPr/a:xfrm", _NS)
-                # 原始字节和外框尺寸不变时，裁切与变换仍可破坏可见内容和比例。
-                _check(int(transform.get("rot", "0")) == 0
-                       and all(transform.get(key, "0") in {"0", "false"} for key in ("flipH", "flipV")), "图片旋转或翻转")
-                offset = transform.find("./a:off", _NS)
-                _check(offset is not None and all(int(offset.get(key)) == 0 for key in ("x", "y")), "图片内部偏移")
-                source_rect = picture.find("./pic:blipFill/a:srcRect", _NS)
-                fill_rect = picture.find("./pic:blipFill/a:stretch/a:fillRect", _NS)
-                _check(source_rect is None or all(int(source_rect.get(side, "0")) == 0 for side in ("l", "t", "r", "b")), "图片源裁切")
-                _check(fill_rect is not None and all(int(fill_rect.get(side, "0")) == 0 for side in ("l", "t", "r", "b")), "图片填充偏移")
-                picture_extent = transform.find("./a:ext", _NS)
-                _check(picture_extent is not None and (int(picture_extent.get("cx")), int(picture_extent.get("cy"))) == actual_size,
-                       "图片内部显示尺寸")
-                blip = inline.find(".//a:blip", _NS)
-                target = relations[blip.get(qn("r:embed"))]
-                path = str(PurePosixPath("word") / target)
-                _check(".." not in PurePosixPath(path).parts and not target.startswith("/"), "图片关系路径")
-                data = package.read(path)
-                digest = hashlib.sha256(data).hexdigest()
-                asset = assets.get(block.asset_ref)
-                _check(asset is not None and digest == image["asset_sha256"], "图片字节绑定")
-                if asset.checksum_sha256:
-                    _check(asset.checksum_sha256.removeprefix("sha256:") == digest, "源资产 checksum")
-                from docx.image.image import Image
-                decoded = Image.from_blob(data)
-                if downgraded and group_slots[index]["inner_width"] > 0:
-                    size_unfit |= min(image_dimensions(decoded.px_width, decoded.px_height,
-                        group_slots[index]["inner_width"], geometry["effective_height"])) <= 0
-                available = slots[index]["inner_width"] if slots else single_image_width(block, pages[decision.page_index].width if not legacy_layout and decision.page_index in pages else None, image_geometry)
-                expected_size = image_dimensions(decoded.px_width, decoded.px_height, available, image_available_height(block, image_geometry))
-                _check(actual_size == expected_size == (image["width"], image["height"]), "图片显示尺寸或比例")
-                annotations = image_annotations(block, preserve_positions=preserves_annotation_positions(document_ir))
+                if block.id in noticed_images:
+                    _check(
+                        block.asset_ref is None and image["asset_sha256"] is None
+                        and (image["width"], image["height"]) == (0, 0)
+                        and image.get("missing_notice") is True,
+                        "缺失图片提示元数据",
+                    )
+                    _check(len(inlines) == 0, "缺失图片提示不得包含图片对象")
+                    _check(
+                        "".join(paragraph.itertext()).strip().startswith(image_missing_notice_text(block)),
+                        "缺失图片提示文案",
+                    )
+                else:
+                    _check(not image.get("missing_notice"), "非缺失图片不得伪造缺失提示")
+                    _check(len(inlines) == 1, "图片缺失或重复")
+                    from app.services.renderer.block_anchors import _paragraph_projection
+                    image_nodes = _paragraph_projection(root, paragraph)
+                    _check(len(image_nodes) == 3 and image_nodes[1].tag == qn("w:r")
+                           and len(image_nodes[1]) == 1 and image_nodes[1][0].tag == qn("w:drawing")
+                           and len(image_nodes[1][0]) == 1, "图片段含未登记内容")
+                    inline = inlines[0]
+                    _check(all(inline.get(key) == "0" for key in ("distT", "distB", "distL", "distR")), "图片对象外距")
+                    _check(inline.find("./wp:docPr", _NS).get("name") == anchor, "图片对象身份")
+                    extent = inline.find("./wp:extent", _NS)
+                    actual_size = (int(extent.get("cx")), int(extent.get("cy")))
+                    picture = inline.find("./a:graphic/a:graphicData/pic:pic", _NS)
+                    transform = picture.find("./pic:spPr/a:xfrm", _NS)
+                    # 原始字节和外框尺寸不变时，裁切与变换仍可破坏可见内容和比例。
+                    _check(int(transform.get("rot", "0")) == 0
+                           and all(transform.get(key, "0") in {"0", "false"} for key in ("flipH", "flipV")), "图片旋转或翻转")
+                    offset = transform.find("./a:off", _NS)
+                    _check(offset is not None and all(int(offset.get(key)) == 0 for key in ("x", "y")), "图片内部偏移")
+                    source_rect = picture.find("./pic:blipFill/a:srcRect", _NS)
+                    fill_rect = picture.find("./pic:blipFill/a:stretch/a:fillRect", _NS)
+                    _check(source_rect is None or all(int(source_rect.get(side, "0")) == 0 for side in ("l", "t", "r", "b")), "图片源裁切")
+                    _check(fill_rect is not None and all(int(fill_rect.get(side, "0")) == 0 for side in ("l", "t", "r", "b")), "图片填充偏移")
+                    picture_extent = transform.find("./a:ext", _NS)
+                    _check(picture_extent is not None and (int(picture_extent.get("cx")), int(picture_extent.get("cy"))) == actual_size,
+                           "图片内部显示尺寸")
+                    blip = inline.find(".//a:blip", _NS)
+                    target = relations[blip.get(qn("r:embed"))]
+                    path = str(PurePosixPath("word") / target)
+                    _check(".." not in PurePosixPath(path).parts and not target.startswith("/"), "图片关系路径")
+                    data = package.read(path)
+                    digest = hashlib.sha256(data).hexdigest()
+                    asset = assets.get(block.asset_ref)
+                    _check(asset is not None and digest == image["asset_sha256"], "图片字节绑定")
+                    if asset.checksum_sha256:
+                        _check(asset.checksum_sha256.removeprefix("sha256:") == digest, "源资产 checksum")
+                    from docx.image.image import Image
+                    decoded = Image.from_blob(data)
+                    if downgraded and group_slots is not None and group_slots[index]["inner_width"] > 0:
+                        size_unfit |= min(image_dimensions(decoded.px_width, decoded.px_height,
+                            group_slots[index]["inner_width"], geometry["effective_height"])) <= 0
+                    page_w = pages[decision.page_index].width if not legacy_layout and decision.page_index in pages else None
+                    if slots:
+                        available = slots[index]["inner_width"]
+                    elif single_column_sizing:
+                        available = single_column_image_width(block, decoded.px_width, page_w, image_geometry)
+                    else:
+                        available = single_image_width(block, page_w, image_geometry)
+                    expected_height = image_available_height(
+                        block, image_geometry, annotation_count=len(annotations), single_column_sizing=single_column_sizing,
+                    )
+                    expected_size = image_dimensions(decoded.px_width, decoded.px_height, available, expected_height)
+                    _check(actual_size == expected_size == (image["width"], image["height"]), "图片显示尺寸或比例")
                 _check(len(image["annotations"]) == len(annotations), "注释覆盖")
                 paragraphs = list(container)
                 start_index = paragraphs.index(paragraph)
@@ -458,7 +576,7 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
                 _check(_keep_next(paragraph) == bool(annotations), "图片 keep 链")
                 if table is not None:
                     _check(len(paragraphs) == 1 + len(annotations) + 1, "cell 含额外内容")  # tcPr 也计入直接子节点。
-            if downgraded:
+            if downgraded and entry["reasons"] != ["missing_notice"]:
                 _check(size_unfit, "尺寸降级缺少实际依据")
         _check(len(marked) == group_count, "未登记或伪造布局表")
         all_inlines = set(root.findall(".//wp:inline", _NS))

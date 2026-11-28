@@ -124,6 +124,9 @@ def replace_degraded_pages(document: DocumentIR, rasters: dict[int, bytes], reas
     if (scope := document.metadata.source_item_ledger_scope) is not None:
         scope.annotation_block_ids = tuple(block_id for block_id in scope.annotation_block_ids
                                            if block_id not in removed_ids)
+    document.metadata.missing_asset_notices = [
+        item for item in document.metadata.missing_asset_notices if item.block_id not in removed_ids
+    ]
     document.metadata.degraded_pages = sorted([*document.metadata.degraded_pages, *records],
                                               key=lambda record: record["page_index"])
     return removed_ids, pending

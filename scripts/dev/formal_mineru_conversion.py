@@ -30,6 +30,12 @@ from app.services.document_ir.table_value_column_review import (
 )
 from app.services.renderer import DocumentIRRenderOptions, DocumentIRWordRenderer
 from app.services.renderer.block_evidence import WordRenderResult
+from app.services.renderer.layout_plan import (
+    LEGACY_LAYOUT_STRATEGY,
+    SINGLE_COLUMN_LAYOUT_STRATEGY,
+    LayoutStrategy,
+    normalize_layout_strategy,
+)
 from app.services.renderer.render_evidence import build_renderer_evidence
 from app.services.renderer.render_evidence_validation import ensure_renderer_integrity
 from app.services.renderer import image_evidence
@@ -66,6 +72,8 @@ class FormalMinerUConversionRequest:
     table_header_reviews: tuple[TableHeaderReview, ...] = ()
     table_value_column_reviews: tuple[TableValueColumnReview, ...] = ()
     auto_table_value_columns: bool = False
+    layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY
+    allow_missing_asset_notices: bool = False
 
 
 def parse_table_header_reviews(content: bytes) -> tuple[TableHeaderReview, ...]:
@@ -194,11 +202,19 @@ def run_conversion(
     table_header_reviews: tuple[TableHeaderReview, ...] = (),
     table_value_column_reviews: tuple[TableValueColumnReview, ...] = (),
     auto_table_value_columns: bool = False,
+    layout_strategy: str | None = None,
+    allow_missing_asset_notices: bool | None = None,
     **_ignored: Any,
 ) -> FormalMinerUConversionResult:
     """以兼容参数形状调用正式 DocumentIR renderer 的本地入口。"""
 
     settings = Settings()
+    resolved_layout_strategy = normalize_layout_strategy(
+        layout_strategy if layout_strategy is not None else LEGACY_LAYOUT_STRATEGY,
+    )
+    resolved_allow_missing_notices = (
+        bool(allow_missing_asset_notices) if allow_missing_asset_notices is not None else False
+    )
     resolved_template_path = _resolve_optional_path(template_path)
     resolved_layout_config_path = _resolve_optional_path(layout_config_path)
     if not no_template and resolved_template_path is None:
@@ -232,6 +248,8 @@ def run_conversion(
         table_header_reviews=table_header_reviews,
         table_value_column_reviews=table_value_column_reviews,
         auto_table_value_columns=auto_table_value_columns,
+        layout_strategy=resolved_layout_strategy,
+        allow_missing_asset_notices=resolved_allow_missing_notices,
     )
     return convert_formal_mineru_package(request)
 
@@ -257,6 +275,11 @@ def convert_formal_mineru_package(request: FormalMinerUConversionRequest) -> For
         converter = MinerUToDocumentIRService(
             pdf_crop_provider=PopplerPdfTableCropProvider() if source is not None else None,
         )
+        enable_object_fallback = (
+            bool(request.allow_missing_asset_notices)
+            and request.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+            and not request.table_value_column_reviews
+        )
         result = converter.convert_zip(
             zip_path,
             job_id=request.job_id,
@@ -265,6 +288,8 @@ def convert_formal_mineru_package(request: FormalMinerUConversionRequest) -> For
             placeholder_source_loader=(lambda: source) if source is not None else None,
             table_header_reviews=request.table_header_reviews,
             translation_item_scope="annotations-v1" if is_translation_mode(request.translation_mode) else None,
+            reviewable_table_structure=enable_object_fallback,
+            allow_missing_asset_notices=enable_object_fallback,
             table_value_column_reviews=request.table_value_column_reviews,
             auto_table_value_columns=request.auto_table_value_columns,
         )
@@ -431,6 +456,7 @@ def _render_document(
         options=DocumentIRRenderOptions(
             subscript_config_path=request.subscript_config_path,
             document_language=document_ir.metadata.document_language,
+            layout_strategy=request.layout_strategy,
         ),
     )
 

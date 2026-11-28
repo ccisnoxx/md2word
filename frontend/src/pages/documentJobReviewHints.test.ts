@@ -198,6 +198,9 @@ describe("只读复核提示的 API 与展示投影", () => {
     expect(documentReviewFlagSuggestion(flag("caption_reassociated"))).toBe("题注已按现有规则重新整理，可对照源 PDF 确认对应关系。");
     expect(documentReviewFlagSuggestion(flag("image_group_uncertain"))).toContain("图片分组尚不确定");
     expect(documentReviewFlagSuggestion(flag("docx_unstyled_heading_candidates:2"))).toContain("标题层级与样式");
+    expect(documentReviewFlagSuggestion(flag("table_missing_source_notice"))).toContain("手动补表");
+    expect(documentReviewFlagSuggestion(flag("image_missing_source_notice"))).toContain("手动补图");
+    expect(documentReviewFlagSuggestion(flag("invalid_table_merge"))).toContain("非法跨行/跨列合并");
     for (const code of ["future_code", "constructor", "__proto__", "<img onerror=alert(1)>"]) {
       expect(documentReviewFlagSuggestion(flag(code))).toBe("该提示尚无专用建议，请对照源 PDF 检查此块在 Word 中的内容与排版。");
     }
