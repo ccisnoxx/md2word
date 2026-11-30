@@ -19,7 +19,6 @@ from app.domains.files.repository import DocumentFileRepositoryProtocol
 from app.domains.files.cleanup_lock import FileRetentionCleanupLockRepositoryProtocol
 from app.domains.files.cleanup_history import FileRetentionCleanupRunHistoryRepositoryProtocol
 from app.domains.files.retention_policy import FileRetentionPolicyRepositoryProtocol
-from app.domains.jobs.repository import JobEventRepositoryProtocol
 from app.domains.resources.repository import ResourceVersionRepositoryProtocol
 from app.domains.saved_views.repository import SavedViewRepositoryProtocol
 from app.domains.templates.repository import TemplateCatalogRepositoryProtocol
@@ -40,7 +39,6 @@ from app.infrastructure.persistence.file import (
     FileDocumentJobRepository,
     FileDocumentJobTranslationBatchRepository,
     FileInternalUserRepository,
-    FileJobEventRepository,
     FilePersistenceBackend,
     FileRetentionCleanupLockRepository,
     FileRetentionCleanupRunHistoryRepository,
@@ -58,7 +56,6 @@ from app.infrastructure.persistence.mysql import (
     MysqlDocumentJobRepository,
     MysqlDocumentJobTranslationBatchRepository,
     MysqlInternalUserRepository,
-    MysqlJobEventRepository,
     MysqlPersistenceBackend,
     MysqlPersistenceConfig,
     MysqlRetentionCleanupLockRepository,
@@ -82,7 +79,6 @@ from app.infrastructure.persistence.sqlite import (
     SqliteDocumentJobRepository,
     SqliteDocumentJobTranslationBatchRepository,
     SqliteInternalUserRepository,
-    SqliteJobEventRepository,
     SqlitePersistenceBackend,
     SqliteRetentionCleanupLockRepository,
     SqliteRetentionCleanupRunHistoryRepository,
@@ -97,7 +93,6 @@ class PersistenceAdapters:
     """运行时显式持有的 metadata persistence 端口集合。"""
 
     backend_name: str
-    job_event_repository: JobEventRepositoryProtocol
     audit_event_repository: AuditEventRepositoryProtocol
     acceptance_run_repository: AcceptanceRunRepositoryProtocol
     document_file_repository: DocumentFileRepositoryProtocol
@@ -125,7 +120,6 @@ def build_file_persistence_adapters(data_dir: Path, *, initialize: bool = True) 
     backend = FilePersistenceBackend(data_dir, initialize=initialize)
     return PersistenceAdapters(
         backend_name="file",
-        job_event_repository=FileJobEventRepository(backend),
         audit_event_repository=FileAuditEventRepository(backend),
         acceptance_run_repository=FileAcceptanceRunRepository(backend),
         document_file_repository=FileDocumentFileRepository(backend),
@@ -153,7 +147,6 @@ def build_sqlite_persistence_adapters(database_path: Path, *, initialize: bool =
     backend = SqlitePersistenceBackend(database_path, initialize=initialize)
     return PersistenceAdapters(
         backend_name="database",
-        job_event_repository=SqliteJobEventRepository(backend),
         audit_event_repository=SqliteAuditEventRepository(backend),
         acceptance_run_repository=SqliteAcceptanceRunRepository(backend),
         document_file_repository=SqliteDocumentFileRepository(backend),
@@ -186,7 +179,6 @@ def build_mysql_persistence_adapters(
     backend = MysqlPersistenceBackend(config, connect_factory=connect_factory, initialize=initialize)
     return PersistenceAdapters(
         backend_name="mysql",
-        job_event_repository=MysqlJobEventRepository(backend),
         audit_event_repository=MysqlAuditEventRepository(backend),
         acceptance_run_repository=MysqlAcceptanceRunRepository(backend),
         document_file_repository=MysqlDocumentFileRepository(backend),

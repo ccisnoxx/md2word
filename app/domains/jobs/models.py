@@ -2,9 +2,7 @@ from __future__ import annotations
 
 # app/domains/jobs/models.py: 定义 jobs 的核心记录模型、双层内部状态和向外兼容的 status 投影。
 
-from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -249,31 +247,3 @@ def sync_source_pdf_compatibility_fields(job: JobRecord) -> JobRecord:
             "mineru_result_zip_url": context.result_zip_url,
         }
     )
-
-
-class JobFile(BaseModel):
-    file_type: Literal["source_package", "source_pdf", "parsed_result_package", "translation_request", "translation_trace", "result_docx"]
-    path: str
-    storage_backend: Literal["local", "object"] = "local"
-    object_key: str | None = None
-    public_url: str | None = None
-    size_bytes: int | None = None
-    sha256: str | None = None
-    download_url: str | None = None
-    created_at: datetime = Field(default_factory=utc_now)
-
-
-class JobEvent(BaseModel):
-    stage: str
-    message: str
-    status: Literal["accepted", "running", "succeeded", "failed", "skipped"]
-    error_code: str | None = None
-    details: dict[str, Any] = Field(default_factory=dict)
-    trace_id: str
-    created_at: datetime = Field(default_factory=utc_now)
-
-
-@dataclass(slots=True)
-class UploadedPackage:
-    source_filename: str
-    temp_path: Path

@@ -22,7 +22,7 @@ from scripts.dev import formal_mineru_conversion
 from scripts.dev.run_local_mineru_conversion import configure_logging, normalize_translation_mode
 
 
-DEFAULT_CONFIG_PATH = ROOT / "scripts" / "dev" / "local_mineru_debug_config.json"
+DEFAULT_CONFIG_PATH = ROOT / "scripts" / "dev" / "local_mineru_debug_direct_config.json"
 PATH_KEYS = {
     "input_path",
     "output_path",
@@ -66,7 +66,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--config",
         default=str(DEFAULT_CONFIG_PATH),
-        help="JSON config path. Defaults to scripts/dev/local_mineru_debug_config.json.",
+        help="JSON config path. Defaults to scripts/dev/local_mineru_debug_direct_config.json.",
     )
     return parser.parse_args(argv)
 

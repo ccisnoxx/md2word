@@ -107,14 +107,6 @@ entries:
     doc_path: docs/api/ops.md
     status: current
     note: "Admin-only 真实集成控制面、Phase 7 Slack webhook pilot、alert delivery adapter contract/fake parity、S3 delete LocalStack/fake parity、provider cancellation 语义核查、只读 recovery action registry 和 exact-target preview 合同。"
-  - entry: jobs
-    category: endpoint
-    source_files:
-      - app/api/v1/router.py
-      - docs/api/openapi.json
-    doc_path: docs/api/jobs.md
-    status: removed
-    note: "Legacy /api/v1/jobs endpoint family 已从 v1 router 移除；新客户端使用 Files + Document Jobs。"
   - entry: files
     category: endpoint
     source_files:
@@ -278,16 +270,6 @@ guides:
     doc_path: docs/dev/backend-local-setup-and-architecture.md
     status: current
     note: "后端最小架构和本地启动说明。"
-  - slug: backend-architecture-baseline-and-issues
-    category: dev-guide
-    doc_path: docs/dev/backend-architecture-baseline-and-issues.md
-    status: draft
-    note: "后端现状架构基线、job 生命周期视图和优先级问题清单。"
-  - slug: backend-pdf-online-completion-change-summary
-    category: dev-guide
-    doc_path: docs/dev/backend-pdf-online-completion-change-summary.md
-    status: current
-    note: "PDF 在线链路从 callback 停在 parsed 演进到自动 completed 的对外变更摘要与已拍板 API 选择。"
   - slug: backend-local-minimal-env-and-commands
     category: dev-guide
     doc_path: docs/dev/backend-local-minimal-env-and-commands.md
@@ -303,11 +285,6 @@ guides:
     doc_path: docs/dev/term-rule-set-versioning-guide.md
     status: current
     note: "Term Rule Set 草稿、发布、设默认和回滚使用指南。"
-  - slug: term-assets-sql-versioning
-    category: dev-guide
-    doc_path: docs/dev/term-assets-sql-versioning.md
-    status: approved
-    note: "术语规则和翻译术语 SQL 唯一真源、proposal、版本发布、job 绑定和导入导出设计。"
   - slug: term-assets-sql-versioning-tasks
     category: implementation-plan
     doc_path: docs/dev/term-assets-sql-versioning-tasks.md
@@ -318,11 +295,6 @@ guides:
     doc_path: docs/dev/translation-profile-and-segment-trace-guide.md
     status: current
     note: "Translation Profile 草稿、发布、设默认、回滚和 translation_trace 读取指南。"
-  - slug: backend-design-implementation-plan
-    category: dev-guide
-    doc_path: docs/dev/backend-design-implementation-plan.md
-    status: draft
-    note: "后端设计分阶段实现计划。"
   - slug: runbook
     category: dev-guide
     doc_path: docs/runbooks/backend.md

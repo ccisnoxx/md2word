@@ -53,7 +53,6 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
     return AppRuntime(
         settings=resolved_settings,
         persistence_adapters=adapters,
-        job_event_repository=adapters.job_event_repository,
         audit_event_repository=adapters.audit_event_repository,
         acceptance_run_repository=adapters.acceptance_run_repository,
         document_file_repository=adapters.document_file_repository,

@@ -33,7 +33,7 @@ Evidence:
 
 Domain code should depend on narrow repository protocols in `app/domains/**/repository.py`. Examples:
 
-- `app/domains/jobs/repository.py` 仅保留共享 `JobEventRepositoryProtocol`；正式任务端口位于 `app/domains/document_jobs/repository.py`。
+- 正式任务端口位于 `app/domains/document_jobs/repository.py`（旧 `app/domains/jobs/repository.py` 已移除）。
 - `app/infrastructure/persistence/factory.py` returns a concrete `PersistenceAdapters` object containing implementations for the selected backend.
 - `app/main.py` builds the adapters, passes them to the `app/composition/*` assembly functions, and stores them on `AppRuntime`.
 
@@ -63,8 +63,7 @@ Do not add ORM migrations or PostgreSQL assumptions inside feature work unless t
 
 The dominant adapter pattern stores Pydantic model payloads as JSON and keeps a small number of indexed columns for lookup/sorting/status:
 
-- 正式主记录由 `document_jobs.py` 写入 `document_jobs.payload`，事件使用 `job_events.payload`。
-- 三种后端的 `jobs.py` 仅保留 `JobEvent` 事件仓储；其余旧 snapshot/file/message 仓储已删除。
+- 正式主记录由 `document_jobs.py` 写入 `document_jobs.payload`，事件使用 `job_events.payload`（旧三种后端的 `jobs.py` 均已删除）。
 - file 正式任务写 `document_jobs/<id>/job.json` 与 `events.jsonl`，正式文件由 `files.py` 写 `document_files/`。
 - `file/backend.py` 通过临时文件与 `replace()` 写 JSON，通过追加 JSONL 写事件。
 

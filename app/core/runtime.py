@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from app.domains.document_jobs.recovery import DocumentJobRecoveryService
     from app.domains.document_jobs.use_cases import DocumentJobUseCases
     from app.domains.files.repository import DocumentFileRepositoryProtocol
-    from app.domains.jobs.repository import JobEventRepositoryProtocol
     from app.domains.saved_views.repository import SavedViewRepositoryProtocol
     from app.domains.users.repository import InternalUserRepositoryProtocol
     from app.infrastructure.persistence import PersistenceAdapters
@@ -32,7 +31,6 @@ class AppRuntime:
 
     settings: Settings
     persistence_adapters: PersistenceAdapters
-    job_event_repository: JobEventRepositoryProtocol
     audit_event_repository: AuditEventRepositoryProtocol
     acceptance_run_repository: AcceptanceRunRepositoryProtocol
     document_file_repository: DocumentFileRepositoryProtocol

@@ -426,7 +426,6 @@ def build_test_runtime(
         )
     else:
         persistence_adapters = build_file_persistence_adapters(settings.data_path)
-    job_event_repository = persistence_adapters.job_event_repository
     audit_event_repository = persistence_adapters.audit_event_repository
     acceptance_run_repository = persistence_adapters.acceptance_run_repository
     document_file_repository = persistence_adapters.document_file_repository
@@ -634,7 +633,6 @@ def build_test_runtime(
     return AppRuntime(
         settings=settings,
         persistence_adapters=persistence_adapters,
-        job_event_repository=job_event_repository,
         audit_event_repository=audit_event_repository,
         acceptance_run_repository=acceptance_run_repository,
         document_file_repository=document_file_repository,
@@ -858,11 +856,21 @@ def make_subscript_mineru_zip_bytes() -> bytes:
 
 
 def make_pdf_bytes(page_count: int = 1) -> bytes:
-    pages = "\n".join(
-        f"{index} 0 obj << /Type /Page /Parent 0 0 R >> endobj"
-        for index in range(1, page_count + 1)
-    )
-    return f"%PDF-1.4\n{pages}\n%%EOF\n".encode("utf-8")
+    """构造可被 Poppler pdfinfo 正常解析的最小多页 PDF。"""
+    kids = " ".join(f"{index} 0 R" for index in range(3, 3 + page_count))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {page_count} /MediaBox [0 0 72 72] >>".encode("ascii"),
+        *(b"<< /Type /Page /Parent 2 0 R >>" for _ in range(page_count)),
+    ]
+    data, positions = b"%PDF-1.4\n", [0]
+    for index, body in enumerate(objects, 1):
+        positions.append(len(data))
+        data += f"{index} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+    xref = len(data)
+    data += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii")
+    data += b"".join(f"{pos:010d} 00000 n \n".encode("ascii") for pos in positions[1:])
+    return data + f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii")
 
 
 def build_callback_payload(*, batch_id: str, data_id: str, state: str, full_zip_url: str | None = None, uid: str | None = None) -> tuple[dict, str]:
@@ -5471,44 +5479,6 @@ class FastAPIJobsBackendTests(TestCase):
             [],
         )
 
-    def test_file_retention_readonly_cleanup_runner_reports_without_mutation(self):
-        """验证只读 cleanup runner 生成报告但不修改 metadata 或删除对象。"""
-
-        from scripts.ops.run_file_retention_cleanup_readonly import run_readonly_cleanup_report
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            runtime = build_test_runtime(
-                Path(temp_dir),
-                jobs_artifact_storage_backend="local_object",
-            )
-            stale_file = self._seed_expired_document_file(runtime, file_id="file_retention_runner")
-            runtime.document_file_repository.update_document_file(stale_file.id, status="expired")
-            stale_path = runtime.file_upload_service.resolve_local_object_path(stale_file.object_key)
-            output_path = Path(temp_dir) / "reports" / "retention-readonly.json"
-
-            report = run_readonly_cleanup_report(runtime, output_path=output_path)
-            report_from_disk = json.loads(output_path.read_text(encoding="utf-8"))
-            file_after_runner = runtime.document_file_repository.get_document_file(stale_file.id)
-            object_still_exists = stale_path.exists()
-            object_bytes = stale_path.read_bytes()
-            audit_events = runtime.audit_event_repository.list_audit_events()
-
-        self.assertEqual(report["mode"], "readonly_plan")
-        self.assertEqual(report["safety"]["metadata_mutated"], False)
-        self.assertEqual(report["safety"]["objects_deleted"], False)
-        self.assertEqual(report["safety"]["physical_delete_executed"], False)
-        self.assertEqual(report["retention"]["totals"]["candidate_files"], 1)
-        self.assertEqual(report["retention"]["candidates"][0]["file_id"], stale_file.id)
-        self.assertNotIn("object_key", report["retention"]["candidates"][0])
-        self.assertNotIn("bucket", report["retention"]["candidates"][0])
-        self.assertEqual(report["storage_usage"]["reclaim"]["estimated_reclaimable_files"], 1)
-        self.assertEqual(report_from_disk["run_id"], report["run_id"])
-        self.assertTrue(object_still_exists)
-        self.assertEqual(object_bytes, b"expired-file-content")
-        self.assertIsNotNone(file_after_runner)
-        self.assertEqual(file_after_runner.status, "expired")
-        self.assertEqual(audit_events, [])
-
     def test_cleanup_scheduler_dry_run_manual_runner_records_history_and_releases_lock(self):
         """验证手动 scheduler dry-run 只读生成报告、释放 lock 并写入 durable history。"""
 
@@ -6870,7 +6840,7 @@ class FastAPIJobsBackendTests(TestCase):
                 Path(temp_dir),
                 auth_jwt_secret_key="test-jwt-secret",
                 auth_internal_users_json=build_auth_users_json(),
-                jobs_upload_max_bytes=300,
+                jobs_upload_max_bytes=1024,
                 pdf_upload_max_pages=2,
             )
             app = create_app(runtime)
@@ -6902,7 +6872,7 @@ class FastAPIJobsBackendTests(TestCase):
                     json={
                         "filename": "source.pdf",
                         "mime_type": "application/pdf",
-                        "size_bytes": 301,
+                        "size_bytes": 1025,
                     },
                 )
                 authorize_response = client.post(

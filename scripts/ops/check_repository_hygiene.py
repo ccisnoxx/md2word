@@ -16,9 +16,6 @@ import sys
 
 # 仅豁免已审查部署行；修改行内容会使指纹失效，不能借同一文件加入新地址。
 PRIVATE_IP_EXCEPTIONS = {
-    ".trellis/tasks/11-06-list-loading-performance/production-switch-plan.md": {
-        "83c67f31bb61243f8c1f8cd7a19f6f79c66f153dd2b24707705d2cb4ea4ace43": "生产切换计划记录现有监听与代理协议边界",
-    },
     "deploy/nginx/md2word-api.962850.xyz.conf": {
         "208f2a75d49eaf08feb7916992b2ad0490c230d2f4f42b0a0a6e86f3d818af89": "现有 HTTP 私网监听配置",
         "fee23d5e892786ac10fe3b0d6b1550cde442590c68cb3adea8df237e728da957": "现有 HTTPS 私网监听配置",
