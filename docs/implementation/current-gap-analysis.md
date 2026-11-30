@@ -7,7 +7,8 @@ doc_status: historical
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  保留 e51e6ccd 基线与 2026-11-06 局部判断；2026-11-10 只静态复核扩展阶段、table context 及含未提交 translation_execution.py 的调用位置，其他旧判断未全面复核，未做运行或整项 AC 验收。 依据与内容身份：.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b1-implementation.md。
+  此前治理记录：保留 e51e6ccd 基线与 2026-11-06 局部判断；2026-11-10 只静态复核扩展阶段、table context 及含未提交 translation_execution.py 的调用位置，其他旧判断未全面复核，未做运行或整项 AC 验收。 依据与内容身份：.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b1-implementation.md。
+  2026-11-22 仅静态核对并修正 D33-04 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # 当前实现与目标差距
@@ -77,7 +78,7 @@ verification_scope: >-
 | table context | `TableContextBuilder` 已通过 `table_contexts` 接入 Provider 请求，`translation_table_context_enabled` 默认关闭（2026-11-10 静态复核） | 启用与语义质量须独立验收 | 已有接入，未验证运行效果 |
 | 四方向正式回归 | 当前 P1 manifest 主要 en2zh | 每方向独立 | 缺失 |
 
-局部复核依据：[DocumentIRTranslationService](../../app/domains/translation/document_ir_translator.py) 的 `build_provider_request()` 经共享准备逻辑调用 `validator.prepare()`，将编码 items 交给 Provider；同步 `translate()` 在 `validator.validate()` 成功后消费恢复结果，全部批次通过后才回填。2026-11-10 工作区中，[Document Jobs execution](../../app/domains/document_jobs/execution.py) 组合的[翻译执行协作者](../../app/domains/document_jobs/translation_execution.py)复用同一准备与校验入口，并在 fan-in 时调用 `validate_persisted()` 复核持久化结果及证据；该提取尚未提交，因此核验 SHA 为 null。具体合同见 [Codec Spec](../../.trellis/spec/backend/protected-token-codec.md) 和 [翻译完整性 Spec](../../.trellis/spec/backend/translation-integrity-validator.md)。这些实现只覆盖已支持的有限技术语法及逐项多重集一致性，不保证任意型号/公式、参数语义关联或目标语言正确；文字复核没有验证真实 Provider、四方向正式实译或线上/Word 验收。
+局部复核依据：[DocumentIRTranslationService](../../app/domains/translation/document_ir_translator.py) 的 `build_provider_request()` 经共享准备逻辑调用 `validator.prepare()`，将编码 items 交给 Provider；同步 `translate()` 在 `validator.validate()` 成功后消费恢复结果，全部批次通过后才回填。2026-11-10 工作区中，[Document Jobs execution](../../app/domains/document_jobs/execution.py) 组合的[翻译执行协作者（原单文件名 `translation_execution.py`；当前包入口）](../../app/domains/document_jobs/translation_execution/__init__.py)复用同一准备与校验入口，并在 fan-in 时调用 `validate_persisted()` 复核持久化结果及证据；该提取尚未提交，因此核验 SHA 为 null。具体合同见 [Codec Spec](../../.trellis/spec/backend/protected-token-codec.md) 和 [翻译完整性 Spec](../../.trellis/spec/backend/translation-integrity-validator.md)。这些实现只覆盖已支持的有限技术语法及逐项多重集一致性，不保证任意型号/公式、参数语义关联或目标语言正确；文字复核没有验证真实 Provider、四方向正式实译或线上/Word 验收。
 
 表格上下文的静态依据为 [TableContextBuilder](../../app/domains/translation/table_context.py)、上述翻译服务、[配置默认值](../../app/core/config.py)和[应用接线](../../app/main.py)。上下文是独立的请求输入，不能仅从 `TranslationTextItem` 的 id/text 字段推断缺失；当前 Manifest 的 TR-404 仍需按 AC 与验收记录另行对账。
 

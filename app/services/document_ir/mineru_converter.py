@@ -53,6 +53,7 @@ from app.services.document_ir.models import (
     DocumentIRBlockType,
     DocumentIRMetadata,
     DocumentIRPage,
+    MissingAssetNotice,
     SourceItemLedgerScope,
 )
 from app.services.document_ir.page_degradation import (
@@ -146,6 +147,7 @@ class MinerUToDocumentIRService:
         value_column_observation_deadline: float | None = None,
         value_column_page_lineage: PdfValueColumnPageLineage | None = None,
         value_column_frozen_page_equivalence: PdfValueColumnPageEquivalence | None = None,
+        allow_missing_asset_notices: bool = False,
     ) -> MinerUToDocumentIRResult:
         """读取 MinerU 结果 zip，生成 DocumentIR v2 和待登记图片资产。"""
 
@@ -193,6 +195,7 @@ class MinerUToDocumentIRService:
                     translation_item_scope=translation_item_scope,
                     reviewable_table_structure=reviewable_table_structure,
                     table_structure_source_loader=table_structure_source_loader,
+                    allow_missing_asset_notices=allow_missing_asset_notices,
                 )
             except MinerUPackageError as error:
                 validator.add_package_error(error)
@@ -227,11 +230,13 @@ class MinerUToDocumentIRService:
         translation_item_scope: AnnotationTranslationScope | None,
         reviewable_table_structure: bool,
         table_structure_source_loader: Callable[[], PdfCropSource] | None,
+        allow_missing_asset_notices: bool = False,
     ) -> MinerUToDocumentIRResult:
         """执行既有归一化与映射，归一化证据仍由当前 validator 统一限额。"""
         validation_report = validator.report
         blocks: list[DocumentIRBlock] = []
         annotation_block_ids: list[str] = []
+        image_missing_notices: list[MissingAssetNotice] = []
         image_assets: list[MinerUImageAsset] = []
         ir_assets: list[DocumentIRAsset] = []
         quality_flags: list[str] = []
@@ -265,7 +270,11 @@ class MinerUToDocumentIRService:
         legacy_degradation_blocks = [
             block for block in raw_blocks if block.get("_mineru_degradable") not in recoverable_table_pointers
         ]
-        reconciled = reconcile_captions(raw_blocks)
+        reconciled = (
+            reconcile_captions(raw_blocks, allow_inline_caption_split=True)
+            if allow_missing_asset_notices
+            else reconcile_captions(raw_blocks)
+        )
         if any(result.evidence and result.evidence["status"] == "uncertain" for result in reconciled):
             quality_flags.append("caption_binding_uncertain")
         source_type_counts = Counter(block["_mineru_source"]["source_type"] for block in raw_blocks)
@@ -279,8 +288,10 @@ class MinerUToDocumentIRService:
         page_width_by_index = {page.index: page.width for page in pages}
         # 图片回退与表格占位共用同一次源 PDF 加载。
         source_loader = functools.cache(placeholder_source_loader) if placeholder_source_loader is not None else None
-        fallback_crops = self._crop_image_fallbacks(raw_blocks, pages, validator, source_loader,
-                                                    source_file_id=source_file_id)
+        fallback_crops = self._crop_image_fallbacks(
+            raw_blocks, pages, validator, source_loader,
+            source_file_id=source_file_id, allow_missing_asset_notices=allow_missing_asset_notices,
+        )
         degradable_pages = {parse_page_index(block) for block in legacy_degradation_blocks if block.get("_mineru_degradable")}
         if degradable_pages and (None in degradable_pages or self.page_rasterizer is None or source_loader is None
                                  or not self.degradation_policy.allows(len(degradable_pages), len(pages))):
@@ -349,7 +360,30 @@ class MinerUToDocumentIRService:
                 asset_id = f"asset_{block_id}"
                 asset_ref = asset_id
                 fallback_pointer = raw_block.get("_mineru_image_fallback")
-                if raw_block.get("_mineru_degradable") is not None:
+                missing_notice_pointer = raw_block.get("_mineru_image_missing_notice")
+                if missing_notice_pointer is not None:
+                    # 单栏对象级容错：源图缺失且无法裁图时保留可见缺失提示与全部题注，不降级整页。
+                    asset_ref = None
+                    metadata["missing_asset_notice"] = True
+                    issue = next(
+                        (
+                            item for item in validation_report.blockers
+                            if item.json_pointer == missing_notice_pointer
+                            and item.code in {"missing_image_asset", "invalid_image_asset"}
+                        ),
+                        None,
+                    )
+                    reason = issue.code if issue is not None else "missing_image_asset"
+                    image_missing_notices.append(
+                        MissingAssetNotice(
+                            block_id=block_id,
+                            object_kind="image",
+                            source_pointer=missing_notice_pointer,
+                            page_index=page_index,
+                            reason=reason,
+                        )
+                    )
+                elif raw_block.get("_mineru_degradable") is not None:
                     # 回退失败但可整页降级：该页随后整体替换为页面图像，此处不登记资产。
                     asset_ref = None
                 elif fallback_pointer is not None:
@@ -463,6 +497,7 @@ class MinerUToDocumentIRService:
                 source_block_count=len(raw_blocks),
                 source_type_counts=dict(sorted(source_type_counts.items())),
                 mineru_validation=validation_report,
+                missing_asset_notices=image_missing_notices,
                 source_item_ledger_scope=SourceItemLedgerScope(
                     version="source-item-ledger-scope/v1", annotation_block_ids=tuple(annotation_block_ids),
                 ),
@@ -480,7 +515,9 @@ class MinerUToDocumentIRService:
         if table_header_reviews:
             attach_table_header_reviews(document, table_header_reviews, table_sources.checksum, source_loader)
         if same_document_layout is not None and content_list_path.name.endswith("content_list_v2.json"):
-            attach_upstream_table_coverage(document, *same_document_layout)
+            attach_upstream_table_coverage(
+                document, *same_document_layout, allow_flexible=allow_missing_asset_notices,
+            )
         if reviewable_table_structure:
             reference_assets = attach_table_references(document, table_references)
             structure_source = functools.cache(table_structure_source_loader) if table_structure_source_loader else source_loader
@@ -488,6 +525,8 @@ class MinerUToDocumentIRService:
                 placeholder_assets, removed, preserved_pages = preserve_table_structures(
                     document, table_references, invalid_html_pointers=recoverable_table_pointers,
                     source_loader=structure_source, crop_provider=self.pdf_crop_provider, page_rasterizer=self.page_rasterizer,
+                    allow_missing_notice=allow_missing_asset_notices,
+                    prefer_native_merge_repair=allow_missing_asset_notices,
                 )
                 image_assets[:] = [item for item in image_assets if item.block_id not in removed]
                 image_assets.extend(MinerUImageAsset(
@@ -497,7 +536,10 @@ class MinerUToDocumentIRService:
                 asset_ids = {asset.id for asset in document.assets}
                 reference_assets = [item for item in reference_assets if item.asset_id in asset_ids]
                 for review in document.metadata.table_structure_reviews:
-                    validator.mark_preserved_table(review.source_pointer, review.reason, page_index=review.page_index)
+                    if review.preserved_as == "missing_notice":
+                        validator.mark_missing_notice_table(review.source_pointer, review.reason, page_index=review.page_index)
+                    else:
+                        validator.mark_preserved_table(review.source_pointer, review.reason, page_index=review.page_index)
                 validation_report.sort_details()
             except TablePlaceholderError as error:
                 error.mineru_validation_report = validation_report
@@ -535,8 +577,9 @@ class MinerUToDocumentIRService:
 
     def _crop_image_fallbacks(self, raw_blocks: list[dict[str, Any]], pages: list[DocumentIRPage],
                               validator: MinerUArtifactValidator, source_loader: Callable[[], PdfCropSource] | None,
-                              *, source_file_id: str) -> dict[str, tuple[bytes, dict[str, Any]]]:
-        """逐块尝试源 PDF 裁切后统一结算：全部成功才继续；任一失败则所有失败块恢复为原中止错误后抛出。"""
+                              *, source_file_id: str,
+                              allow_missing_asset_notices: bool = False) -> dict[str, tuple[bytes, dict[str, Any]]]:
+        """逐块尝试源 PDF 裁切；允许缺失提示时记录单图缺失，否则回落到整页降级或中止。"""
         pages_by_index = {page.index: page for page in pages}
         crops: dict[str, tuple[bytes, dict[str, Any]]] = {}
         failed: list[str] = []
@@ -552,6 +595,11 @@ class MinerUToDocumentIRService:
         for pointer in crops:
             validator.resolve_image_fallback(pointer, recovered=True)
         failed_blocks = [block for block in raw_blocks if block.get("_mineru_image_fallback") in set(failed)]
+        if allow_missing_asset_notices:
+            for block in failed_blocks:
+                # 保留源校验中的非中止 blocker 以阻断发布，但不触发整页栅格或中止草稿生成。
+                block["_mineru_image_missing_notice"] = block["_mineru_image_fallback"]
+            return crops
         if any(parse_page_index(block) is None for block in failed_blocks):
             self._abort_deferred(raw_blocks, validator, extra=failed)
         for block in failed_blocks:

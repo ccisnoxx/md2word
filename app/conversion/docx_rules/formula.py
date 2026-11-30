@@ -26,6 +26,8 @@ FORMULA_REASONS = frozenset({"unsupported_command", "invalid_syntax", "unsupport
 EQ_MATH_OPEN_RE = re.compile(r"<eq(?:\s[^>]*)?>", re.IGNORECASE)
 _MATH_CLOSINGS = {"dollar": "$", "display_dollar": "$$", "paren": r"\)", "bracket": r"\]", "eq": "</eq>"}
 _FOOTNOTE_MARKER = re.compile(r"\^\{(\([0-9]+\)(?:[ \t\n]*\([0-9]+\))*)\}")
+_CJK_NUMERIC_SUP_EXPR = re.compile(r"^\^\{([0-9]+(?:\s*,\s*[0-9]+)*)\}$")
+_CJK_BASE_SUP_EXPR = re.compile(r"^([\u4e00-\u9fff])\^\{([0-9]+(?:\s*,\s*[0-9]+)*)\}$")
 _PLAIN_PREFIX = re.compile(r"[A-Za-z0-9]+[ \t\n]+")
 
 
@@ -245,6 +247,14 @@ def content_math_spans(text: str) -> tuple[MathSpan, ...]:
             if base:
                 value = BeautifulSoup(base.group(0), "html.parser").get_text().strip()
                 spans[index] = MathSpan(base.start(), span.end, text[base.start():span.end], value + span.expression.lstrip(), span.boundary)
+            elif (span.boundary in {"dollar", "paren"} and span.start > 0
+                  and "\u4e00" <= text[span.start - 1] <= "\u9fff"
+                  and _CJK_NUMERIC_SUP_EXPR.fullmatch(span.expression.strip())):
+                # 中文词尾紧跟的纯数字上标脚注（如“噪声性能$^{1}$”）保留前字作为宿主，不破坏孤立 $^{2}$ 降级合同。
+                spans[index] = MathSpan(
+                    span.start - 1, span.end, text[span.start - 1 : span.end],
+                    text[span.start - 1] + span.expression.strip(), span.boundary,
+                )
     for start, end, _closed in _semantic_script_ranges(text):
         while start > 0 and ((text[start - 1].isascii() and text[start - 1].isalnum())
                              or "Α" <= text[start - 1] <= "Ω" or "α" <= text[start - 1] <= "ω"):
@@ -289,8 +299,16 @@ def scan_math_spans(text: str, *, standalone_footnote_markers: bool = False) -> 
     spans = content_math_spans(text)
     if not standalone_footnote_markers:
         return spans
-    # 翻译可独立保护明确分隔的脚注号，空格前的自然词仍交给译者。
-    return tuple(marker[0] if (marker := _spaced_footnote_marker(span)) else span for span in spans)
+    # 翻译可独立保护明确分隔的脚注号，空格前或紧邻中文词尾的自然文字仍交给译者。
+    result: list[MathSpan] = []
+    for span in spans:
+        if (marker := _spaced_footnote_marker(span)) is not None:
+            result.append(marker[0])
+        elif _CJK_BASE_SUP_EXPR.fullmatch(span.expression.strip()):
+            result.append(MathSpan(span.start + 1, span.end, span.source[1:], span.expression[1:], span.boundary))
+        else:
+            result.append(span)
+    return tuple(result)
 
 
 def formula_block_span(text: str) -> MathSpan:
@@ -376,6 +394,8 @@ def render_formula(span: MathSpan, *, _legacy_spaced_footnote: bool = False) -> 
             marker, visible = spaced
             prefix = span.source[:marker.start - span.start]
             return FormulaRenderResult("semantic_runs", (_word_run(prefix), _word_run(visible, superscript=True)))
+        if not _legacy_spaced_footnote and (cjk_sup := _CJK_BASE_SUP_EXPR.fullmatch(span.expression.strip())) is not None:
+            return FormulaRenderResult("semantic_runs", (_word_run(cjk_sup[1]), _word_run(cjk_sup[2], superscript=True)))
         math = _OmmlParser(span.expression).parse()
         return FormulaRenderResult("omml", (math,))
     except FormulaParseError as error:
@@ -635,10 +655,26 @@ class _OmmlParser:
             if len(group) != 1 or group[0].tag != qn("m:r"):
                 raise FormulaParseError("unsupported_structure")
             value = group[0].find(qn("m:t")).text or ""
-            if not re.fullmatch(r"[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*", value):
+            if not re.fullmatch(
+                r"(?:\[[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*\]|\([A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*\)|[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*)",
+                value,
+            ):
                 raise FormulaParseError("unsupported_structure")
-            return self._math_run(f" ({value})")
-        symbol = {"vee": "∨", "to": "→", "eta": "η"}.get(command, GREEK_AND_TEXT_COMMANDS.get(command))
+            return self._math_run(f" {value}" if value[:1] in "([{" else f" ({value})")
+        if command in {"quad", "qquad", "enspace", "thinspace"}:
+            return self._math_run({
+                "quad": "\u2001", "qquad": "\u2001\u2001", "enspace": "\u2002", "thinspace": "\u2009",
+            }[command])
+        # 显式数学边界内补充常用希腊字母与符号，避免扩充全局裸命令表导致正文中的 \eta 等被误判为公式。
+        symbol = {
+            "vee": "∨", "to": "→", "eta": "η",
+            "Gamma": "Γ", "Lambda": "Λ", "Pi": "Π", "pi": "π",
+            "Sigma": "Σ", "sigma": "σ", "Psi": "Ψ", "omega": "ω",
+            "Xi": "Ξ", "xi": "ξ", "Upsilon": "Υ", "upsilon": "υ",
+            "epsilon": "ε", "varepsilon": "ε", "zeta": "ζ", "iota": "ι",
+            "kappa": "κ", "nu": "ν", "tau": "τ", "chi": "χ",
+            "propto": "∝", "degree": "°",
+        }.get(command, GREEK_AND_TEXT_COMMANDS.get(command))
         if symbol is None:
             raise FormulaParseError("unsupported_command")
         return self._math_run(symbol)

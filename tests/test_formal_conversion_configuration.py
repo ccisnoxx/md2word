@@ -16,7 +16,6 @@ from app.clients import openai_sdk
 from app.core import conversion_config
 from app.domains.translation import modes
 from scripts.dev import (
-    migrate_md2word_main_sandbox,
     run_local_mineru_conversion,
     run_local_mineru_debug_config,
     run_local_mineru_quality_matrix,
@@ -79,12 +78,6 @@ class FormalConversionConfigurationTests(TestCase):
             ("TRANSLATION_PROMPT_VERSION", "translation-minimal-v1"),
         ):
             self.assertEqual(getattr(modes, name), expected)
-        namespace = {}
-        with mock.patch.dict(os.environ, {"MD2WORD_OFFICIAL_REPO": str(conversion_config.ROOT_DIR)}):
-            exec(migrate_md2word_main_sandbox.build_compat_config(conversion_config.ROOT_DIR), namespace)
-        self.assertIs(namespace["APP_CONFIG"], conversion_config.APP_CONFIG)
-        self.assertIs(namespace["ROOT_DIR"], conversion_config.ROOT_DIR)
-        self.assertEqual(namespace["__all__"], ["APP_CONFIG", "ROOT_DIR"])
 
     def test_sdk_probe_and_model_fallback_keep_import_time_semantics(self):
         original_import = builtins.__import__

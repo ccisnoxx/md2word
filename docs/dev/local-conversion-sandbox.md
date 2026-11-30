@@ -55,10 +55,10 @@ ${PROJECT_ROOT}
   - en2zh：`--config scripts/dev/local_mineru_debug_en2zh_config.json`
   - ru2zh：`--config scripts/dev/local_mineru_debug_ru2zh_config.json`
 
-默认直接运行脚本时使用 direct 配置兼容文件：
+默认直接运行脚本时使用 direct 配置文件：
 
 ```text
-scripts/dev/local_mineru_debug_config.json
+scripts/dev/local_mineru_debug_direct_config.json
 ```
 
 点击运行后，脚本会读取该 JSON 配置，解析路径，然后调用：
@@ -312,24 +312,6 @@ ru2zh 验收样本可以单独运行：
 如果某个本地样例需要长期回归，应沉淀到：
 
 [component-pdf-regression-governance.md](component-pdf-regression-governance.md)
-
-## Sandbox 审计
-
-检查 `md2word_main` 是否仍存在活动复制代码：
-
-```bash
-.venv/bin/python scripts/dev/audit_conversion_sandbox.py \
-  --sandbox-root ${SANDBOX_ROOT} \
-  thin
-```
-
-盘点历史样例资产：
-
-```bash
-.venv/bin/python scripts/dev/audit_conversion_sandbox.py \
-  --sandbox-root ${SANDBOX_ROOT} \
-  samples --json
-```
 
 不要通过复制 `md2word_main/app/conversion` 来解决差异。转换行为修复必须进入正式项目的 DocumentIR/renderer 核心，并配套测试或样例回归。
 

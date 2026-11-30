@@ -33,7 +33,7 @@ Evidence:
 
 Domain code should depend on narrow repository protocols in `app/domains/**/repository.py`. Examples:
 
-- `app/domains/jobs/repository.py` 仅保留共享 `JobEventRepositoryProtocol`；正式任务端口位于 `app/domains/document_jobs/repository.py`。
+- 正式任务端口位于 `app/domains/document_jobs/repository.py`（旧 `app/domains/jobs/repository.py` 已移除）。
 - `app/infrastructure/persistence/factory.py` returns a concrete `PersistenceAdapters` object containing implementations for the selected backend.
 - `app/main.py` builds the adapters, passes them to the `app/composition/*` assembly functions, and stores them on `AppRuntime`.
 
@@ -63,8 +63,7 @@ Do not add ORM migrations or PostgreSQL assumptions inside feature work unless t
 
 The dominant adapter pattern stores Pydantic model payloads as JSON and keeps a small number of indexed columns for lookup/sorting/status:
 
-- 正式主记录由 `document_jobs.py` 写入 `document_jobs.payload`，事件使用 `job_events.payload`。
-- 三种后端的 `jobs.py` 仅保留 `JobEvent` 事件仓储；其余旧 snapshot/file/message 仓储已删除。
+- 正式主记录由 `document_jobs.py` 写入 `document_jobs.payload`，事件使用 `job_events.payload`（旧三种后端的 `jobs.py` 均已删除）。
 - file 正式任务写 `document_jobs/<id>/job.json` 与 `events.jsonl`，正式文件由 `files.py` 写 `document_files/`。
 - `file/backend.py` 通过临时文件与 `replace()` 写 JSON，通过追加 JSONL 写事件。
 
@@ -83,14 +82,26 @@ Do not format user or request values directly into SQL strings.
 
 - `MysqlPersistenceBackend.connect()` 成功提交、异常回滚、退出关闭；与读取会话共用 `_transaction(connection)` 的原有规则。
 - `SqlitePersistenceBackend.connect()` 成功退出时提交，随后关闭连接。
-- 默认仍为每个仓储操作的短连接/短事务；异常列表只在下述局部读取会话中复用物理连接，不形成跨操作事务。没有通用查询构造器、ORM事务管理器或跨领域事务框架。
+- 默认仍为每个仓储操作的短连接/短事务；下述用户集合写会话构成同领域原子写边界，异常列表读取会话只复用物理连接而不合并事务。没有通用查询构造器、ORM事务管理器或跨领域事务框架。
+
+### 内部用户集合的原子写会话（D08-12）
+
+- `InternalUserRepositoryProtocol.write_session()` 产出局部 `InternalUserWriteSessionProtocol`。创建、字段更新、管理员重置密码、自改密码、首次配置导入这五处生产写者必须先进入会话，再从绑定 writer 读取最新账号/管理员集合、执行业务判断和保存。最后有效管理员规则归 users service；登录、JWT 签发和 Bearer 验证保持只读。
+- 集合沿用全局 `role=admin && status=active` 定义。已有有效管理员不能因合法账号变更耗尽；两个已鉴权的竞争请求串行判断，后继按原合同返回 `409 last_admin_conflict`。密码或资料更新也须锁内读改写，不能用旧整记录撤销已提交的角色、组织或 token_version 变化。
+- file 在稳定 `internal_users.lock` 上复用跨进程锁，取得后才读 JSON；绑定 writer 只改局部集合，成功退出且有保存时一次 replace。不得锁被替换的 JSON inode或在线删除锁文件。SQLite 在首次账号读取前 `BEGIN IMMEDIATE`，同连接读取/保存。MySQL 同一短事务的首条账号查询完整锁定当前 PRIMARY 用户集合并消费结果，随后才进行同连接读取/保存；具体 SQL 以 `mysql/internal_users.py` 为准，不先建立旧 RR 一致读快照。
+- 所有账号写入串行；MySQL 每次写锁定现存用户集合，代价随用户数增长。绑定 writer 不重入公共 save、不开第二写连接，不替换共享 service/backend 属性。字段 provided、逐字段版本递增、无变化不保存和提交后审计保持原合同；存储/提交失败显式传播，不转换成最后管理员冲突或自动重试。
+- 主仓储的 `save_internal_user(record)` 保留原签名、返回及独立调用条件，内部进入一次写会话。它仍是低级整记录保存，不新增领域检查或自动合并锁外旧模型；领域安全依赖五处生产写者使用锁内最新值，不可只锁 save。
+- 首次配置导入保留锁外配置 IO，锁内再次判空：非空跳过，仍空才整批保存并统一提交。提交前失败时 DB 回滚整批、file 不留下半批；不增加配置必须含管理员的要求。MySQL 空库并发启动仍可能显式死锁失败，不承诺全部成功。
+- 不新增 DDL、payload 字段、依赖或运行配置。file replace 不扩张为掉电/任意共享文件系统保证；旧写者不遵守新边界，实际启用须排空旧请求并统一切换全部账号写实例，回退旧写者会重开竞争窗口。
+
+必要验证覆盖真实 file 双进程、SQLite 独立连接、原两管理员三种竞争、旧快照写者、失败释放、bootstrap 整批回滚和低级 save 兼容。fake MySQL 仅验证 SQL/事务形状；真实 MySQL 8.4 的独立连接、RR 等待/当前读与失败释放证据另行取得。实际执行范围和结果见[任务验证记录](../../tasks/11-22-last-active-admin-concurrency/research/implementation-validation.md)，不以默认 skip 代替真实引擎证据。
 
 ### 异常列表的局部读取会话
 
 **1. 范围与触发。** 线上分类逐条文件/保护读取反复建连是已测瓶颈。仅异常列表的首次有效复核与分类采用请求级会话；参数校验、起始时钟和搜索归一化先完成，分类结束立即关闭，页内动作仍复用 `observed_result_view`。详情、诊断、下载和POST默认路径不加入会话。
 
 **2. 签名。** `DocumentFileReaderProtocol` 只提供 `get_document_file(file_id) -> DocumentFileRecord | None` 与 `is_document_file_protected(file_id) -> bool`；`DocumentFileRepositoryProtocol.read_session() -> AbstractContextManager[DocumentFileReaderProtocol]`。
-`MysqlPersistenceBackend.read_session()` 产出 `Callable[[], AbstractContextManager[Any]]` 作为逐操作连接上下文；`MysqlDocumentFileRepository(..., read_connect=None)` 的局部实例仅让上述两方法使用它。service的 `list_visible_jobs`、`_effective_job`、`build_incident_classification_view`、`_build_result_read_view`、`_get_completed_result_file`、`_ensure_file_not_expired` 接受可选关键词 `file_reader`，缺省仍用原仓储。
+`MysqlPersistenceBackend.read_session()` 产出 `Callable[[], AbstractContextManager[Any]]` 作为逐操作连接上下文；`MysqlDocumentFileRepository(..., read_connect=None)` 的局部实例仅让上述两方法使用它。请求级接线在 `app/domains/document_jobs/incidents.py`，读取责任链在 `use_cases/queries.py`、`read_model.py` 和 `access.py`；相关方法显式传递可选 `file_reader`，缺省仍用原仓储。
 
 **3. 合同。** MySQL第一次读取才建物理连接，零读取不建连；每次原操作独立提交/回滚，下一次取得新的事务观察，绝不把会话改成长RR快照。会话退出关闭连接，不自动重连、重试、缓存或跳过读取。局部仓储与显式reader不修改共享service/backend的连接模式。file/SQLite会话无状态，复用原仓储行为。没有新增HTTP字段、数据库列或环境配置；写方法及锁定读取继续使用原 `backend.connect()`。
 
@@ -185,7 +196,7 @@ with file_repository.read_session() as reader:
 
 ## CON-103 状态投影与回填
 
-`DocumentJob` 的 `quality_status`、`review_status`、`delivery_status`、`quality_summary` 由 payload 权威保存；SQLite/MySQL 的同名投影列必须与同一连接写入同步，file backend 复用既有 job lock。复核只允许通过 `update_document_job_review_if_current` 比较当前 generation 和 result ID；`backfill_document_job_state_if_missing` 只补缺键，保留旧 QA、时间戳和未知 raw 键。SQLite/MySQL schema maintenance 或显式迁移失败时不降级写入，fake MySQL 仅证明 SQL/回滚调用形状，真实 InnoDB 与部署文件系统仍是线上启用门。
+`DocumentJob` 的 `quality_status`、`review_status`、`delivery_status`、`quality_summary` 由 payload 权威保存；SQLite/MySQL 的投影列必须与同一连接写入同步：三个状态列同名，`quality_summary` 映射为 `quality_summary_json`（编码 owner 为 `delivery_state.document_job_state_columns`），file backend 复用既有 job lock。复核只允许通过 `update_document_job_review_if_current` 比较当前 generation 和 result ID；`backfill_document_job_state_if_missing` 只补缺键，保留旧 QA、时间戳和未知 raw 键。SQLite/MySQL schema maintenance 或显式迁移失败时不降级写入，fake MySQL 仅证明 SQL/回滚调用形状，真实 InnoDB 与部署文件系统仍是线上启用门。
 
 ## DocumentJob 列表查询下推
 

@@ -5,10 +5,13 @@ import type {
   DocumentFileSummaryResponse,
   DocumentLanguage,
   DocumentJobActionId,
+  DocumentJobDeliveryStatus,
   DocumentJobDisabledReason,
   DocumentJobDownloadAvailability,
   DocumentJobMode,
+  DocumentJobQualityStatus,
   DocumentJobResponse,
+  DocumentJobReviewStatus,
   DocumentJobStage,
   DocumentJobStatus,
   DocumentReviewBlockFlagResponse,
@@ -137,6 +140,105 @@ export function documentJobModeTranslationMode(mode: DocumentJobMode): Translati
 
 export function documentJobModeSupportsTranslationQa(mode: DocumentJobMode): boolean {
   return documentJobModeDefinitions[mode].supportsTranslationQa;
+}
+
+export type DocumentLanguageOption = {
+  value: DocumentLanguage;
+  label: string;
+  mineruHint: string;
+};
+
+export const documentLanguageOptions: DocumentLanguageOption[] = [
+  { value: "auto", label: "自动识别", mineruHint: "使用当前环境默认 MinerU 语言包" },
+  { value: "zh", label: "中文", mineruHint: "冻结绑定 MinerU ch 语言包" },
+  { value: "en", label: "英文", mineruHint: "冻结绑定 MinerU en 语言包" },
+  { value: "ru", label: "俄文", mineruHint: "冻结绑定 MinerU east_slavic 语言包" },
+];
+
+export const documentLanguageText: Record<DocumentLanguage, string> = {
+  auto: "自动识别",
+  zh: "中文",
+  en: "英文",
+  ru: "俄文",
+};
+
+export function normalizeDocumentLanguage(value?: string | null): DocumentLanguage | "" {
+  if (value === "auto" || value === "zh" || value === "en" || value === "ru") {
+    return value;
+  }
+  return "";
+}
+
+export function documentLanguageLabel(value?: string | null): string {
+  const normalized = normalizeDocumentLanguage(value);
+  if (normalized) {
+    return documentLanguageText[normalized];
+  }
+  return value && value.trim() ? value : "-";
+}
+
+export function documentLanguageMineruHint(value?: string | null): string {
+  const normalized = normalizeDocumentLanguage(value);
+  if (!normalized) {
+    return "";
+  }
+  return documentLanguageOptions.find((option) => option.value === normalized)?.mineruHint || "";
+}
+
+export const jobQualityStatusText: Record<DocumentJobQualityStatus, string> = {
+  pending: "待检查",
+  passed: "通过",
+  warning: "警告",
+  blocked: "阻断",
+};
+
+export function jobQualityStatusTagType(status?: DocumentJobQualityStatus | null): "success" | "warning" | "danger" | "info" {
+  if (status === "passed") {
+    return "success";
+  }
+  if (status === "warning") {
+    return "warning";
+  }
+  if (status === "blocked") {
+    return "danger";
+  }
+  return "info";
+}
+
+export const jobReviewStatusText: Record<DocumentJobReviewStatus, string> = {
+  unreviewed: "未复核",
+  approved: "已批准",
+  needs_fix: "需修正",
+  blocked: "已阻断",
+};
+
+export function jobReviewStatusTagType(status?: DocumentJobReviewStatus | null): "success" | "warning" | "danger" | "info" {
+  if (status === "approved") {
+    return "success";
+  }
+  if (status === "needs_fix") {
+    return "warning";
+  }
+  if (status === "blocked") {
+    return "danger";
+  }
+  return "info";
+}
+
+export const jobDeliveryStatusText: Record<DocumentJobDeliveryStatus, string> = {
+  internal_draft: "内部草稿",
+  ready_to_publish: "待发布",
+  published: "已发布",
+};
+
+export function jobDeliveryStatusTagType(status?: DocumentJobDeliveryStatus | null): "success" | "warning" | "danger" | "info" {
+  if (status === "published") {
+    return "success";
+  }
+  if (status === "ready_to_publish") {
+    return "warning";
+  }
+  return "info";
 }
 
 export const translationQaStatusText: Record<TranslationQaStatus, string> = {
@@ -461,6 +563,13 @@ export function documentJobQualityFlagText(flag: string): string {
     layout_caption_binding: "标题绑定",
     layout_footnote_binding: "脚注绑定",
     missing_image_asset: "图片资产缺失",
+    invalid_image_asset: "图片资产无效",
+    table_noneditable_placeholder: "表格非编辑占位",
+    table_missing_source_notice: "表格缺失提示（无源图）",
+    image_missing_source_notice: "图片缺失提示（无源图）",
+    invalid_table_merge: "表格合并结构异常",
+    invalid_table_html: "表格 HTML 结构异常",
+    empty_table_html: "表格内容为空",
     empty_content_list: "解析内容为空",
     unsupported_block_type: "不支持的块类型",
     docx_quality_unavailable: "DOCX 质量证据不可用",
@@ -497,6 +606,11 @@ export function documentReviewFlagSuggestion(flag: DocumentReviewBlockFlagRespon
     layout_caption_binding: "请对照源 PDF 检查题注与所属图片、表格的排版关系。",
     table_continuation_uncertain: "跨页表格的延续关系尚不确定，请检查各页表头与行列对应关系。",
     table_noneditable_placeholder: "表格使用不可编辑占位，请对照源 PDF 检查完整性与可编辑要求。",
+    table_missing_source_notice: "表格结构异常且无可用源图，Word 草稿已写入可见缺失提示并阻断发布，请对照源 PDF 手动补表。",
+    image_missing_source_notice: "图片资产缺失且无法裁图恢复，Word 草稿已写入可见缺失提示并阻断发布，请对照源 PDF 手动补图。",
+    invalid_table_merge: "表格存在非法跨行/跨列合并，请对照源 PDF 核对表格保留形式与内容完整性。",
+    invalid_table_html: "表格 HTML 结构异常，请对照源 PDF 核对表格保留形式与内容完整性。",
+    empty_table_html: "源表格内容为空，请对照源 PDF 确认是否需要人工补表。",
   };
   const code = flag.code.split(":")[0];
   return Object.prototype.hasOwnProperty.call(suggestions, code)
@@ -531,6 +645,16 @@ function buildDocumentJobQualityEvidenceItems(
   addEvidenceItem(items, "DocumentIR", documentIrFile?.id || job.document_ir_file_id, true);
   addEvidenceItem(items, "Schema", readString(resultMetadata.schema_version) || readString(irMetadata.schema_version), true);
   addEvidenceItem(items, "Renderer", readString(resultMetadata.renderer_mode), true);
+  const layoutStrategy = readString(resultMetadata.layout_strategy);
+  if (layoutStrategy) {
+    const strategyLabel =
+      layoutStrategy === "single_column_flow/v1"
+        ? "单栏重排（single_column_flow/v1）"
+        : layoutStrategy === "legacy_source_layout/v1"
+          ? "旧源版式（legacy_source_layout/v1）"
+          : layoutStrategy;
+    addEvidenceItem(items, "排版策略", strategyLabel, false);
+  }
   addEvidenceItem(items, "Layout pages", readDisplayValue(resultMetadata.layout_page_count ?? irMetadata.layout_page_count), true);
   addEvidenceItem(items, "Layout blocks", readDisplayValue(resultMetadata.layout_block_count ?? irMetadata.layout_block_count), true);
   addEvidenceItem(items, "可编辑内容", readBooleanDisplayValue(docxQuality.editable_content_available), true);

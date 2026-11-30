@@ -20,7 +20,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D07-10、D07-11、D07-12 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -112,9 +113,9 @@ MINERU_UID=...
 
 - callback 必须带 `checksum`
 - 算法：`sha256(uid + job.mineru_callback_seed + content)`
-- `uid` 缺失时会回退 `MINERU_UID`
+- 先确认共享 MinerU 绑定可读，再依次使用 payload 顶层 `uid`、规范化 `data.uid`、有效配置 UID；运行时绑定优先，文件不存在时才读环境配置
 - job 缺 `mineru_callback_seed` 时返回 `409`
-- `uid` 和 `MINERU_UID` 都缺失时返回 `503`
+- payload 与有效配置都没有 UID 时返回 `503`；运行时绑定损坏同样返回 `503 mineru_config_invalid`，不回退环境变量
 
 ### 结果 URL 规则
 
@@ -156,21 +157,20 @@ document_jobs：
 
 - `status -> failed`
 - `error_code -> mineru_failed`
-- `mineru_status -> failed`
 - 追加事件：
   - `mineru_callback_received`
-  - `mineru_callback_failed`
+  - 后续 Worker 对同代 `running/parsing` 任务成功执行条件失败更新时追加 `stage_failed`（`error_code=mineru_failed`）；HTTP `200` 只表示 callback 已接收入队
 
 ### 其他 state
 
 - 保持当前 job 主状态不变，一般仍为 `parsing`
-- 仅更新 `mineru_status`
+- Worker 消费后追加 `mineru_callback_processed`，在事件 payload 的 `mineru_state` 中记录状态，不更新 legacy `mineru_status` 字段
 
 ## 常见错误
 
 | 场景 | 状态码 | 说明 |
 |---|---|---|
-| `MINERU_UID` 缺失且 payload 也没有 `uid` | `503` | 无法按官方规则校验 checksum |
+| payload 与有效配置均缺 UID，或运行时绑定损坏 | `503` | 无法按官方规则校验 checksum |
 | checksum 缺失 | `400` | 不接受未签名 callback |
 | checksum 错误 | `403` | callback 内容可能被篡改 |
 | payload 缺 `batch_id/data_id` | `400` | 无法匹配任务 |

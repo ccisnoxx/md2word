@@ -16,9 +16,7 @@ from docx import Document
 
 from app.services.document_ir.integrity import DocumentIntegrityError
 from scripts.dev import (
-    audit_conversion_sandbox,
     formal_mineru_conversion,
-    migrate_md2word_main_sandbox,
     run_local_mineru_conversion,
     run_local_mineru_debug_config,
 )
@@ -234,8 +232,46 @@ class LocalMinerUConversionCliTests(TestCase):
         self.assertEqual(kwargs["input_path"], "mineru-package")
         self.assertEqual(kwargs["output_path"], "out.docx")
         self.assertEqual(kwargs["layout_config_path"], "layout.yaml")
+        self.assertEqual(kwargs["layout_strategy"], "single_column_flow/v1")
+        self.assertIs(kwargs["allow_missing_asset_notices"], True)
         self.assertEqual(kwargs["translation_mode"], "en2zh")
         self.assertEqual(kwargs["translation_trace_output"], "trace.json")
+
+    def test_build_conversion_kwargs_supports_legacy_layout_strategy_override(self) -> None:
+        args = run_local_mineru_conversion.parse_args(
+            ["--layout-strategy", "legacy_source_layout/v1", "mineru-package"]
+        )
+        kwargs = run_local_mineru_conversion.build_conversion_kwargs(args)
+        self.assertEqual(kwargs["layout_strategy"], "legacy_source_layout/v1")
+        self.assertIs(kwargs["allow_missing_asset_notices"], False)
+
+    def test_formal_adapter_single_column_strategy_with_missing_notice_outputs_openable_docx(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "missing-notice.zip"
+            payload = [
+                {"type": "text", "text": "Editable body before missing image.", "page_idx": 0},
+                {"type": "image", "img_path": "images/absent.png", "image_caption": ["Figure 1. Absent"], "page_idx": 0},
+            ]
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("sample_content_list_v2.json", json.dumps(payload))
+            result = formal_mineru_conversion.run_conversion(
+                input_path=str(package),
+                output_path=str(root / "single_col.docx"),
+                template_path=None,
+                layout_config_path=None,
+                subscript_config=None,
+                no_template=True,
+                use_mineru_header_footer=False,
+                document_language="en",
+                translation_mode="direct",
+                layout_strategy="single_column_flow/v1",
+                allow_missing_asset_notices=True,
+            )
+            self.assertEqual(result.renderer_metadata["layout_strategy"], "single_column_flow/v1")
+            texts = [p.text for p in Document(result.output_docx_path).paragraphs if p.text.strip()]
+            self.assertIn("Editable body before missing image.", texts)
+            self.assertTrue(any("图片缺失或无法提取" in text for text in texts))
 
     def test_build_conversion_kwargs_accepts_ru2zh_alias(self) -> None:
         args = run_local_mineru_conversion.parse_args(
@@ -491,9 +527,9 @@ class LocalMinerUDebugConfigTests(TestCase):
     def test_repo_debug_configs_target_project_local_mineru_result(self) -> None:
         repo_root = Path.cwd()
 
-        default_kwargs = run_local_mineru_debug_config.build_conversion_kwargs(
-            repo_root / "scripts/dev/local_mineru_debug_config.json",
-            repo_root=repo_root,
+        self.assertEqual(
+            run_local_mineru_debug_config.DEFAULT_CONFIG_PATH,
+            repo_root / "scripts/dev/local_mineru_debug_direct_config.json",
         )
         direct_kwargs = run_local_mineru_debug_config.build_conversion_kwargs(
             repo_root / "scripts/dev/local_mineru_debug_direct_config.json",
@@ -508,14 +544,12 @@ class LocalMinerUDebugConfigTests(TestCase):
             repo_root=repo_root,
         )
 
-        for kwargs in (default_kwargs, direct_kwargs, en2zh_kwargs, ru2zh_kwargs):
+        for kwargs in (direct_kwargs, en2zh_kwargs, ru2zh_kwargs):
             self.assertIsNone(kwargs["template_path"])
             self.assertIsNone(kwargs["layout_config_path"])
-        self.assertEqual(default_kwargs["translation_mode"], "direct")
         self.assertEqual(direct_kwargs["translation_mode"], "direct")
         self.assertEqual(en2zh_kwargs["translation_mode"], "en2zh")
         self.assertEqual(ru2zh_kwargs["translation_mode"], "ru2zh")
-        self.assertEqual(default_kwargs["input_path"], direct_kwargs["input_path"])
         self.assertEqual(Path(direct_kwargs["input_path"]).relative_to(repo_root).parts[0], "mineru_result")
         self.assertEqual(Path(en2zh_kwargs["input_path"]).relative_to(repo_root).parts[0], "mineru_result")
         self.assertEqual(Path(ru2zh_kwargs["input_path"]).relative_to(repo_root).parts[0], "mineru_result")
@@ -619,178 +653,6 @@ class LocalMinerUDebugConfigTests(TestCase):
         run_conversion.assert_called_once()
         self.assertEqual(run_conversion.call_args.kwargs["input_path"], str(Path("/tmp/mineru-package").resolve()))
 
-
-class SandboxCliConfigurationTests(TestCase):
-    def test_explicit_sandbox_root_works_without_environment(self) -> None:
-        with TemporaryDirectory() as tmp_dir, mock.patch.dict(os.environ, clear=True):
-            sandbox = str(Path(tmp_dir) / "sandbox with spaces")
-            for module, command in ((audit_conversion_sandbox, ["samples"]), (migrate_md2word_main_sandbox, [])):
-                with self.subTest(module=module.__name__):
-                    args = module.parse_args(["--sandbox-root", sandbox, *command])
-                    self.assertEqual(args.sandbox_root, sandbox)
-
-    def test_environment_supplies_sandbox_root(self) -> None:
-        with TemporaryDirectory() as tmp_dir, mock.patch.dict(os.environ, {"MD2WORD_SANDBOX_ROOT": tmp_dir}):
-            self.assertEqual(audit_conversion_sandbox.parse_args(["samples"]).sandbox_root, tmp_dir)
-            self.assertEqual(migrate_md2word_main_sandbox.parse_args([]).sandbox_root, tmp_dir)
-
-    def test_explicit_sandbox_root_overrides_environment(self) -> None:
-        with TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            sandbox = str(root / "explicit")
-            with mock.patch.dict(os.environ, {"MD2WORD_SANDBOX_ROOT": str(root / "environment")}):
-                self.assertEqual(
-                    audit_conversion_sandbox.parse_args(["--sandbox-root", sandbox, "samples"]).sandbox_root,
-                    sandbox,
-                )
-                self.assertEqual(
-                    migrate_md2word_main_sandbox.parse_args(["--sandbox-root", sandbox]).sandbox_root,
-                    sandbox,
-                )
-
-    def test_missing_or_empty_sandbox_configuration_has_chinese_error(self) -> None:
-        for environment in ({}, {"MD2WORD_SANDBOX_ROOT": ""}):
-            for module, command in ((audit_conversion_sandbox, ["samples"]), (migrate_md2word_main_sandbox, [])):
-                with self.subTest(module=module.__name__, environment=environment):
-                    stderr = io.StringIO()
-                    with mock.patch.dict(os.environ, environment, clear=True), mock.patch("sys.stderr", stderr):
-                        with self.assertRaises(SystemExit) as raised:
-                            module.parse_args(command)
-                    self.assertEqual(raised.exception.code, 2)
-                    self.assertIn("必须通过 --sandbox-root 或环境变量 MD2WORD_SANDBOX_ROOT 指定沙盒目录", stderr.getvalue())
-
-
-class ConversionSandboxAuditTests(TestCase):
-    def test_drift_report_classifies_changed_and_one_sided_files(self) -> None:
-        with TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            official = root / "official"
-            sandbox = root / "sandbox"
-            (official / "app" / "conversion").mkdir(parents=True)
-            (sandbox / "app" / "conversion").mkdir(parents=True)
-            (official / "app" / "conversion" / "same.py").write_text("same\n", encoding="utf-8")
-            (sandbox / "app" / "conversion" / "same.py").write_text("same\n", encoding="utf-8")
-            (official / "app" / "conversion" / "changed.py").write_text("official\n", encoding="utf-8")
-            (sandbox / "app" / "conversion" / "changed.py").write_text("sandbox\n", encoding="utf-8")
-            (official / "app" / "conversion" / "official_only.py").write_text("official\n", encoding="utf-8")
-            (sandbox / "app" / "conversion" / "sandbox_only.py").write_text("sandbox\n", encoding="utf-8")
-            (sandbox / "app" / "conversion" / "ignored.pyc").write_bytes(b"bytecode")
-
-            report = audit_conversion_sandbox.build_drift_report(
-                official,
-                sandbox,
-                ["app/conversion"],
-            )
-
-        self.assertTrue(report.has_drift)
-        self.assertEqual(report.same_files, ["app/conversion/same.py"])
-        self.assertEqual(report.changed_files, ["app/conversion/changed.py"])
-        self.assertEqual(report.official_only_files, ["app/conversion/official_only.py"])
-        self.assertEqual(report.sandbox_only_files, ["app/conversion/sandbox_only.py"])
-
-    def test_sample_inventory_reports_pdfs_and_mineru_packages(self) -> None:
-        with TemporaryDirectory() as tmp_dir:
-            sandbox = Path(tmp_dir)
-            (sandbox / "test_pdf").mkdir()
-            (sandbox / "test_pdf" / "OPA228_P1.pdf").write_bytes(b"%PDF-1.4\n")
-            package = sandbox / "mineru_result" / "OPA228_P1.pdf-uuid"
-            (package / "images").mkdir(parents=True)
-            (package / "abc_content_list_v2.json").write_text("[]", encoding="utf-8")
-            (package / "abc_content_list.json").write_text("[]", encoding="utf-8")
-            (package / "abc_model.json").write_text("{}", encoding="utf-8")
-            (package / "layout.json").write_text("{}", encoding="utf-8")
-            (package / "block_list.json").write_text("[]", encoding="utf-8")
-            (package / "full.md").write_text("# title\n", encoding="utf-8")
-            (package / "images" / "plot.jpg").write_bytes(b"image")
-
-            report = audit_conversion_sandbox.build_sample_inventory(sandbox)
-
-        self.assertEqual(report.pdfs, ["OPA228_P1.pdf"])
-        self.assertEqual(len(report.mineru_packages), 1)
-        package_report = report.mineru_packages[0]
-        self.assertEqual(package_report.candidate_pdf, "OPA228_P1.pdf")
-        self.assertTrue(package_report.has_content_list_v2)
-        self.assertTrue(package_report.has_content_list)
-        self.assertTrue(package_report.has_model_json)
-        self.assertTrue(package_report.has_layout_json)
-        self.assertTrue(package_report.has_block_list_json)
-        self.assertTrue(package_report.has_full_markdown)
-        self.assertEqual(package_report.image_count, 1)
-
-    def test_thin_shell_report_blocks_active_duplicate_sources(self) -> None:
-        with TemporaryDirectory() as tmp_dir:
-            sandbox = Path(tmp_dir)
-            for relative_path in ("mineru_to_docx.py", "sandbox_config.json", "README.md"):
-                (sandbox / relative_path).write_text("", encoding="utf-8")
-            for relative_path in ("test_pdf", "mineru_result", "out", "app"):
-                (sandbox / relative_path).mkdir(parents=True)
-
-            report = audit_conversion_sandbox.build_thin_shell_report(sandbox)
-
-        self.assertFalse(report.ok)
-        self.assertEqual(report.active_duplicate_paths, ["app"])
-        self.assertEqual(report.missing_expected_paths, [])
-
-
-class Md2wordMainMigrationTests(TestCase):
-    def test_readme_example_uses_configured_sandbox_root(self) -> None:
-        with TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            sandbox = root / 'sandbox " with spaces'
-            readme = migrate_md2word_main_sandbox.build_readme(root / "official", sandbox)
-            example = json.loads(readme.split("```json\n", 1)[1].split("\n```", 1)[0])
-            self.assertEqual(Path(example["input_path"]).parent, sandbox / "mineru_result")
-            self.assertNotIn("${", example["input_path"])
-
-    def test_migration_archives_duplicate_sources_and_writes_thin_shell(self) -> None:
-        with TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            official = root / "official"
-            sandbox = root / "md2word_main"
-            (official / "app" / "conversion").mkdir(parents=True)
-            for relative_path in ("app/conversion", "cli_core", "resources", "tests"):
-                (sandbox / relative_path).mkdir(parents=True)
-                (sandbox / relative_path / "old.py").write_text("old\n", encoding="utf-8")
-            for relative_path in ("test_pdf", "mineru_result", "out"):
-                (sandbox / relative_path).mkdir(parents=True)
-            (sandbox / "mineru_result" / "OPA228_P1.pdf-d1491424-9662-411d-8e39-fa6bcbd785a4").mkdir()
-
-            result = migrate_md2word_main_sandbox.migrate_sandbox(
-                sandbox_root=sandbox,
-                official_root=official,
-                apply=True,
-            )
-
-            thin_report = audit_conversion_sandbox.build_thin_shell_report(sandbox)
-
-            self.assertTrue(thin_report.ok)
-            self.assertFalse((sandbox / "app").exists())
-            self.assertFalse((sandbox / "cli_core").exists())
-            self.assertFalse((sandbox / "resources").exists())
-            self.assertTrue((sandbox / "_legacy_duplicate_core" / "app" / "conversion" / "old.py").exists())
-            self.assertTrue((sandbox / "_legacy_duplicate_core" / "cli_core" / "old.py").exists())
-            self.assertTrue((sandbox / "_legacy_duplicate_core" / "resources" / "old.py").exists())
-            self.assertTrue((sandbox / "mineru_to_docx.py").exists())
-            self.assertTrue((sandbox / "config.py").exists())
-            self.assertTrue((sandbox / "sandbox_config.json").exists())
-            self.assertTrue((sandbox / "tests" / "test_thin_shell.py").exists())
-            self.assertIn("app -> _legacy_duplicate_core/app", result.moved_paths)
-
-            second_result = migrate_md2word_main_sandbox.migrate_sandbox(
-                sandbox_root=sandbox,
-                official_root=official,
-                apply=True,
-            )
-            readme = (sandbox / "README.md").read_text(encoding="utf-8")
-            entrypoint = (sandbox / "mineru_to_docx.py").read_text(encoding="utf-8")
-
-            self.assertEqual(second_result.moved_paths, [])
-            self.assertFalse((sandbox / "_legacy_duplicate_core" / "tests.2").exists())
-            self.assertIn("run_local_mineru_debug_config.py", readme)
-            self.assertIn("已标记为 deprecated", readme)
-            self.assertIn("已废弃", entrypoint)
-            self.assertIn("run_local_mineru_debug_config.py", entrypoint)
-            self.assertNotIn("run_local_mineru_conversion", entrypoint)
 
 class LocalTranslationIntegrityTests(TestCase):
     """本地工具导出、严格响应和同步零回填边界。"""

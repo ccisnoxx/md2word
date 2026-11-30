@@ -20,7 +20,6 @@ from app.infrastructure.persistence.mysql.document_jobs import (
 )
 from app.infrastructure.persistence.mysql.files import MysqlDocumentFileRepository
 from app.infrastructure.persistence.mysql.internal_users import MysqlInternalUserRepository
-from app.infrastructure.persistence.mysql.jobs import MysqlJobEventRepository
 from app.infrastructure.persistence.mysql.retention_policies import MysqlRetentionPolicyRepository
 from app.infrastructure.persistence.mysql.resources import MysqlResourceVersionRepository
 from app.infrastructure.persistence.mysql.saved_views import MysqlSavedViewRepository
@@ -40,7 +39,6 @@ __all__ = [
     "MysqlDocumentJobRepository",
     "MysqlDocumentJobTranslationBatchRepository",
     "MysqlInternalUserRepository",
-    "MysqlJobEventRepository",
     "MysqlPersistenceBackend",
     "MysqlPersistenceConfig",
     "MysqlRetentionCleanupLockRepository",

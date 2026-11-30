@@ -18,8 +18,12 @@ from app.services.document_ir.table_value_column_review import (
 )
 from app.services.tables.quality import LEGACY_VALIDATOR_VERSION, LegacyValueColumnReplay, ValidatorVersion
 from app.services.tables.validator import document_table_validator_version
-from app.services.renderer.layout_plan import LayoutPage, LayoutPlan, LayoutRegion, split_two_col_blocks
-from app.services.renderer.table_renderer import TableRenderError, iter_grid_rows
+from app.services.renderer.layout_plan import (
+    SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutPage, LayoutPlan, LayoutRegion, split_two_col_blocks,
+)
+from app.services.renderer.table_renderer import (
+    TableRenderError, cell_runs_plain_text, iter_grid_rows, repair_table_grid_geometry, weighted_text_length,
+)
 from app.services.tables.grid_builder import RenderTableBuildResult, build_render_table_grid
 from app.services.tables.html_normalizer import (
     MAX_CELLS, MAX_GRID_SLOTS, MAX_OCCUPANCY_CHECKS, MAX_RAW_HTML_BYTES, TableBuildError,
@@ -32,7 +36,9 @@ TABLE_RENDERING_POLICY = "logical-table-renderer/v1"
 QUALITY_BLOCKERS = frozenset({
     "table_fragment_missing", "table_render_layout_incompatible",
 })
-QUALITY_WARNINGS = frozenset({"table_render_header_not_removed", "table_render_continuation_uncertain"})
+QUALITY_WARNINGS = frozenset({
+    "table_render_header_not_removed", "table_render_continuation_uncertain", "table_merge_geometry_repaired",
+})
 SAFE_COUNT_KEYS = (
     "source_table_block_count", "output_table_count", "consumed_block_count", "fragment_count",
     "empty_fragment_count", "missing_fragment_count",
@@ -78,6 +84,7 @@ class TableRenderUnit:
     blocking_quality_flags: tuple[str, ...]
     warning_flags: tuple[str, ...]
     continuation_diagnostics: tuple[str, ...]
+    row_cant_split: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +110,47 @@ class LogicalTableRenderPlan:
         return pages
 
 
+LONG_ROW_CANT_SPLIT_WEIGHTED_CHARS = 240
+LONG_ROW_CANT_SPLIT_EXPLICIT_LINES = 6
+
+
+def _plan_row_cant_split(
+    fragment_plans: list[FragmentRenderPlan],
+    header_rows: int,
+    *,
+    single_column: bool,
+) -> tuple[bool, ...]:
+    """按策略生成逐行 cantSplit 计划；旧策略恒为全 True，单栏策略对超长说明行放开跨页。"""
+    rendered = [item for item in fragment_plans if item.render is not None and item.status != "header_only"]
+    total_rows = max((item.output_end for item in rendered), default=0)
+    if not single_column:
+        return tuple(True for _ in range(total_rows))
+    flags = [True] * total_rows
+    for fragment in rendered:
+        for source_row, owners in iter_grid_rows(fragment.render.grid, block_index=fragment.block_index):
+            if source_row < fragment.removed_header_rows:
+                continue
+            output_row = fragment.output_start + source_row - fragment.removed_header_rows
+            if output_row < header_rows or output_row >= total_rows:
+                continue
+            if any(owner.rowspan > 1 for owner in owners):
+                flags[output_row] = True
+                continue
+            is_long = False
+            for owner in owners:
+                text = cell_runs_plain_text(owner.runs).strip()
+                if not text:
+                    continue
+                if (
+                    weighted_text_length(text) >= LONG_ROW_CANT_SPLIT_WEIGHTED_CHARS
+                    or text.count("\n") + 1 >= LONG_ROW_CANT_SPLIT_EXPLICIT_LINES
+                ):
+                    is_long = True
+                    break
+            flags[output_row] = not is_long
+    return tuple(flags)
+
+
 def _unique(values: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value.strip() for value in values if value.strip()))
 
@@ -121,6 +169,35 @@ def _header_prefix(grid: TableGrid, *, block_index: int) -> int:
     if any(cell.row < count < cell.row + cell.rowspan for cell in grid.cells):
         return 0
     return count
+
+
+def _inferred_repeat_header_rows(grid: TableGrid, *, block_index: int) -> int:
+    """单栏模式下源表缺少 <th> 且无人工校核时，按首行 span 闭合保守推断 1–3 行跨页重复表头（仅用于 tblHeader）。"""
+    if grid.rows < 2 or grid.source_fragments[0].header_review is not None:
+        return 0
+    rows_iter = iter_grid_rows(grid, block_index=block_index)
+    first = next(rows_iter, None)
+    if first is None:
+        return 0
+    row_index, row0_owners = first
+    if row_index != 0 or not row0_owners or sum(cell.colspan for cell in row0_owners) != grid.columns:
+        return 0
+    if not any(cell_runs_plain_text(cell.runs).strip() for cell in row0_owners):
+        return 0
+    end = max(cell.row + cell.rowspan for cell in row0_owners)
+    while end <= 3:
+        expanded = max(
+            (cell.row + cell.rowspan for cell in grid.cells if cell.row < end),
+            default=end,
+        )
+        if expanded <= end:
+            break
+        end = expanded
+    if not (1 <= end <= 3) or end >= grid.rows:
+        return 0
+    if any(cell.row < end < cell.row + cell.rowspan for cell in grid.cells):
+        return 0
+    return end
 
 
 def _header_signature(grid: TableGrid, count: int) -> list[Any] | None:
@@ -168,20 +245,34 @@ def _layout_positions(layout: LayoutPlan) -> dict[int, tuple[int, tuple[Any, ...
     return result
 
 
+_MERGE_DIAGNOSTIC_CODES = frozenset({"table_span_invalid", "table_span_collision", "table_span_out_of_bounds"})
+
+
 def _build_current(
-    block: DocumentIRBlock, index: int, header_review: TableHeaderReview | None = None,
-) -> RenderTableBuildResult:
+    block: DocumentIRBlock,
+    index: int,
+    header_review: TableHeaderReview | None = None,
+    *,
+    repair_merge_geometry: bool = False,
+) -> tuple[RenderTableBuildResult, bool]:
     try:
         result = build_render_table_grid(block, block_index=index, header_review=header_review)
     except TableBuildError as error:
         raise TableRenderError(error.code, block_index=index) from error
-    if (result.grid.rows <= 0 or result.grid.columns <= 0 or any(
-            item.code in {"table_span_invalid", "table_span_collision", "table_span_out_of_bounds"}
-            for item in result.diagnostics)):
+    if result.grid.rows <= 0 or result.grid.columns <= 0:
         raise TableRenderError("table_render_geometry", block_index=index)
+    has_merge_issue = any(item.code in _MERGE_DIAGNOSTIC_CODES for item in result.diagnostics)
+    repaired = False
+    if has_merge_issue:
+        if not repair_merge_geometry:
+            raise TableRenderError("table_render_geometry", block_index=index)
+        repaired_grid = repair_table_grid_geometry(result.grid)
+        fingerprint = canonical_sha256(["document-ir-table-merge-repaired/v1", result.input_sha256])
+        result = replace(result, input_sha256=fingerprint, grid=repaired_grid)
+        repaired = True
     for _row in iter_grid_rows(result.grid, block_index=index):
         pass
-    return result
+    return result, repaired
 
 
 def _apply_value_column_review(
@@ -217,16 +308,22 @@ def _apply_value_column_review(
 def _build_group_current(
     group: LogicalTableGroup, indices: dict[str, int], document: DocumentIR, placeholder_ids: set[str],
     *, validator_version: ValidatorVersion, legacy_value_column_replay: LegacyValueColumnReplay | None,
-) -> tuple[list[tuple[TableFragment, int, RenderTableBuildResult]], dict[str, tuple[str, ...]]]:
+    missing_notice_pointers: set[str] = set(), missing_notice_blocks: set[str] = set(),
+    repair_merge_geometry: bool = False,
+) -> tuple[list[tuple[TableFragment, int, RenderTableBuildResult]], dict[str, tuple[str, ...]], set[str]]:
     """按删除前的完整组递增计费，超限即停止，不先持有超预算的整组 Grid。"""
     members = []
     value_column_finding_ids = {}
+    repaired_fragment_ids: set[str] = set()
     covered_owners = {fragment.render_owner_block_id for fragment in group.fragments
                       if fragment.upstream_coverage is not None}
     html_bytes = cells = slots = checks = 0
     for fragment in group.fragments:
         review = fragment.value_column_review
-        if fragment.block_id is None or fragment.fragment_id in placeholder_ids:
+        if (fragment.block_id is None or fragment.fragment_id in placeholder_ids
+                or fragment.source_span.json_pointer in missing_notice_pointers
+                or (fragment.block_id in missing_notice_blocks
+                    and not (document.blocks[indices[fragment.block_id]].html or "").strip())):
             if review is not None:
                 raise TableValueColumnReviewError("render_mismatch")
             continue
@@ -242,15 +339,22 @@ def _build_group_current(
         if html_bytes > MAX_RAW_HTML_BYTES:
             raise TableRenderError("table_build_limit", block_index=index)
         try:
-            current = _build_current(block, index, fragment.header_review)
+            current, repaired = _build_current(
+                block, index, fragment.header_review,
+                repair_merge_geometry=repair_merge_geometry and review is None,
+            )
         except TableRenderError:
             if review is None:
                 raise
             raise TableValueColumnReviewError("render_mismatch") from None
+        if repaired:
+            repaired_fragment_ids.add(fragment.fragment_id)
         if fragment.block_id in covered_owners and document.blocks[index].html != fragment.raw_html:
             # 译文可改写单元格内容，覆盖区间仍须投影到相同的行列和合并坐标。
             source_block = document.blocks[index].model_copy(update={"html": fragment.raw_html})
-            original = _build_current(source_block, index, fragment.header_review)
+            original, _ = _build_current(
+                source_block, index, fragment.header_review, repair_merge_geometry=repair_merge_geometry,
+            )
             if ((original.grid.rows, original.grid.columns) != (current.grid.rows, current.grid.columns)
                     or [(cell.row, cell.column, cell.rowspan, cell.colspan) for cell in original.grid.cells]
                     != [(cell.row, cell.column, cell.rowspan, cell.colspan) for cell in current.grid.cells]):
@@ -269,7 +373,7 @@ def _build_group_current(
                 validator_version=validator_version, legacy_value_column_replay=legacy_value_column_replay,
             )
         members.append((fragment, index, current))
-    return members, value_column_finding_ids
+    return members, value_column_finding_ids, repaired_fragment_ids
 
 
 def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
@@ -285,26 +389,45 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
         return None
     if document.metadata.logical_table_groups_version != LOGICAL_TABLE_GROUPS_VERSION:
         raise ValueError("逻辑表格来源合同无效：table_render_group_version。")
-    from app.services.document_ir.table_placeholder import decode_placeholders
+    from app.services.document_ir.table_placeholder import (
+        decode_placeholders, missing_notice_table_block_ids, missing_notice_table_pointers,
+    )
     placeholder_ids = {item.fragment_id for item in decode_placeholders(document)}
+    missing_notice_pointers = missing_notice_table_pointers(document)
+    missing_notice_blocks = missing_notice_table_block_ids(document)
     indices = {block.id: index for index, block in enumerate(document.blocks)}
     scoped = preserves_annotation_positions(document)
     positions = _layout_positions(layout)
     units: list[TableRenderUnit] = []
     consumed: set[str] = set()
     bookmark_index = 1_000_000
+    repair_merge_geometry = layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
     for group in document.metadata.logical_table_groups:
-        present, value_column_finding_ids = _build_group_current(
+        present, value_column_finding_ids, repaired_fragment_ids = _build_group_current(
             group, indices, document, placeholder_ids, validator_version=validator_version,
             legacy_value_column_replay=legacy_value_column_replay,
+            missing_notice_pointers=missing_notice_pointers,
+            missing_notice_blocks=missing_notice_blocks,
+            repair_merge_geometry=repair_merge_geometry,
         )
         # 页边装饰不属于正文输出；其源表也不能被正文组消费。
         if not any(is_visible_body_block(document.blocks[index]) for _, index, _ in present):
             continue
         unresolved = [fragment for fragment in group.fragments if fragment.needs_placeholder]
         diagnostics = tuple(dict.fromkeys(item.reason for item in group.diagnostics))
-        blockers = ["table_fragment_missing"] if any(fragment.structure_recovery is None for fragment in unresolved) else []
-        compatible = all(fragment.fragment_id in placeholder_ids for fragment in unresolved)
+        blockers = (
+            ["table_fragment_missing"]
+            if any(
+                fragment.structure_recovery is None
+                or fragment.source_span.json_pointer in missing_notice_pointers
+                for fragment in unresolved
+            )
+            else []
+        )
+        compatible = all(
+            fragment.fragment_id in placeholder_ids or fragment.source_span.json_pointer in missing_notice_pointers
+            for fragment in unresolved
+        )
         source_members = [fragment.fragment_id for fragment, _, _ in present]
         verified = {(relation.from_fragment_id, relation.to_fragment_id) for relation in group.continuation_relations
                     if relation.kind == "verified_continuation"}
@@ -328,7 +451,11 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
         for batch in batches:
             anchor_index = batch[0][1]
             first_grid = batch[0][2].grid
-            header_rows = _header_prefix(first_grid, block_index=anchor_index)
+            single_column = layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+            explicit_header_rows = _header_prefix(first_grid, block_index=anchor_index)
+            render_header_rows = explicit_header_rows or (
+                _inferred_repeat_header_rows(first_grid, block_index=anchor_index) if single_column else 0
+            )
             # 实物锚点绑定当前输入和布局，不能拿同一源账本的旧译文 DOCX 冒充本次结果。
             key = "md2word-table-" + canonical_sha256([
                 TABLE_RENDERING_POLICY, group.logical_group_id,
@@ -339,6 +466,8 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
             ])[:32]
             fragment_plans = []
             warnings = ["table_render_continuation_uncertain"] if diagnostics else []
+            if any(fragment.fragment_id in repaired_fragment_ids for fragment, _, _ in batch):
+                warnings.append("table_merge_geometry_repaired")
             offset = 0
             main_bookmark = None
             main_bookmark_id = None
@@ -346,12 +475,12 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
                 removed = 0
                 if member_index:
                     hint = fragment.repeated_header_hint
-                    # 人工校核只声明表头行，不为续表删行提供新证据。
+                    # 人工校核只声明表头行，不为续表删行提供新证据；无 <th> 的推断表头同样不删续表数据行。
                     if (batch[0][0].header_review is None and fragment.header_review is None and
-                            hint is not None and hint.row_count == header_rows and
-                            _header_signature(current.grid, hint.row_count) == _header_signature(first_grid, header_rows)
-                            and header_rows > 0):
-                        removed = header_rows
+                            hint is not None and hint.row_count == explicit_header_rows and
+                            _header_signature(current.grid, hint.row_count) == _header_signature(first_grid, explicit_header_rows)
+                            and explicit_header_rows > 0):
+                        removed = explicit_header_rows
                     else:
                         warnings.append("table_render_header_not_removed")
                 end = offset + current.grid.rows - removed
@@ -381,12 +510,15 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
                     covered_rows = (start, end)
                 fragment_plans.append(FragmentRenderPlan(fragment, None, None, 0, 0, 0, None, None, covered_rows))
             fragment_plans.sort(key=lambda fragment: fragment.source.source_span.source_index)
+            row_cant_split = _plan_row_cant_split(
+                fragment_plans, render_header_rows, single_column=single_column,
+            )
             units.append(TableRenderUnit(
                 key, group.logical_group_id, anchor_index, tuple(fragment_plans), anchor_index == present[0][1],
                 first_grid.columns, offset,
-                header_rows, _unique(document.blocks[anchor_index].captions),
+                render_header_rows, _unique(document.blocks[anchor_index].captions),
                 _unique(document.blocks[batch[-1][1]].footnotes), tuple(dict.fromkeys(blockers)),
-                tuple(dict.fromkeys(warnings)), diagnostics,
+                tuple(dict.fromkeys(warnings)), diagnostics, row_cant_split,
             ))
             consumed.update(document.blocks[index].id for _, index, _ in batch[1:])
     units.sort(key=lambda unit: positions.get(id(document.blocks[unit.anchor_block_index]), (len(positions), ()))[0])
@@ -410,17 +542,29 @@ def build_content_table_plan(document: DocumentIR, layout: LayoutPlan, *,
     for index, block in enumerate(document.blocks):
         if block.type != "table" or block.id in covered or not is_visible_body_block(block) or not (block.html or "").strip():
             continue
-        current = _build_current(block, index)
+        current, repaired = _build_current(
+            block, index, repair_merge_geometry=(layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY),
+        )
         source = current.grid.source_fragments[0]
         fragment = TableFragment(fragment_id=source.fragment_id, source_span=source.source_span,
             block_id=block.id, render_owner_block_id=block.id, raw_fragment={"html": block.html},
             raw_html_pointer="/html", html_state="present", raw_html_sha256=source.raw_html_sha256)
         bookmark = "_md2tf_" + canonical_sha256([TABLE_RENDERING_POLICY, fragment.fragment_id, current.input_sha256])[:30]
+        plan_fragment = FragmentRenderPlan(fragment, index, current, 0, 0, current.grid.rows, bookmark, None)
+        single_column = layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        standalone_header_rows = _header_prefix(current.grid, block_index=index) or (
+            _inferred_repeat_header_rows(current.grid, block_index=index) if single_column else 0
+        )
+        standalone_cant_split = _plan_row_cant_split(
+            [plan_fragment], standalone_header_rows,
+            single_column=single_column,
+        )
+        standalone_warnings = ("table_merge_geometry_repaired",) if repaired else ()
         units.append(TableRenderUnit("md2word-table-" + canonical_sha256(["standalone/v2", current.input_sha256])[:32],
             current.grid.table_id, index,
-            (FragmentRenderPlan(fragment, index, current, 0, 0, current.grid.rows, bookmark, None),),
-            True, current.grid.columns, current.grid.rows, _header_prefix(current.grid, block_index=index),
-            _unique(block.captions), _unique(block.footnotes), (), (), ()))
+            (plan_fragment,),
+            True, current.grid.columns, current.grid.rows, standalone_header_rows,
+            _unique(block.captions), _unique(block.footnotes), (), standalone_warnings, (), standalone_cant_split))
     positions = _layout_positions(layout)
     units.sort(key=lambda unit: positions.get(id(document.blocks[unit.anchor_block_index]), (len(positions), ()))[0])
     return LogicalTableRenderPlan(tuple(units), original.consumed_block_ids if original else frozenset(),

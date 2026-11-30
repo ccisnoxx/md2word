@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     page_degradation_allow_single_page: bool = False
     # 每轮都要完整重渲染，上限防止耗尽 Worker 时限；0 表示关闭渲染阶段降级。
     render_degradation_max_attempts: int = Field(default=5, ge=0, le=20)
+    # 新任务默认采用纵向单栏自然重排；可通过环境变量切回 legacy_source_layout/v1。
+    default_render_layout_strategy: Literal["legacy_source_layout/v1", "single_column_flow/v1"] = "single_column_flow/v1"
     document_jobs_worker_backend: Literal["disabled", "celery", "eager"] = "disabled"
     document_table_value_pdf_binding_enabled: bool = False
     document_table_value_pdf_binding_company_allowlist: frozenset[
@@ -145,6 +147,7 @@ class Settings(BaseSettings):
     mineru_poll_interval_seconds: int = Field(default=10, ge=5, le=300)
     mineru_uid: str = ""
     mineru_result_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn"
+    mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
     openai_base_url: str = ""
     openai_api_key: str = ""

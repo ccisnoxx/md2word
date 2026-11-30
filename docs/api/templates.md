@@ -20,7 +20,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D07-14 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -281,5 +282,5 @@ Templates API 统一挂在 `/api/v1/templates` 下。MySQL 模式以数据库目
 - 版式配置页面只编辑 `template-config/v1` 白名单字段；`schema_version`、`template_name`、`output_filename`、`sample_content`、隐藏 renderer 字段和 A4 页面宽高不开放编辑。
 - 浏览器预览是近似效果；发布前必须创建绑定该 draft 的真实 Word 验证任务。
 - Template Version 发布管理只在 MySQL metadata backend 下启用；file / sqlite backend 保持 manifest 兼容路径。
-- MySQL resource mode 下，jobs 创建已支持 `template_version` 快照；不传时绑定当前默认 Template Version。
-- file / sqlite backend 下，jobs 显式传 `template_version` 会返回 `503`，只传 `template_id` 仍走 legacy 模板选择路径。
+- 正式任务创建使用 [Document Jobs](document-jobs.md) 的 `template_version_id`；MySQL resource mode 下可绑定具体版本，不传时按默认资源合同解析。
+- file / sqlite backend 没有版本服务，不支持显式版本化快照：具体版本解析通过后仍会在快照边界返回 `503`；非法或不存在的版本可能先返回相应 `400` / `404`。不再使用旧 Jobs 的 `template_id` / `template_version` HTTP 字段。

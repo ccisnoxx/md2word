@@ -72,5 +72,6 @@
 - 输入包：`${DEVELOPER_HOME}/Downloads/mineru_raw_result.zip`；输出：`${DEVELOPER_HOME}/Downloads/SC2167_native_word_verified.docx`；SHA-256：`f72808f0b6299e7c00040c62756afd85ab305a2de421d905856f96f077706893`。
 - 正式脚本使用 `resources/templates/default/datasheet_template.docx`、`resources/template_configs/datasheet_template_v2.yaml` 和 `resources/term_rules/subscripts_dictionary.yaml`，未启用 MinerU 页眉页脚替换。
 - 两个隔离 LibreOffice profile 均得到 42 页且无空白页。第 19/20 页页眉区域像素一致；第 19 页含典型性能参数、8 张曲线和版本号，第 20 页直接进入 SC2167 配置。
+  - 后续勘误：这是初次记录；同任务[实施记录](../implement.md#实施记录)与[空白页复查](blank-pages-word.md#verified-blank-pages-in-the-current-artifact)已明确纠正“无空白页”的判断。后续 v6/v7 结论仍各按原记录的文件身份和验收范围阅读；本次只补导航，未复现旧样本。
 - Word 包含原生分栏、OMML、`SEQ`、bookmark、`REF`、字段自动更新和图片禁压缩设置；25 张正文媒体与 MinerU 输入逐字节一致，无布局 1×2 表格或字面 `\frac`、`\times`。
 - MinerU 在源页索引 11 的前两张图片没有 captions，后续 image block 合并多条曲线题注；该语义歧义属于输入限制，渲染器不得按特定页或文案猜测修正。源包没有目录条目，TOC 真样本验收不适用，由合成 DocumentIR 用例覆盖。

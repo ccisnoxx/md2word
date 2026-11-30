@@ -119,7 +119,7 @@ Operational and release scripts live under:
 ### 3. Contracts
 
 - Local scripts pass MinerU zip/directory inputs to `formal_mineru_conversion`, not to `app.conversion.runtime_runner`.
-- The adapter must call `MinerUToDocumentIRService.convert_zip()` and `DocumentIRWordRenderer.render_to_bytes()`.
+- The adapter must use `MinerUToDocumentIRService.convert_zip()` and the shared `DocumentIRWordRenderer` core. The current `render_to_result()` entry returns content and private evidence reports; the adapter must build and validate evidence before publishing DOCX, rather than taking bytes alone.
 - Layout fixes belong in `app/services/document_ir/*`, `app/services/renderer/*`, or shared DOCX rules under `app/conversion/docx_rules/*`.
 - 旧转换运行时已删除；禁止重新接回旧 `/api/v1/jobs` 或 stage 转换路径。
 - Translation modes must not silently fall back to direct. Missing key/response should fail or be reported as blocked after writing any requested local translation request evidence.

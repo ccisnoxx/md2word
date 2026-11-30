@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D44-02、D44-03 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # Term Rule Set 版本管理指南
@@ -44,7 +45,8 @@ Term Rule Set draft 写接口可选传 `expected_snapshot_hash` 防止覆盖较�
 1. 查看当前规则集：
 
 ```bash
-curl -sS http://127.0.0.1:8000/api/v1/term-rule-sets
+curl -sS http://127.0.0.1:8000/api/v1/term-rule-sets \
+  -H "Authorization: Bearer ${TOKEN}"
 ```
 
 2. 更新 draft：
@@ -87,7 +89,7 @@ curl -sS -X POST \
 | draft | 可变草稿，更新后不影响当前任务使用的 runtime YAML |
 | published version | 不可变发布版本，写入 `resource_type=term_rule_set` |
 | default version | 当前默认 published version，会同步到 legacy live runtime store |
-| live runtime store | `data/config/term_rules_store.json` 和 `data/config/runtime_subscripts_dictionary.yaml` |
+| live runtime store | 由 `Settings.term_rules_store_file` 和 `Settings.term_rules_runtime_yaml_file` 解析；默认在 `var/config/`，`DATA_DIR` 或绝对路径配置可改变位置 |
 
 ## 接口参考
 

@@ -202,6 +202,51 @@ class CaptionReconcilerTests(unittest.TestCase):
         with self.assertRaises(DocumentIntegrityError):
             reconciler._validate_repair([group], [[fragment]], [[]])
 
+    def test_inline_caption_split_row_first_and_cross_family_recovery(self) -> None:
+        # 模拟 MinerU 在 2x2 曲线图中按栏序输出（左上图9、左下图11、右上图10、右下图12）且无换行连写图注。
+        grid_blocks = [
+            source(0, [{"type": "text", "content": "图 9 INL vs "}, {"type": "equation_inline", "content": "V_{REF}"},
+                       {"type": "text", "content": "图 10 增益误差 vs "}, {"type": "equation_inline", "content": "V_{REF}"}],
+                   bbox=[80, 68, 460, 282]),
+            source(1, [], bbox=[80, 326, 460, 543]),
+            source(2, [], bbox=[520, 68, 900, 282]),
+            source(3, [{"type": "text", "content": "图 11 失调电压 vs "}, {"type": "equation_inline", "content": "V_{REF}"},
+                       {"type": "text", "content": "图 12 噪声 vs 电源电压"}],
+                   bbox=[520, 326, 900, 542]),
+        ]
+        # 默认严格模式仍保持原状；开启 allow_inline_caption_split 后按行优先守恒分配回各自图片。
+        strict_results = reconciler.reconcile_captions(grid_blocks)
+        self.assertEqual(strict_results[1].captions, [])
+        self.assertEqual(strict_results[2].captions, [])
+
+        flex_results = reconciler.reconcile_captions(grid_blocks, allow_inline_caption_split=True)
+        self.assertEqual(flex_results[0].captions, ["图 9 INL vs $V_{REF}$"])
+        self.assertEqual(flex_results[2].captions, ["图 10 增益误差 vs $V_{REF}$"])
+        self.assertEqual(flex_results[1].captions, ["图 11 失调电压 vs $V_{REF}$"])
+        self.assertEqual(flex_results[3].captions, ["图 12 噪声 vs 电源电压"])
+        self.assertTrue(all(r.evidence["status"] == "rebound" and r.evidence["reasons"] == [] for r in flex_results))
+
+        # 比较句“图 5 与图 6 比较”即使在灵活模式下也不得误拆。
+        compare = [source(0, []), source(1, ["图 5 与图 6 比较"])]
+        cmp_results = reconciler.reconcile_captions(compare, allow_inline_caption_split=True)
+        self.assertEqual(cmp_results[0].captions, [])
+        self.assertIn("split_boundary_uncertain", cmp_results[1].evidence["reasons"])
+
+        # 跨族修复：下方 table_caption 首部粘连的“图 35”和纯“图 42”均守恒回绑给同页上方唯一无图注图片。
+        cross_blocks = [
+            source(0, [], page=20, bbox=[62, 508, 431, 619]),
+            source(1, [{"type": "text", "content": "图 35 异步阶跃输入建立时间"}, {"type": "text", "content": "表 6 噪声性能"}],
+                   kind="table", page=20, bbox=[58, 670, 939, 807]),
+            source(2, [], page=24, bbox=[85, 483, 480, 644]),
+            source(3, [{"type": "text", "content": "图 42 脉冲转换，自动扫描模式"}],
+                   kind="table", page=24, bbox=[517, 223, 939, 330]),
+        ]
+        cross_results = reconciler.reconcile_captions(cross_blocks, allow_inline_caption_split=True)
+        self.assertEqual(cross_results[0].captions, ["图 35 异步阶跃输入建立时间"])
+        self.assertEqual(cross_results[1].captions, ["表 6 噪声性能"])
+        self.assertEqual(cross_results[2].captions, ["图 42 脉冲转换，自动扫描模式"])
+        self.assertEqual(cross_results[3].captions, [])
+
 
 if __name__ == "__main__":
     unittest.main()

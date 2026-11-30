@@ -1,0 +1,42 @@
+{
+  "id": "last-active-admin-concurrency",
+  "name": "last-active-admin-concurrency",
+  "title": "D08-12：最后有效管理员的并发保护",
+  "description": "按已批准方案实施D08-12：五处账号写者共享集合原子边界，保留API/错误码/低级save，首次配置整批提交；仅最小检查及隔离MySQL验证，不操作生产、不提交、不推送。",
+  "status": "in_progress",
+  "dev_type": "backend",
+  "scope": "users/auth/internal-user-persistence",
+  "package": null,
+  "priority": "P1",
+  "creator": "777",
+  "assignee": "777",
+  "createdAt": "2026-11-22",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "docs/api/users.md",
+    "app/domains/users/repository.py",
+    "app/domains/users/service.py",
+    "app/services/auth/service.py",
+    "app/infrastructure/persistence/file/internal_users.py",
+    "app/infrastructure/persistence/sqlite/internal_users.py",
+    "app/infrastructure/persistence/mysql/internal_users.py",
+    "tests/test_internal_user_management.py",
+    "tests/test_internal_user_write_session.py",
+    "tests/test_internal_user_write_session_mysql.py",
+    ".trellis/spec/backend/database-guidelines.md",
+    "tests/test_database_job_repository.py"
+  ],
+  "notes": "2026-11-22 已实施并完成最小本地验收：离线Ran12/OK(skipped1)+SQLite单项OK，隔离MySQL8.4.9五项OK；API/Spec已同步。最后独立只读复核无确证缺陷或新不一致。任务保留in_progress以遵守不归档/不提交边界；不提交、不推送、不操作生产。",
+  "meta": {
+    "source_issue": "D08-12",
+    "source_task": "documentation-code-alignment"
+  }
+}

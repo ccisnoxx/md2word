@@ -166,6 +166,9 @@ def formula_sources(document, table_plan) -> list[FormulaSource]:
                     if chosen != field:
                         aliases[block.id, field] = (block.id, chosen, "annotation_duplicate")
                     add(block.id, field, text.strip())
+        elif block.type == "table" and block.metadata.get("missing_asset_notice") is True:
+            # 无源图坏表正文已替换为确定性缺失提示，仅保留其题注与附注公式来源。
+            pass
         elif not preserve_positions or block.caption_text_alias_index is None:
             add(block.id, "text", block.text or "")
         if block.type == "table":
@@ -251,7 +254,11 @@ def physical_table_order(document, layout, table_plan, image_report) -> list[str
         symbol_rules_sha256=None, logo_sha256=None, document_language=document.metadata.document_language)
     plan = build_render_plan(document, layout_plan=layout, effective_config=TemplateConfigPackage(),
         resource_identity=identity, table_strategies=strategies, table_models=models, logical_table_plan=table_plan)
-    spans = {block_id: span for span in build_image_plan(document) for block_id in span.block_ids}
+    spans = {
+        block_id: span
+        for span in build_image_plan(document, layout_strategy=layout.layout_strategy)
+        for block_id in span.block_ids
+    }
     grouped = {entry["span_id"] for entry in image_report["spans"] if entry["mode"] == "group"}
     result = []
     for operation in plan.operations:
@@ -442,11 +449,18 @@ def verify_native_content(document, content: bytes, table_plan, formula_report, 
             if paragraph.tag != qn("w:p") or semantic_projection(paragraph) != expected_annotation(item, paragraph, primary=unit.is_group_primary):
                 raise content_failure("ir_render_evidence:target_mismatch")
             bindings.append((item.block_id, item.field, item.item_index, index.paths[paragraph][1]))
-        from app.services.document_ir.table_placeholder import decode_placeholders
+        from app.services.document_ir.table_placeholder import (
+            decode_placeholders, missing_notice_table_pointers,
+        )
         placeholders = [item for item in decode_placeholders(document)
                         if item.fragment_id in {fragment.source.fragment_id for fragment in unit.fragments}]
+        noticed_pointers = missing_notice_table_pointers(document)
+        continuation_notices = [
+            fragment for fragment in unit.fragments
+            if fragment.render is None and fragment.source.source_span.json_pointer in noticed_pointers
+        ]
         for offset, item in enumerate(suffix):
-            paragraph = children[position + 1 + len(placeholders) + offset]
+            paragraph = children[position + 1 + len(placeholders) + len(continuation_notices) + offset]
             if paragraph.tag != qn("w:p") or semantic_projection(paragraph) != expected_annotation(item, paragraph, primary=unit.is_group_primary):
                 raise content_failure("ir_render_evidence:target_mismatch")
             bindings.append((item.block_id, item.field, item.item_index, index.paths[paragraph][1]))
@@ -492,18 +506,22 @@ def _verify_text_annotations(document, body, writer, config, replay_leaf) -> Non
 
 def build_v2_content_evidence(document, content, layout, *, coverage, formula_report, image_report,
                               table_validator_version, table_validation_policy=None, legacy_value_column_replay=None,
-                              expected_template_version_id=None, expected_generation_policy=None):
+                              expected_template_version_id=None, expected_generation_policy=None,
+                              layout_strategy=None):
     """先认证全源覆盖，再进入原物理公式/图片门；不预先执行 legacy 表数或库存。"""
     from app.services.renderer.render_evidence import build_renderer_aggregate_evidence
     from app.services.renderer.logical_table_plan import build_content_table_plan
-    from app.services.renderer.layout_plan import build_layout_plan
+    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, build_layout_plan, normalize_layout_strategy
     from app.services.renderer.table_content_evidence import _table_rendering_evidence, _build_table_evidence
     from app.services.renderer.table_placeholder_evidence import build_placeholder_evidence
     from app.services.document_ir.table_placeholder import decode_placeholders
     try:
         if not isinstance(image_report, dict) or not isinstance(formula_report, dict):
             raise content_failure()
-        resolved = layout or build_layout_plan(document)
+        resolved_strategy = (
+            layout.layout_strategy if layout is not None else normalize_layout_strategy(layout_strategy or LEGACY_LAYOUT_STRATEGY)
+        )
+        resolved = layout or build_layout_plan(document, layout_strategy=resolved_strategy)
         tables = build_content_table_plan(
             document, resolved, validator_version=table_validator_version,
             legacy_value_column_replay=legacy_value_column_replay,
@@ -516,7 +534,7 @@ def build_v2_content_evidence(document, content, layout, *, coverage, formula_re
             image_layout_report=image_report, expected_template_version_id=expected_template_version_id,
             expected_generation_policy=expected_generation_policy, _table_plan=tables,
             _formula_sources=rendered, _placeholder_count=len(placeholders), _v2_content=True,
-            _placeholder_ownership=placeholder_ownership)
+            _placeholder_ownership=placeholder_ownership, _layout_strategy=resolved.layout_strategy)
         evidence.update(renderer_content_contract_version=CONTENT_VERSION, formula_source_coverage=validated,
                         table_placeholder_count=len(placeholders))
         table_report, flags = _table_rendering_evidence(document, content, tables,
@@ -543,12 +561,14 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
                             legacy_value_column_replay=None):
     """纯计划确定期待的唯一表和行，真实 runtime 归属作为独立第二输入逐值对账。"""
     from app.services.renderer.block_evidence import TableRowsScope
-    from app.services.renderer.layout_plan import build_layout_plan
+    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, build_layout_plan
     from app.services.renderer.logical_table_plan import build_content_table_plan, table_unit_contracts
     from app.services.document_ir.table_placeholder import decode_placeholders
     from app.services.renderer.table_placeholder_evidence import marker
+    strategy = getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY)
     tables = build_content_table_plan(
-        document, build_layout_plan(document), legacy_value_column_replay=legacy_value_column_replay,
+        document, build_layout_plan(document, layout_strategy=strategy),
+        legacy_value_column_replay=legacy_value_column_replay,
     )
     contracts = table_unit_contracts(document, tables)
     if plan.table_units != contracts or [unit.unit_id for unit in trace.table_units] != [unit.unit_id for unit in contracts]:
@@ -609,6 +629,8 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
             expected[fragment.block_id].append((target.part, tuple(target.child_path), "table_rows", "table", None, scope.scope_id))
             frozen.append((scope.scope_id, scope.block_id, tuple(tuple(path) for path in scope.row_child_paths),
                            tuple(scope.first_paragraph_child_path)))
+        from app.services.document_ir.table_placeholder import missing_notice_table_pointers
+        from app.services.renderer.table_renderer import table_continuation_missing_notice_text
         placeholders = [item for item in decode_placeholders(document)
                         if item.fragment_id in {fragment.source.fragment_id for fragment in unit.fragments}]
         for offset, binding in enumerate(placeholders):
@@ -617,8 +639,22 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
                                                        for node in paragraph.iter(qn("w:bookmarkStart"))):
                 raise content_failure("ir_render_evidence:target_mismatch")
             expected[binding.owner_block_id].append((*index.paths[paragraph], "paragraph", "image_fallback", None, None))
+        noticed_pointers = missing_notice_table_pointers(document)
+        continuation_notices = [
+            fragment for fragment in unit.fragments
+            if fragment.render is None and fragment.source.source_span.json_pointer in noticed_pointers
+        ]
+        translated = document.metadata.translation_item_scope is not None
+        for offset, fragment in enumerate(continuation_notices):
+            paragraph = children[position + 1 + len(placeholders) + offset]
+            expected_text = table_continuation_missing_notice_text(fragment.source, translated=translated)
+            if paragraph.tag != qn("w:p") or "".join(paragraph.itertext()).strip() != expected_text:
+                raise content_failure("ir_render_evidence:target_mismatch")
+            expected[fragment.source.render_owner_block_id].append(
+                (*index.paths[paragraph], "paragraph", "body", None, None)
+            )
         for offset, item in enumerate(suffix):
-            add_annotation(item, children[position + 1 + len(placeholders) + offset])
+            add_annotation(item, children[position + 1 + len(placeholders) + len(continuation_notices) + offset])
         for block_id in contract.member_block_ids:
             record = records[block_id]
             actual = [(item.part, tuple(item.child_path), item.element_kind, item.role, item.item_index, item.content_scope_id)

@@ -91,8 +91,10 @@ def _ensure_toc_policies_inside_region(document_ir: DocumentIR, plan: RenderPlan
 
     只在生成期执行；持久化读取不重新判定历史产物。
     """
+    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY
     from app.services.renderer.render_plan import TOC_TEXT_MODES, toc_region_block_ids
-    region = toc_region_block_ids(document_ir, plan.operations)
+    single_column = getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY) == SINGLE_COLUMN_LAYOUT_STRATEGY
+    region = toc_region_block_ids(document_ir, plan.operations, single_column=single_column)
     if any(policy.mode in TOC_TEXT_MODES and decision.block_id not in region
            for decision in plan.decisions for policy in decision.text_policies):
         raise DocumentIntegrityError("DocumentIR→DOCX", {
@@ -249,7 +251,10 @@ def _validate_render_evidence(document_ir: DocumentIR, word_content: bytes,
                 note_count = len(annotation_items(block.footnotes, preserve_positions=preserve_positions))
                 roles = ["context" if style == "normal" else "caption" for style in decision.annotation_styles[:caption_count]]
                 has_alias = preserve_positions and block.caption_text_alias_index is not None
-                body_roles = ([] if has_alias else ["body"]) if decision.table_strategy == "fallback" else ["table"]
+                is_missing_notice = block.metadata.get("missing_asset_notice") is True
+                body_roles = (
+                    ["body"] if is_missing_notice else ([] if has_alias else ["body"])
+                ) if decision.table_strategy == "fallback" else ["table"]
                 roles += body_roles + ["note"] * note_count
                 if v2:
                     from app.services.document_ir.table_placeholder import decode_placeholders
@@ -262,6 +267,15 @@ def _validate_render_evidence(document_ir: DocumentIR, word_content: bytes,
                     raise ValueError("ir_render_evidence:target_mismatch")
                 if any(target.element_kind != ("table" if target.role == "table" else "paragraph") for target in own_targets):
                     raise ValueError("ir_render_evidence:target_mismatch")
+                if is_missing_notice and decision.table_strategy == "fallback":
+                    from app.services.renderer.table_renderer import table_missing_notice_text
+                    body_target = own_targets[caption_count]
+                    body_node = index.nodes.get((body_target.part, tuple(body_target.child_path)))
+                    expected_notice = table_missing_notice_text(
+                        block, translated=document_ir.metadata.translation_item_scope is not None,
+                    )
+                    if body_node is None or "".join(body_node.itertext()).strip() != expected_notice:
+                        raise ValueError("ir_render_evidence:target_mismatch")
             elif decision.image_strategy is not None:
                 if not own_targets or own_targets[0].role not in {"image", "image_fallback"}:
                     raise ValueError("ir_render_evidence:target_mismatch")
@@ -281,7 +295,11 @@ def _validate_render_evidence(document_ir: DocumentIR, word_content: bytes,
                 raise ValueError("ir_render_evidence:target_mismatch")
             if record.disposition in {"suppressed", "superseded", "not_emitted"} and record.targets:
                 raise ValueError("ir_render_evidence:target_mismatch")
-            if record.disposition == "not_emitted" and not (decision.mode == "unassigned" or block.type == "list" and not block.list_items):
+            if record.disposition == "not_emitted" and not (
+                decision.mode == "unassigned"
+                or (block.type == "list" and not block.list_items)
+                or (block.type == "paragraph" and not (block.text or "").strip() and not decision.text_policies)
+            ):
                 raise ValueError("ir_render_evidence:target_mismatch")
             if record.disposition == "not_emitted" and is_visible_body_block(block):
                 raise ValueError("ir_render_evidence:target_mismatch")

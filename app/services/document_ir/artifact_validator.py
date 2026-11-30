@@ -500,6 +500,26 @@ class MinerUArtifactValidator:
             self.report.warning_count += 1
         self.check_report_limits()
 
+    def mark_missing_notice_table(self, json_pointer: str, reason: str, *, page_index: int | None) -> None:
+        """无源图表格以缺失提示保留：维持非中止 blocker，强制阻断发布但不中止草稿生成。"""
+        if reason not in {"empty_table_html", "invalid_table_html", "invalid_table_merge", "render_failed"}:
+            raise ValueError("未知的表格缺失提示原因。")
+        existing = [
+            item for item in self.report.blockers
+            if item.json_pointer == json_pointer
+            and item.code in {"empty_table_html", "invalid_table_html", "invalid_table_merge"}
+            and not item.stops_conversion
+        ]
+        if not any(item.code == reason for item in existing):
+            self.add_issue(
+                reason,
+                MinerUSourceLocator(json_pointer=json_pointer, page_index=page_index),
+                severity="blocker",
+                stops_conversion=False,
+                field="html",
+            )
+        self.check_report_limits()
+
     def restore_deferred_fatal(self, json_pointer: str) -> None:
         """把推迟的非中止问题（回退图片或可降级表格）恢复为中止错误。"""
         issue = next((item for item in self.report.blockers if item.json_pointer == json_pointer

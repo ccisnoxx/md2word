@@ -64,19 +64,19 @@ When introducing a new stable API error code, add it to the `ApiErrorCode` liter
 
 ## HTTPException And Existing Helpers
 
-Current dominant convention for new application code is `ApiError`, but `HTTPException` still exists in the codebase:
+新应用层行为使用 `ApplicationError`；`ApiError` 与 `HTTPException` 仅用于 HTTP 边界，现有路由仍有直接 `HTTPException`：
 
 - `app/api/errors.py` wraps `HTTPException` into the unified error shape.
 - `not_found_http_exception()` 和 `bad_request_http_exception()` 将底层异常映射为 HTTP 错误。
 - Some existing routers, such as parts of `app/domains/term_rules/proposals_router.py` and `app/domains/config_workbench/router.py`, still raise `HTTPException` directly.
 
-当前未建立此约定：the repository has not fully eliminated direct `HTTPException`. Prefer `ApiError` for new domain/service behavior and use direct `HTTPException` only when matching an existing local router helper or FastAPI boundary pattern.
+新增 domain/service 行为使用 `ApplicationError`，由中央类别映射选择 HTTP 状态；仅在现有路由 helper 或 FastAPI 边界模式中使用 `ApiError` / `HTTPException`。
 
 ## 正式任务与资源快照错误
 
 正式任务状态规则由 `document_jobs` 领域维护，API 使用 `ApiError` 统一错误合同。旧 workflow/conversion 专属异常和 HTTP 映射已删除。
 
-`JobResourceSnapshotError` 仍由正式任务资源绑定使用，按自身状态码映射为 `resource_snapshot_error`；不能随旧 Jobs 实现删除。
+`JobResourceSnapshotError` 仍由正式任务资源绑定使用，只携带语义 `category` 与具体 `code`，HTTP 状态由中央类别映射决定。正式用例转为 `ApplicationError` 并保留具体 code；未经转换直接到 API 时才以 `resource_snapshot_error` 输出。不能随旧 Jobs 实现删除。
 
 ## MinerU 结果下载边界
 
@@ -87,7 +87,7 @@ Current dominant convention for new application code is `ApiError`, but `HTTPExc
 ### 2. 签名与 owner
 
 - 唯一策略：`app/clients/mineru_result_url.py::validate_mineru_result_url(full_zip_url: str, allowed_hosts: Sequence[str]) -> None`，非法时抛安全 `ValueError`。
-- `MinerUClient(*, api_token, result_host_allowlist, model_version="vlm", user_token="")`：结果名单为必传参数，由正式 `DocumentJobExecutionService` 持有的 `MinerUExecution` 默认客户端工厂（`_build_mineru_client`）从 `Settings.allowed_mineru_result_hosts` 注入。
+- `MinerUClient(*, api_token, result_host_allowlist, model_version="vlm", user_token="")`：结果名单为必传参数，由正式 `DocumentJobExecutionService` 持有的 `MinerUExecution` 默认客户端工厂（`build_mineru_client`）从 `Settings.allowed_mineru_result_hosts` 注入。
 - `download_result_zip(result_url: str, output_path: Path) -> Path`：先检查初始 URL，再由下载专用 Session 在公开 `send` 边界检查每个实际请求。
 
 ### 3. 合同
@@ -112,7 +112,10 @@ Current dominant convention for new application code is `ApiError`, but `HTTPExc
 
 ### 5. 正常、基线与拒绝案例
 
-- 正常：名单内源站经相对 Location 或名单内 CDN HTTPS 跳转，最终 200 字节完整写入。
+- 正常：名单内源站经相对 Location 或名单内 CDN HTTPS 跳转，最终 200 字节完整写入；结果 ZIP 大小受 `Settings.mineru_result_max_bytes`（默认 256 MiB）硬上限约束，在 `Content-Length` 预检与流式分块下载双边界强制中止并清理半成品，Worker 经 `source_path` 流式登记，不整包 `read_bytes()` 进内存。
+- 回调验签与字段绑定：`app/api/mineru_callback_guards.py` 在存在签名 `content` 时严格从已验签的 `content` 提取 `batch_id`/`data_id`/`state`/`full_zip_url`/`data`/`uid`，并拒绝外层与签名载荷冲突或夹带的未签名字段（HTTP 400）。
+- PDF 页数读取：`app/domains/files/validation.py::read_pdf_page_count` 改由 Poppler `pdfinfo` 读取真实页数，不再依赖 `/Type /Page` 正则扫描；损坏/加密/0 页 PDF 按 HTTP 400 `invalid_request` 失败关闭，`pdfinfo` 不可用时返回 HTTP 503 `service_unavailable`。
+- 定向验证：`tests.test_input_resource_boundaries`。
 - 基线：无跳转结果仍按原分块方式下载，状态/CAS/checksum/ZIP 校验不变。
 - 拒绝：合法首跳返回名单外 Location，先前合法请求可以发生，但违规目标收到零次请求，文件和状态不能伪装成功。
 
@@ -133,7 +136,8 @@ Current dominant convention for new application code is `ApiError`, but `HTTPExc
 - 仅 `GET /document-jobs/{id}` 与异常中心诊断接口填充；列表等共用 `DocumentJobResponse` 的接口恒为 `null`，不做逐行事件查询。前端只消费该投影，不解析事件 payload。
 - `error_code`/`failed_stage` 合同不变。异常中心分类中失败任务的明确错误码优先于关键词：`mineru_failed`/`document_ir_failed`/`render_failed` → `conversion_failed`，`translation_failed`/`translation_fan_in_mismatch` → `translation_failed`（历史 `ir_converting + translation_failed` 仍为翻译失败）。
 - 测试：`tests/test_document_job_failure_diagnostic.py`（含真实 eager Worker 页级与文档级失败）。
-- 渲染来源（P0-6）：`word_renderer.DocumentIRWordRenderer._dispatch_operation`（执行 RenderPlan 操作）与 `render_preparation.prepare_render`（布局/表格/RenderPlan 计划与表格预处理）捕获异常，只用 `app/services/failure_context.py::attach_failure_context` 把操作定位（序号、类型、分节、块 ID、源页索引、逻辑表格单元）挂到异常属性 `md2word_failure_context` 后原样抛出，不改变异常类型与失败分类。计划阶段同样带定位，`operation_kind` 为 `layout_plan`、`table_plan`、`render_plan`：`TableRenderError` 按 `block_index` 定位块和页，因此可进入整页降级；其余为文档级；`render_plan` 的合同错误转 `DocumentIntegrityError` 后上下文挂在新异常上，仍不降级。`app/domains/document_jobs/_failure_policy.py::worker_failure_evidence` 以“固定错误码 → 完整性首个阻断码 → 异常类型名”取原因码写入 `failure_context`，`render_event_summary._safe_failure_context` 逐字段白名单过滤（不收异常正文）；含 `failure_context` 的 payload 同样附 `retry_count`。投影来源为 `render_operation`，新增 `block_ids`、`operation_kind`、`source_page_count`、`page_count_basis`（MinerU 验证来源取 `inventory.raw_page_count`，依据固定 `content_blocks`，0 视为未知）；无源页的操作为 `scope=document`。测试：`tests/test_render_failure_context.py`。
+- 渲染来源（P0-6）：`word_renderer.DocumentIRWordRenderer._dispatch_operation`（执行 RenderPlan 操作）与 `render_preparation.prepare_render`（布局/表格/RenderPlan 计划与表格预处理）捕获异常，只用 `app/services/failure_context.py::attach_failure_context` 把操作定位（序号、类型、分节、块 ID、源页索引、逻辑表格单元）挂到异常属性 `md2word_failure_context` 后原样抛出，不改变异常类型与失败分类。计划阶段同样带定位，`operation_kind` 为 `layout_plan`、`table_plan`、`render_plan`：`TableRenderError` 按 `block_index` 定位块和页，在 `single_column_flow/v1` 下由 `WordRenderExecution._degrade_render_failure_object` 优先执行对象级局部兜底（同时适用于直转与翻译模式，仅将该表/图块登记为 `missing_notice` 后从干净 `Document` 重渲染，同页其他正文保持可编辑），仅当无法对象级兜底时才按原条件尝试整页降级；`render_plan` 的合同错误转 `DocumentIntegrityError` 后上下文挂在新异常上，仍不降级。`app/domains/document_jobs/_failure_policy.py::worker_failure_evidence` 以“固定错误码 → 完整性首个阻断码 → 异常类型名”取原因码写入 `failure_context`，`render_event_summary._safe_failure_context` 逐字段白名单过滤（不收异常正文）；含 `failure_context` 的 payload 同样附 `retry_count`。投影来源为 `render_operation`，新增 `block_ids`、`operation_kind`、`source_page_count`、`page_count_basis`（MinerU 验证来源取 `inventory.raw_page_count`，依据固定 `content_blocks`，0 视为未知）；无源页的操作为 `scope=document`。测试：`tests/test_render_failure_context.py`、`tests/test_object_level_local_fallback.py`。
+- 对象级局部兜底与 `missing_notice` 分层边界（`single_column_flow/v1`）：坏表无参考图/无法 PDF 裁图、正文图片缺失且无法 PDF 裁图、或渲染期单表/单图可定位异常时，经 `DocumentIRMetadata.missing_asset_notices`（表格同步记录 `TableStructureReview(preserved_as="missing_notice")`）显式登记后，以可见中文提示保留位置及全部题注/附注，任务可产出内部可编辑草稿（`status="succeeded"`、`delivery_status="internal_draft"`）；同时 `base_quality` 对每条 `missing_notice` 强制累加 `blocker_count` 并写入受控码 `table_missing_source_notice` / `image_missing_source_notice`，锁定 `quality_status="blocked"` 阻断正式发布。任何未在 `missing_asset_notices` 登记的缺图、缺表、缺段、篡改或伪造标记继续按 `DocumentIntegrityError` / `ValueError` 失败关闭，不放行草稿。
 - Worker 失败消息：`app/domains/document_jobs/_failure_policy.py` 是失败分类、消息和证据的唯一 owner；`worker_failure_message` 构造安全消息，`stage_attempt_failure` 与 `render_failure` 分别拥有普通阶段与渲染路径的最终错误覆盖规则。只有消息由固定码构造的类型（`SAFE_MESSAGE_ERRORS`：MinerU 验证、表格占位/渲染/构建/证据/验证、翻译完整性）保留原消息；`DocumentIRTranslationError` 只输出 `翻译处理失败：{code}。`；完整性、MinerU 外部调用、OSError 维持固定文案；其余异常输出 `Worker 执行失败（{异常类型名}），详见事件 trace_id。`，不记录异常原文。翻译流程中直接写 `error_message` 的位置同样经该函数。测试：`tests/test_worker_failure_message.py`。
 
 
@@ -234,7 +238,14 @@ provider.translate(request)
 #### Correct
 
 ```python
-for batch_items in self._split_provider_batches(all_document_items):
+targets, items, batches = self.build_translation_plan(
+    document_ir, max_pages_per_batch=max_pages_per_batch,
+    max_chars_per_batch=self.max_chars_per_request,
+    batch_id_prefix="document_ir_provider_request",
+)
+items_by_id = {item.id: item for item in items}
+for batch in batches:
+    batch_items = [items_by_id[item_id] for item_id in batch.item_ids]
     prepared = self.build_provider_request(..., items=batch_items)
     result = provider.translate(prepared.request)
     validated = self.validator.validate(prepared.source_items, prepared.encoded_batch, result)

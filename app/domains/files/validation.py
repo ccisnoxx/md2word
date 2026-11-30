@@ -2,7 +2,11 @@ from __future__ import annotations
 
 # app/domains/files/validation.py: 提供上传入口共用的 PDF 基础校验。
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,12 +15,13 @@ from app.core.errors import ApplicationError
 
 
 _PDF_MIME_TYPES = {"application/pdf", "application/x-pdf"}
-_PAGE_OBJECT_PATTERN = re.compile(rb"/Type\s*/Page\b")
+_PDFINFO_PAGES_PATTERN = re.compile(r"^Pages:\s*(\d+)\s*$", re.MULTILINE)
+_PDFINFO_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass(frozen=True, slots=True)
 class PdfValidationResult:
-    """PDF 基础校验结果；页数为轻量解析得到的保守估计。"""
+    """PDF 基础校验结果；页数通过 pdfinfo 读取真实页面树获得。"""
 
     size_bytes: int
     page_count: int
@@ -30,7 +35,7 @@ def validate_pdf_upload(
     max_bytes: int,
     max_pages: int,
 ) -> PdfValidationResult:
-    """校验 PDF 扩展名、MIME、文件头、大小和基础页数上限。"""
+    """校验 PDF 扩展名、MIME、文件头、大小和真实页数上限。"""
 
     validate_pdf_metadata(
         filename=filename,
@@ -41,7 +46,7 @@ def validate_pdf_upload(
     if not content.startswith(b"%PDF-"):
         raise ApplicationError("invalid_request", "上传文件不是合法 PDF。")
 
-    page_count = estimate_pdf_page_count(content)
+    page_count = read_pdf_page_count(content)
     if page_count > max_pages:
         raise ApplicationError(
             "invalid_request",
@@ -77,11 +82,43 @@ def validate_pdf_metadata(
         )
 
 
-def estimate_pdf_page_count(content: bytes) -> int:
-    """用无依赖方式估算 PDF 页数；未识别到 page 对象时按 1 页处理。"""
+def read_pdf_page_count(
+    content: bytes,
+    *,
+    pdfinfo: str | None = None,
+    timeout: float = _PDFINFO_TIMEOUT_SECONDS,
+) -> int:
+    """通过 Poppler pdfinfo 读取真实 PDF 页数；无法解析或工具缺失时失败关闭。"""
 
-    page_count = len(_PAGE_OBJECT_PATTERN.findall(content))
-    return max(1, page_count)
+    executable = pdfinfo or shutil.which("pdfinfo")
+    if not executable:
+        raise ApplicationError("service_unavailable", "PDF 页数校验依赖 pdfinfo，但当前运行环境不可用。")
+    with tempfile.TemporaryDirectory(prefix="pdf_upload_validate_") as directory:
+        pdf_path = Path(directory) / "source.pdf"
+        pdf_path.write_bytes(content)
+        try:
+            result = subprocess.run(
+                [executable, str(pdf_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+        except subprocess.TimeoutExpired:
+            raise ApplicationError("invalid_request", "PDF 页数解析超时，文件可能已损坏。") from None
+        except OSError:
+            raise ApplicationError("service_unavailable", "执行 pdfinfo 校验 PDF 页数失败。") from None
+    if result.returncode != 0:
+        raise ApplicationError("invalid_request", "无法解析 PDF 页数，文件可能已损坏、受密码保护或格式无效。")
+    output = result.stdout.decode("utf-8", errors="replace")
+    match = _PDFINFO_PAGES_PATTERN.search(output)
+    if match is None:
+        raise ApplicationError("invalid_request", "无法识别 PDF 有效页数。")
+    page_count = int(match.group(1))
+    if page_count <= 0:
+        raise ApplicationError("invalid_request", "PDF 有效页数必须大于 0。")
+    return page_count
 
 
 def _normalize_content_type(content_type: str | None) -> str | None:

@@ -109,6 +109,7 @@ class DocumentJobRequestSnapshots:
             "debug_full_text_enabled": debug_full_text_enabled,
             "word_preview": self.settings.word_preview_policy().model_dump(mode="json"),
             "page_quality": self.settings.page_quality_policy().model_dump(mode="json"),
+            "layout_strategy": self.settings.default_render_layout_strategy,
         }
         mineru_language = resolve_bound_mineru_language(
             mode, document_language, self.settings.mineru_language, preserved_source=preserved_source,
@@ -176,6 +177,10 @@ class DocumentJobRequestSnapshots:
                 request_snapshot["page_quality"] = source_job.request_snapshot["page_quality"]
             else:
                 request_snapshot.pop("page_quality", None)
+            if "layout_strategy" in source_job.request_snapshot:
+                request_snapshot["layout_strategy"] = source_job.request_snapshot["layout_strategy"]
+            else:
+                request_snapshot.pop("layout_strategy", None)
             request_snapshot["clone"] = self.build_clone_snapshot(source_job, config_strategy, reason)
             return {
                 "template_version_id": template.template_version_id,

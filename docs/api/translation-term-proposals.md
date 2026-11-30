@@ -20,7 +20,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D08-05、D08-06 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # Translation Term Proposals API
@@ -66,9 +67,9 @@ verification_scope: >-
 |---|---|
 | `action` | `add`、`update` 或 `delete` |
 | `source_term` | 原文术语 |
-| `target_term` | 目标译文；`add/update` 需要 |
+| `target_term` | 目标译文；`add` 必填，`update` 传入时修改，不传则保留现值 |
 | `case_sensitive` | 是否大小写敏感 |
-| `status` | `active` 或 `disabled` |
+| `status` | 术语条目状态：`editing`、`publishable`、`deprecated`、`active`、`disabled`；新 `add` 未指定时为 `publishable`，不同于 proposal 自身状态 |
 | `priority` | 同长度命中时的优先级 |
 | `domain` / `category` | 元数据 |
 | `note` | 审核说明或维护备注 |

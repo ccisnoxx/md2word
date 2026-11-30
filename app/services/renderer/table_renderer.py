@@ -2,10 +2,11 @@ from __future__ import annotations
 
 # app/services/renderer/table_renderer.py: 提供 DocumentIR Word 渲染器的 HTML 表格与表注 helper。
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import math
 import re
 from typing import Any, Literal
+import unicodedata
 
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -19,6 +20,7 @@ from app.conversion.runtime.table_html_parser import HtmlCell, HtmlTable, parse_
 from app.services.document_ir.models import DocumentIRBlock
 from app.services.document_ir.table_annotations import annotation_items, is_table_context_annotation
 from app.services.renderer.block_evidence import LocalTarget, paragraph_target
+from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutStrategy
 from app.services.renderer.template_config import TemplateConfigPackage, TemplateParagraphStyleConfig
 from app.services.tables.html_normalizer import MAX_GRID_SLOTS
 from app.services.tables.models import TableCell, TableGrid
@@ -30,6 +32,103 @@ COMPACT_TABLE_FONT_SIZE = 8.0
 EXTRA_COMPACT_TABLE_FONT_SIZE = 7.0
 LONG_TABLE_CAPTION_RE = re.compile(r"^(?:续表|continued\s+table|[A-Z]\.\d+(?:\.\d+)?)\b", re.IGNORECASE)
 TH_TAG_RE = re.compile(r"</?th\b[^>]*>", re.IGNORECASE)
+MULTI_COL_CELL_MARGIN_DXA = 60
+DENSE_MULTI_COL_CELL_MARGIN_DXA = 40
+DENSE_MULTI_COL_THRESHOLD = 10
+
+
+def weighted_text_length(text: str) -> int:
+    """按东亚全角/宽字符权重 2、ASCII 与数字权重 1 计算纯确定性文本显示宽度。"""
+    total = 0
+    for ch in text:
+        total += 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+    return total
+
+
+def cell_runs_plain_text(runs: Sequence[Any]) -> str:
+    """提取网格单元格的纯文本表示，显式保留换行以供列宽与跨页判断。"""
+    parts: list[str] = []
+    for run in runs:
+        if getattr(run, "type", None) == "line_break":
+            parts.append("\n")
+        else:
+            source = getattr(run, "source", None)
+            if source:
+                parts.append(str(source))
+    return "".join(parts)
+
+
+def content_driven_column_widths(grids: Sequence[TableGrid], columns: int, usable_width: int) -> list[int]:
+    """按实际单元格内容（含译文）计算纵向单栏固定列宽，总宽严格等于 usable_width。"""
+    if columns <= 0:
+        return []
+    total_usable = max(int(usable_width), columns)
+    if columns == 1:
+        return [total_usable]
+
+    max_demand = [0.0] * columns
+    sum_demand = [0.0] * columns
+    count_demand = [0] * columns
+    max_unbreakable = [0] * columns
+    span_cells: list[tuple[int, int, float]] = []
+
+    for grid in grids:
+        for cell in grid.cells:
+            start = cell.column
+            end = min(cell.column + cell.colspan, columns)
+            if start < 0 or start >= columns or end <= start:
+                continue
+            raw_text = cell_runs_plain_text(cell.runs).strip()
+            lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+            line_w = max((weighted_text_length(line) for line in lines), default=0)
+            total_w = sum(weighted_text_length(line) for line in lines)
+            unbreakable = max(
+                (weighted_text_length(token) for line in lines for token in line.split()),
+                default=0,
+            )
+            demand = float(max(line_w, min(total_w, 60)))
+            if end - start == 1:
+                if demand > max_demand[start]:
+                    max_demand[start] = demand
+                if demand > 0:
+                    sum_demand[start] += demand
+                    count_demand[start] += 1
+                if unbreakable > max_unbreakable[start]:
+                    max_unbreakable[start] = unbreakable
+            else:
+                span_cells.append((start, end, demand))
+
+    min_weights = [max(4.0, min(14.0, max_unbreakable[c] * 0.9 + 2.0)) for c in range(columns)]
+    pref_weights = []
+    for c in range(columns):
+        avg = sum_demand[c] / count_demand[c] if count_demand[c] else 0.0
+        pref = max_demand[c] * 0.65 + avg * 0.35 + 2.0
+        pref_weights.append(max(min_weights[c], min(56.0, pref)))
+
+    for start, end, demand in span_cells:
+        span_sum = sum(pref_weights[start:end])
+        if demand > span_sum and span_sum > 0:
+            deficit = demand - span_sum
+            for c in range(start, end):
+                share = deficit * (pref_weights[c] / span_sum)
+                pref_weights[c] = min(56.0, pref_weights[c] + share)
+
+    floor_emu = min(total_usable // columns, max(int(Emu(MIN_TABLE_COLUMN_WIDTH) * 0.45), 1))
+    remaining = total_usable - floor_emu * columns
+    weight_sum = sum(pref_weights) or float(columns)
+    widths = [floor_emu + int(remaining * (pref_weights[c] / weight_sum)) for c in range(columns)]
+    widest_col = max(range(columns), key=lambda c: (pref_weights[c], -c))
+    widths[widest_col] += total_usable - sum(widths)
+    return widths
+
+
+def single_column_cell_margin_dxa(cols: int) -> int | None:
+    """多列表收窄单元格左右内边距（dxa），减少竖版单栏内折行浪费。"""
+    if cols >= DENSE_MULTI_COL_THRESHOLD:
+        return DENSE_MULTI_COL_CELL_MARGIN_DXA
+    if cols >= WIDE_TABLE_COLUMN_COUNT:
+        return MULTI_COL_CELL_MARGIN_DXA
+    return None
 
 
 def prepare_table_input(block: DocumentIRBlock, config: TemplateConfigPackage):
@@ -38,6 +137,23 @@ def prepare_table_input(block: DocumentIRBlock, config: TemplateConfigPackage):
     strategy = "fallback" if model is None or not model.rows or model.max_columns <= 0 else (
         "expanded" if requires_table_expansion(model, block.html) else "standard")
     return model, strategy
+
+
+def table_missing_notice_text(block: DocumentIRBlock, *, translated: bool = False) -> str:
+    """生成无可用源图坏表的确定性可见缺失提示，供渲染器与证据校验共用。"""
+    page_hint = f"第 {block.page_index + 1} 页" if block.page_index is not None else "未知页"
+    if translated:
+        return f"【原 PDF {page_hint}表格结构异常且无可用源图，表内文字未自动翻译，请对照原 PDF 人工补表】"
+    return f"【原 PDF {page_hint}表格结构异常且无可用源图，请对照原 PDF 人工补表】"
+
+
+def table_continuation_missing_notice_text(fragment: Any, *, translated: bool = False) -> str:
+    """生成跨页续表缺失片段（无参考图/源 PDF 裁图）的确定性可见缺失提示。"""
+    page_index = fragment.source_span.page_index
+    page_hint = f"第 {page_index + 1} 页" if page_index is not None else "未知页"
+    if translated:
+        return f"【原 PDF {page_hint}续表片段内容为空且无可用源图，该续表片段未自动翻译，请对照原 PDF 人工补表】"
+    return f"【原 PDF {page_hint}续表片段内容为空且无可用源图，请对照原 PDF 人工补表】"
 
 
 def table_annotation_style(text: str, *, is_context: bool | None = None) -> str:
@@ -114,6 +230,35 @@ def iter_grid_rows(grid: TableGrid, *, block_index: int) -> Iterator[tuple[int, 
         raise TableRenderError("table_render_geometry", block_index=block_index)
 
 
+def repair_table_grid_geometry(grid: TableGrid) -> TableGrid:
+    """无损修复合并格越界与碰撞：夹紧超界 rowspan、避让重叠槽位，保留全部单元格文本供人工编辑。"""
+    occupied: dict[int, set[int]] = {}
+    repaired_cells: list[TableCell] = []
+    max_columns = max(1, grid.columns)
+    ordered = sorted(grid.cells, key=lambda cell: (cell.row, cell.source_cell_index, cell.column))
+    for cell in ordered:
+        row = max(0, min(cell.row, grid.rows - 1))
+        rowspan = max(1, min(cell.rowspan, grid.rows - row))
+        colspan = max(1, cell.colspan)
+        column = max(0, cell.column)
+        while any(
+            col in occupied.get(rr, set())
+            for rr in range(row, row + rowspan)
+            for col in range(column, column + colspan)
+        ):
+            column += 1
+        for rr in range(row, row + rowspan):
+            row_slots = occupied.setdefault(rr, set())
+            for col in range(column, column + colspan):
+                row_slots.add(col)
+        max_columns = max(max_columns, column + colspan)
+        repaired_cells.append(
+            cell.model_copy(update={"row": row, "column": column, "rowspan": rowspan, "colspan": colspan})
+        )
+    repaired_cells.sort(key=lambda cell: (cell.row, cell.column, cell.source_cell_index))
+    return grid.model_copy(update={"columns": max_columns, "cells": repaired_cells})
+
+
 
 class WordTableRendererMixin:
     """封装可编辑 HTML 表格、合并单元格和表注渲染逻辑。"""
@@ -131,6 +276,7 @@ class WordTableRendererMixin:
         table_strategy: str,
         annotation_styles: list[str],
         preserve_positions: bool,
+        translated: bool = False,
     ) -> list[LocalTarget]:
         targets = self._render_table_captions(
             document,
@@ -142,7 +288,16 @@ class WordTableRendererMixin:
             preserve_positions=preserve_positions,
         )
         if table_strategy == "fallback":
-            if not preserve_positions or block.caption_text_alias_index is None:
+            if block.metadata.get("missing_asset_notice") is True:
+                paragraph = document.add_paragraph()
+                self._fill_paragraph(
+                    paragraph,
+                    table_missing_notice_text(block, translated=translated),
+                    template_config.table_note,
+                    terminology=None,
+                )
+                targets.append(paragraph_target(paragraph, "body"))
+            elif not preserve_positions or block.caption_text_alias_index is None:
                 self._set_formula_source(document, block.id, "text")
                 paragraph = document.add_paragraph()
                 self._fill_paragraph(
@@ -269,6 +424,9 @@ class WordTableRendererMixin:
         cols: int,
         usable_width: int,
         template_config: TemplateConfigPackage,
+        *,
+        column_widths: Sequence[int] | None = None,
+        single_column_flow: bool = False,
     ) -> Any:
         table = document.add_table(rows=rows, cols=cols)
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -279,10 +437,16 @@ class WordTableRendererMixin:
         except (KeyError, ValueError):
             table.style = "Table Grid"
 
-        for column, column_width in zip(table.columns, self._table_column_widths(cols, usable_width), strict=True):
+        resolved_widths = list(column_widths) if column_widths is not None else self._table_column_widths(cols, usable_width)
+        for column, column_width in zip(table.columns, resolved_widths, strict=True):
             column.width = column_width
         if template_config.table_style.border_color:
             self._set_table_borders(table, template_config.table_style.border_color)
+        if single_column_flow:
+            self._set_table_fixed_layout(table)
+            margin_dxa = single_column_cell_margin_dxa(cols)
+            if margin_dxa is not None:
+                self._set_table_cell_margins(table, left_right_dxa=margin_dxa, top_bottom_dxa=40)
         self._configure_data_table_rows(table)
         return table
 
@@ -482,6 +646,49 @@ class WordTableRendererMixin:
         table_width.set(qn("w:type"), "dxa")
         table_width.set(qn("w:w"), str(Emu(width).twips))
 
+    def _set_table_fixed_layout(self, table: Any) -> None:
+        """强制表格使用固定列宽布局，使超长内容在单元内自动换行而不撑宽页面。"""
+        table_properties = table._tbl.tblPr
+        layout = table_properties.find(qn("w:tblLayout"))
+        if layout is None:
+            layout = OxmlElement("w:tblLayout")
+            table_properties.insert_element_before(
+                layout, "w:tblCellMar", "w:tblLook", "w:tblCaption", "w:tblDescription", "w:tblPrChange",
+            )
+        layout.set(qn("w:type"), "fixed")
+
+    def _set_table_cell_margins(self, table: Any, *, left_right_dxa: int, top_bottom_dxa: int = 40) -> None:
+        """写入表级默认单元格内边距（w:tblCellMar）。"""
+        table_properties = table._tbl.tblPr
+        existing = table_properties.find(qn("w:tblCellMar"))
+        if existing is not None:
+            table_properties.remove(existing)
+        margins = OxmlElement("w:tblCellMar")
+        for side, value in (("top", top_bottom_dxa), ("left", left_right_dxa),
+                            ("bottom", top_bottom_dxa), ("right", left_right_dxa)):
+            node = OxmlElement(f"w:{side}")
+            node.set(qn("w:w"), str(value))
+            node.set(qn("w:type"), "dxa")
+            margins.append(node)
+        table_properties.insert_element_before(
+            margins, "w:tblLook", "w:tblCaption", "w:tblDescription", "w:tblPrChange",
+        )
+
+    def _set_cell_margins(self, cell: Any, *, left_right_dxa: int, top_bottom_dxa: int = 40) -> None:
+        """写入单元格级内边距（w:tcMar），确保在多列竖版表格中收窄留白并自然换行。"""
+        tc_pr = cell._tc.get_or_add_tcPr()
+        existing = tc_pr.find(qn("w:tcMar"))
+        if existing is not None:
+            tc_pr.remove(existing)
+        margins = OxmlElement("w:tcMar")
+        for side, value in (("top", top_bottom_dxa), ("left", left_right_dxa),
+                            ("bottom", top_bottom_dxa), ("right", left_right_dxa)):
+            node = OxmlElement(f"w:{side}")
+            node.set(qn("w:w"), str(value))
+            node.set(qn("w:type"), "dxa")
+            margins.append(node)
+        tc_pr.append(margins)
+
     def _set_cell_fill(self, cell: Any, fill: str) -> None:
         tc_pr = cell._tc.get_or_add_tcPr()
         shading = tc_pr.find(qn("w:shd"))
@@ -540,7 +747,8 @@ class WordTableRendererMixin:
             start.set(qn("w:id"), str(2_000_000 + index))
             start.set(qn("w:name"), marker(binding))
             paragraph._p.append(start)
-            paragraph.add_run(placeholder_label(binding) + "\n" + source_label(binding) + "\n")
+            label_run = paragraph.add_run(placeholder_label(binding) + "\n" + source_label(binding) + "\n")
+            self._apply_run_style(label_run, config.table_note)
             try:
                 shape = paragraph.add_run().add_picture(io.BytesIO(content), width=self._available_table_width(document))
                 shape._inline.docPr.set("descr", binding.placeholder_id)

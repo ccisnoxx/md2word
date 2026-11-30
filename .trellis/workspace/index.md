@@ -15,19 +15,16 @@ workspace/
 |-- index.md              # This file - main index
 +-- {developer}/          # Per-developer directory
     |-- index.md          # Personal index with session history
-    |-- tasks/         # Task files
-    |   |-- *.json        # Active tasks
-    |   +-- archive/      # Archived tasks by month
     +-- journal-N.md     # Journal files (sequential: 1, 2, 3...)
 ```
 
 ---
 
+Tasks live separately under `.trellis/tasks/<task>/task.json`; archived task directories are under `.trellis/tasks/archive/YYYY-MM/<task>/`. This workspace stores per-developer journals only.
+
 ## Active Developers
 
-| Developer | Last Active | Sessions | Active File |
-|-----------|-------------|----------|-------------|
-| (none yet) | - | - | - |
+- [777 — personal session index](777/index.md). Read the personal index for current activity, session counts, and journal navigation.
 
 ---
 

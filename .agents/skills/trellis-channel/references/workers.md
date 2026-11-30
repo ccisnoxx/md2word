@@ -86,7 +86,7 @@ Limits enforced by the loader:
 - 1 MB hard cap per file (oversize → error).
 - 200 KB per-file warning to stderr.
 - 500 KB total assembled-context warning to stderr.
-- Path-traversal jail: all resolved paths must stay under `--cwd`.
+- Realpath containment: resolved paths must stay under `--cwd` or explicitly trusted realpath roots. See `.trellis/config.yaml` `channel.trusted_context_dirs`; the narrow default auto-trust covers top-level `.trellis/tasks` / `.trellis/workspace` symlinks and can be disabled with `channel.auto_trust_trellis_symlinks: false`. This does not permit arbitrary external paths.
 
 Example spawning a check agent against a task directory:
 
@@ -128,9 +128,10 @@ matching event; timeout exits with code **124** and prints
 
 ## Soft Interrupt — `interrupt`
 
-`channel interrupt` is the cooperative redirect: it appends an `interrupt`
-event (reason `"user"`) and, where the adapter supports it, issues a
-provider-level turn interrupt with a replacement instruction. Use it when the
+`channel interrupt` is the cooperative redirect: it appends an
+`interrupt_requested` event (reason `"user"`) with a replacement instruction.
+The supervisor subsequently attempts provider-level interruption where supported;
+the request event alone does not establish successful interruption. Use it when the
 worker should drop its current turn and act on new input immediately, without
 losing its session.
 
@@ -146,18 +147,18 @@ Flags:
 - `--scope <project|global>` — channel scope.
 - `--stdin` / `--text-file <path>` / `[text]` — replacement instruction body.
 
-The appended event has `kind: "interrupt"` — downstream `wait` / `messages`
-filters can subscribe with `--kind interrupt` to react to redirections (e.g.
-to log the rerouting, or to gate other workers behind a coordinator's
-correction).
+The appended request has `kind: "interrupt_requested"`; downstream filters
+can use `--kind interrupt_requested` to observe the request. The runtime result
+is a separate `interrupted` event, not an `interrupt` kind. A persisted request
+is not proof that the worker was interrupted.
 
 For low-priority hints that should wait for the worker's next turn, send a
-plain tagged message instead:
+plain message instead:
 
 ```bash
 echo "Check this when you reach the next turn." \
   | trellis channel send impl-task --as dispatcher --to codex-impl \
-      --stdin --tag question
+      --stdin
 ```
 
 ## Hard Interrupt — `kill` + `--resume`
@@ -195,8 +196,9 @@ The OOM guard prevents orphaned/idle workers from accumulating and exhausting
 host resources. It runs at every `spawn` and enforces two policies per
 project bucket:
 
-- **Idle TTL** — sweep workers whose last activity is older than the
-  configured threshold (default `5m`; `0` disables).
+- **Idle TTL** — sweep workers that have remained continuously idle and whose
+  `idleSince` exceeds the configured threshold (default `5m`; `0` disables).
+  An executing worker is not eligible merely because it has emitted no recent output.
 - **Live-worker budget** — refuse the new spawn if more than N workers are
   already alive in the same project bucket (default `6`; `0` disables).
 
@@ -245,7 +247,7 @@ Inbox-relevant subcommands:
 - `wait <channel>` — block until matching events arrive.
   - `--as <agent>` **(required)** — `self` for filter context.
   - `--from <agents>` — CSV authors.
-  - `--kind <kind[,kind...]>` — CSV (OR semantics); supports `interrupt`,
+  - `--kind <kind[,kind...]>` — CSV (OR semantics); supports `interrupt_requested`, `interrupted`,
     `done`, `progress`, etc.
   - `--to <target>` — defaults to own agent (broadcast + explicit-to-me).
   - `--include-progress` — also wake on progress events.

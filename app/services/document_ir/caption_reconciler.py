@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from app.conversion.docx_rules.mineru_content import (
@@ -19,6 +20,7 @@ from app.services.document_ir.table_annotations import (
     is_mixed_table_context_annotation, is_table_context_annotation,
 )
 from app.services.document_ir.table_figure import split_table_figure_caption
+from app.services.renderer.datasheet_semantics import multilang_caption_labels
 
 
 RULE_VERSION = "caption-reconciliation/v1"
@@ -33,6 +35,81 @@ NUMBER_CONTINUATION_RE = re.compile(
     r"^\s*(?:[-–—~～至到、,，/&]|与|及|和|或|and\b|or\b|to\b|through\b)"
     r"\s*(?:(?:图|表|Figure|Table)\s*)?[0-9]", re.IGNORECASE,
 )
+_INLINE_JOIN_SUFFIX_RE = re.compile(
+    r"(?:[-–—~～至到、,，/&]|与|及|和|或|\band|\bor|\bto|\bthrough)\s*$", re.IGNORECASE,
+)
+_TABLE_CAPTION_TOKEN_RE = re.compile(r"(?:表|\bTable)\s*[0-9]+", re.IGNORECASE)
+_WORD_LETTER_CLASS = r"A-Za-z0-9\u0400-\u04ff"
+
+
+@dataclass(frozen=True)
+class _CaptionPatternSet:
+    """按兼容模式隔离历史中英词表与三语扩展词表的题注解析正则集合。"""
+
+    numbered_re: re.Pattern[str]
+    token_re: re.Pattern[str]
+    lead_re: re.Pattern[str]
+    continuation_re: re.Pattern[str]
+    inline_join_suffix_re: re.Pattern[str]
+    table_token_re: re.Pattern[str]
+    figure_labels: frozenset[str]
+    table_labels: frozenset[str]
+
+
+_LEGACY_PATTERNS = _CaptionPatternSet(
+    numbered_re=NUMBERED_CAPTION_RE,
+    token_re=CAPTION_TOKEN_RE,
+    lead_re=CAPTION_LEAD_RE,
+    continuation_re=NUMBER_CONTINUATION_RE,
+    inline_join_suffix_re=_INLINE_JOIN_SUFFIX_RE,
+    table_token_re=_TABLE_CAPTION_TOKEN_RE,
+    figure_labels=frozenset({"图", "figure"}),
+    table_labels=frozenset({"表", "table"}),
+)
+
+
+def _is_alpha_non_cjk(ch: str) -> bool:
+    code = ord(ch)
+    return ch.isalpha() and not (0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0xF900 <= code <= 0xFAFF)
+
+
+def _escape_caption_label(label: str, *, with_left_boundary: bool = False, with_right_boundary: bool = False) -> str:
+    escaped = r"\s+".join(re.escape(part) for part in label.strip().split())
+    left = rf"(?<![{_WORD_LETTER_CLASS}])" if with_left_boundary and _is_alpha_non_cjk(label[0]) else ""
+    right = rf"(?![{_WORD_LETTER_CLASS}])" if with_right_boundary and _is_alpha_non_cjk(label[-1]) else ""
+    return f"{left}{escaped}{right}"
+
+
+@lru_cache(maxsize=1)
+def _multilang_patterns() -> _CaptionPatternSet:
+    """仅在 allow_inline_caption_split=True 下启用三语（中/英/俄）图注与表题标签正则。"""
+    figure_terms, table_terms = multilang_caption_labels()
+    all_terms = tuple(sorted({*figure_terms, *table_terms}, key=lambda item: (-len(item), item.lower())))
+    all_raw = "|".join(_escape_caption_label(term) for term in all_terms)
+    all_tokens = "|".join(_escape_caption_label(term, with_left_boundary=True) for term in all_terms)
+    all_leads = "|".join(_escape_caption_label(term, with_right_boundary=True) for term in all_terms)
+    table_tokens = "|".join(_escape_caption_label(term, with_left_boundary=True) for term in table_terms)
+    return _CaptionPatternSet(
+        numbered_re=re.compile(
+            rf"^\s*(?P<label>{all_raw})\s*(?P<number>[0-9]+)"
+            rf"(?![{_WORD_LETTER_CLASS}]|[.．]\d|[-–—][{_WORD_LETTER_CLASS}]|\s*[（(][{_WORD_LETTER_CLASS}]|\s*[、,，/&]\s*\d)",
+            re.IGNORECASE,
+        ),
+        token_re=re.compile(rf"(?:{all_tokens})\s*[0-9]+", re.IGNORECASE),
+        lead_re=re.compile(rf"^\s*(?:{all_leads})", re.IGNORECASE),
+        continuation_re=re.compile(
+            r"^\s*(?:[-–—~～至到、,，/&]|与|及|和|或|and\b|or\b|to\b|through\b|и\b|или\b|по\b|до\b)"
+            rf"\s*(?:(?:{all_raw})\s*)?[0-9]",
+            re.IGNORECASE,
+        ),
+        inline_join_suffix_re=re.compile(
+            rf"(?:[-–—~～至到、,，/&]|与|及|和|或|(?<![{_WORD_LETTER_CLASS}])(?:and|or|to|through|и|или|по|до))\s*$",
+            re.IGNORECASE,
+        ),
+        table_token_re=re.compile(rf"(?:{table_tokens})\s*[0-9]+", re.IGNORECASE),
+        figure_labels=frozenset(term.lower() for term in figure_terms),
+        table_labels=frozenset(term.lower() for term in table_terms),
+    )
 
 
 @dataclass(frozen=True)
@@ -159,36 +236,113 @@ def _fragment(group: _CaptionGroup, start: int, end: int) -> CaptionFragment:
     return CaptionFragment(group.donor_index, group.pointer, selected, _render_spans(group, selected))
 
 
-def _number(text: str) -> tuple[str, int] | None:
-    match = NUMBERED_CAPTION_RE.match(text)
+def _number(text: str, patterns: _CaptionPatternSet = _LEGACY_PATTERNS) -> tuple[str, int] | None:
+    match = patterns.numbered_re.match(text)
     if match is None or len(match["number"]) > 18:
         return None
     # 范围及共享标签续号不是单一整数标题，不能只取首号自动绑定。
-    if NUMBER_CONTINUATION_RE.match(text[match.end():]):
+    if patterns.continuation_re.match(text[match.end():]):
         return None
     return match["label"].lower(), int(match["number"])
 
 
-def _split_group(group: _CaptionGroup, family: str) -> list[CaptionFragment]:
+def _offset_in_text_run(group: _CaptionGroup, target_offset: int) -> bool:
+    offset = 0
+    for _pointer, text, node in group.runs:
+        if offset <= target_offset < offset + len(text):
+            return node is None or node.get("type") == "text"
+        offset += len(text)
+    return False
+
+
+def _label_matches_family(label: str, family: str, patterns: _CaptionPatternSet = _LEGACY_PATTERNS) -> bool:
+    return (label in patterns.table_labels) if family == "table" else (label in patterns.figure_labels)
+
+
+def _split_group_inline(
+    group: _CaptionGroup,
+    family: str,
+    patterns: _CaptionPatternSet = _LEGACY_PATTERNS,
+) -> list[CaptionFragment]:
+    """在单栏灵活模式下拆分 MinerU 无换行连写的同族题注（如“图 6 ...图 8 ...”或“Рисунок 1 ...Рисунок 2 ...”），仍排除范围/对比句。"""
+    base = _split_group(group, family, patterns=patterns)
+    if len(base) > 1 or not family:
+        return base
+    raw = "".join(text for _pointer, text, _node in group.runs)
+    lead = _number(raw, patterns)
+    if lead is None or not _label_matches_family(lead[0], family, patterns):
+        return base
+    boundaries = [0]
+    for match in patterns.token_re.finditer(raw):
+        pos = match.start()
+        if pos <= boundaries[-1]:
+            continue
+        if not _offset_in_text_run(group, pos):
+            continue
+        prefix = raw[boundaries[-1]:pos].strip()
+        if not prefix or patterns.inline_join_suffix_re.search(prefix):
+            continue
+        parsed = _number(raw[pos:], patterns)
+        if parsed is None or not _label_matches_family(parsed[0], family, patterns):
+            continue
+        boundaries.append(pos)
+    if len(boundaries) <= 1:
+        return base
+    boundaries.append(len(raw))
+    return [_fragment(group, start, end) for start, end in zip(boundaries, boundaries[1:]) if start < end]
+
+
+def _order_indices_row_first(indices: list[int], blocks: list[dict[str, Any]]) -> list[int]:
+    """按源 PDF 几何行优先（先自上而下分行，同行自左向右）排定目标块，纠正 MinerU 按栏序输出 2×N 曲线图。"""
+    boxes = [parse_valid_bbox(blocks[idx].get("bbox")) for idx in indices]
+    if any(box is None for box in boxes):
+        return list(indices)
+    items = sorted(zip(indices, boxes, strict=True), key=lambda pair: (pair[1][1], pair[1][0]))
+    rows: list[list[tuple[int, tuple[float, float, float, float]]]] = []
+    for item in items:
+        _, box = item
+        box_h = max(box[3] - box[1], 1e-6)
+        placed = False
+        for row in rows:
+            ref = row[0][1]
+            ref_h = max(ref[3] - ref[1], 1e-6)
+            overlap = min(box[3], ref[3]) - max(box[1], ref[1])
+            if overlap >= 0.55 * min(box_h, ref_h) and all(
+                box[2] <= other[1][0] + 2 or other[1][2] <= box[0] + 2 for other in row
+            ):
+                row.append(item)
+                placed = True
+                break
+        if not placed:
+            rows.append([item])
+    rows.sort(key=lambda row: min(box[1] for _, box in row))
+    ordered: list[int] = []
+    for row in rows:
+        row.sort(key=lambda pair: pair[1][0])
+        ordered.extend(idx for idx, _ in row)
+    return ordered
+
+
+def _split_group(
+    group: _CaptionGroup,
+    family: str,
+    *,
+    patterns: _CaptionPatternSet = _LEGACY_PATTERNS,
+) -> list[CaptionFragment]:
     """只有原串换行后的完整编号或独立条件行才是边界，节点边界无此含义。"""
 
     raw = "".join(text for _pointer, text, _node in group.runs)
     lines = list(re.finditer(r"[^\r\n]+(?:\r\n|\r|\n|$)", raw))
     first_line = lines[0].group() if lines else ""
-    if not _number(first_line) and not (family == "table" and is_table_context_annotation(first_line)):
+    if not _number(first_line, patterns) and not (family == "table" and is_table_context_annotation(first_line)):
         return [_fragment(group, 0, len(raw))]
-    if family == "table" and not any(_number(line.group()) for line in lines):
+    if family == "table" and not any(_number(line.group(), patterns) for line in lines):
         return [_fragment(group, 0, len(raw))]
     boundaries = [0]
     for line in lines[1:]:
-        offset = 0
-        boundary_is_text = False
-        for _pointer, text, node in group.runs:
-            if offset <= line.start() < offset + len(text):
-                boundary_is_text = node is None or node.get("type") == "text"
-                break
-            offset += len(text)
-        if boundary_is_text and (_number(line.group()) or (family == "table" and is_table_context_annotation(line.group()))):
+        if _offset_in_text_run(group, line.start()) and (
+            _number(line.group(), patterns) or (family == "table" and is_table_context_annotation(line.group()))
+        ):
             boundaries.append(line.start())
     boundaries.append(len(raw))
     return [_fragment(group, start, end) for start, end in zip(boundaries, boundaries[1:]) if start < end]
@@ -249,8 +403,20 @@ def _consecutive(left: dict[str, Any], right: dict[str, Any]) -> bool:
             and isinstance(left_source.get("json_pointer"), str) and isinstance(right_source.get("json_pointer"), str))
 
 
-def _binding(fragment: CaptionFragment, target: int, blocks: list[dict[str, Any]], rule_id: str) -> dict[str, Any]:
-    parsed = _number(fragment.text)
+def _binding(
+    fragment: CaptionFragment,
+    target: int,
+    blocks: list[dict[str, Any]],
+    rule_id: str,
+    *,
+    patterns: _CaptionPatternSet = _LEGACY_PATTERNS,
+) -> dict[str, Any]:
+    parsed = _number(fragment.text, patterns)
+    reason = (
+        "strict_numbered_sequence" if rule_id == "strict_numbered_group/v1"
+        else "cross_family_figure_caption" if rule_id == "cross_family_figure_caption/v1"
+        else "explicit_annotation_boundary"
+    )
     return {
         "source_locator": deepcopy(blocks[fragment.donor_index]["_mineru_source"]),
         "donor_index": fragment.donor_index, "target_index": target,
@@ -258,40 +424,57 @@ def _binding(fragment: CaptionFragment, target: int, blocks: list[dict[str, Any]
         "source_spans": [{"json_pointer": pointer, "start": start, "end": end} for pointer, start, end in fragment.spans],
         "label": parsed[0] if parsed else None, "number": parsed[1] if parsed else None,
         "rule_id": rule_id,
-        "reason": "strict_numbered_sequence" if rule_id == "strict_numbered_group/v1" else "explicit_annotation_boundary",
+        "reason": reason,
         "evidence_only": False,
     }
 
 
-def _reconcile_group(indices: list[int], blocks: list[dict[str, Any]], groups_by_block: list[list[_CaptionGroup]],
-                     results: list[ReconciledCaption]) -> None:
+def _reconcile_group(
+    indices: list[int],
+    blocks: list[dict[str, Any]],
+    groups_by_block: list[list[_CaptionGroup]],
+    results: list[ReconciledCaption],
+    *,
+    allow_inline_caption_split: bool = False,
+    patterns: _CaptionPatternSet = _LEGACY_PATTERNS,
+) -> None:
     family = _family(blocks[indices[0]])
     source_groups = [group for index in indices for group in groups_by_block[index]]
-    pieces = [fragment for group in source_groups for fragment in _split_group(group, family or "") if fragment.text]
+    splitter = (
+        (lambda g: _split_group_inline(g, family or "", patterns=patterns))
+        if allow_inline_caption_split
+        else (lambda g: _split_group(g, family or ""))
+    )
+    pieces = [fragment for group in source_groups for fragment in splitter(group) if fragment.text]
     if not pieces:
         return
     reasons: list[str] = []
     for piece in pieces:
-        if len(CAPTION_TOKEN_RE.findall(piece.text)) > 1:
+        if len(patterns.token_re.findall(piece.text)) > 1:
             reasons.append("split_boundary_uncertain")
-        elif CAPTION_LEAD_RE.match(piece.text) and not _number(piece.text):
+        elif patterns.lead_re.match(piece.text) and not _number(piece.text, patterns):
             reasons.append("unsupported_number")
         if family == "table" and is_mixed_table_context_annotation(piece.text):
             reasons.append("mixed_context_boundary_uncertain")
     # 真表题与条件已有可靠结构时可独立分类；条件仍属于原表，不能参与跨表分配。
     contexts = family == "table" and any(is_table_context_annotation(piece.text) for piece in pieces)
     if contexts:
-        numbered = [number for piece in pieces if (number := _number(piece.text)) is not None]
+        numbered = [number for piece in pieces if (number := _number(piece.text, patterns)) is not None]
         labels = {label for label, _number_value in numbered}
-        if len(labels) > 1 or labels - {"表", "table"}:
+        if len(labels) > 1 or labels - patterns.table_labels:
             reasons.append("mixed_labels")
         if len(set(numbered)) != len(numbered):
             # renderer 会去重相同表题，不能把此类原串拆成会丢失可见次数的候选。
             reasons.append("duplicate_number")
         for index in indices:
             local_groups = groups_by_block[index]
-            local_pieces = [piece for group in local_groups for piece in _split_group(group, "table") if piece.text]
-            if any(len(_split_group(group, "table")) > 1 for group in local_groups) and not reasons:
+            local_split = (
+                (lambda g: _split_group(g, "table", patterns=patterns))
+                if patterns is not _LEGACY_PATTERNS
+                else (lambda g: _split_group(g, "table"))
+            )
+            local_pieces = [piece for group in local_groups for piece in local_split(group) if piece.text]
+            if any(len(local_split(group)) > 1 for group in local_groups) and not reasons:
                 captions = [piece.text for piece in local_pieces]
                 _validate_repair(local_groups, [local_pieces], [captions])
                 results[index].captions = captions
@@ -299,29 +482,31 @@ def _reconcile_group(indices: list[int], blocks: list[dict[str, Any]], groups_by
                     (piece.donor_index, source_index, piece.text) for source_index, piece in enumerate(local_pieces)
                 )
                 results[index].evidence["status"] = "rebound"
-                results[index].evidence["bindings"] = [_binding(piece, index, blocks, "explicit_annotation_boundary/v1")
-                                                       for piece in local_pieces]
+                results[index].evidence["bindings"] = [
+                    _binding(piece, index, blocks, "explicit_annotation_boundary/v1", patterns=patterns)
+                    for piece in local_pieces
+                ]
         if len(indices) > 1 and any(not results[index].captions for index in indices):
             reasons.append("competing_subjects")
         for index in indices:
             if reasons:
                 _uncertain(results[index], reasons)
         return
-    if not reasons and not any(CAPTION_LEAD_RE.match(piece.text) or CAPTION_TOKEN_RE.search(piece.text) for piece in pieces):
+    if not reasons and not any(patterns.lead_re.match(piece.text) or patterns.token_re.search(piece.text) for piece in pieces):
         return
     already_one_to_one = all(len(results[index].captions) == 1 for index in indices) and len(pieces) == len(indices)
     if len(pieces) != len(indices):
         reasons.append("count_mismatch")
-    parsed = [_number(piece.text) for piece in pieces]
+    parsed = [_number(piece.text, patterns) for piece in pieces]
     if any(item is None for item in parsed):
         # 普通非编号图注本身合法；仅在存在编号修复线索时记录组歧义。
-        if not reasons and not any(CAPTION_TOKEN_RE.search(piece.text) for piece in pieces):
+        if not reasons and not any(patterns.token_re.search(piece.text) for piece in pieces):
             return
         reasons.append("unclassified_annotation")
     else:
         labels = {item[0] for item in parsed}
         numbers = [item[1] for item in parsed]
-        if len(labels) != 1 or any((label in {"表", "table"}) != (family == "table") for label in labels):
+        if len(labels) != 1 or any(not _label_matches_family(label, family or "", patterns) for label in labels):
             reasons.append("mixed_labels")
         if len(set(numbers)) != len(numbers):
             reasons.append("duplicate_number")
@@ -344,40 +529,135 @@ def _reconcile_group(indices: list[int], blocks: list[dict[str, Any]], groups_by
     for piece in pieces:
         source_indices[piece] = source_counts[piece.donor_index]
         source_counts[piece.donor_index] += 1
-    ordered = sorted(pieces, key=lambda piece: _number(piece.text)[1])
+    ordered = sorted(pieces, key=lambda piece: _number(piece.text, patterns)[1])
+    target_indices = (
+        _order_indices_row_first(indices, blocks)
+        if allow_inline_caption_split and family == "figure"
+        else list(indices)
+    )
     assignments = [[piece] for piece in ordered]
     captions_by_target = [[piece.text for piece in fragments] for fragments in assignments]
     _validate_repair(source_groups, assignments, captions_by_target)
     group_id = f"{RULE_VERSION}:{blocks[indices[0]]['_mineru_source']['json_pointer']}"
-    for index, fragments, captions in zip(indices, assignments, captions_by_target, strict=True):
+    for index, fragments, captions in zip(target_indices, assignments, captions_by_target, strict=True):
         results[index].captions = captions
         results[index].source_items = tuple(
             (piece.donor_index, source_indices[piece], piece.text) for piece in fragments
         )
         evidence = results[index].evidence
-        evidence.update(status="rebound", group_id=group_id,
-                        bindings=[_binding(piece, index, blocks, "strict_numbered_group/v1") for piece in fragments])
-    results[indices[0]].evidence["members"] = indices
+        evidence.update(
+            status="rebound", group_id=group_id, reasons=[],
+            bindings=[
+                _binding(piece, index, blocks, "strict_numbered_group/v1", patterns=patterns)
+                for piece in fragments
+            ],
+        )
+    results[indices[0]].evidence["members"] = target_indices
 
 
-def _paragraph_evidence(blocks: list[dict[str, Any]], results: list[ReconciledCaption]) -> None:
+def _reconcile_cross_family_table_figure_captions(
+    blocks: list[dict[str, Any]],
+    groups_by_block: list[list[_CaptionGroup]],
+    results: list[ReconciledCaption],
+    *,
+    patterns: _CaptionPatternSet = _LEGACY_PATTERNS,
+) -> None:
+    """将误挂在下方 table_caption 首部的图注（支持中/英/俄）守恒回绑到同页上方唯一无图注图片。"""
+    for t_idx, block in enumerate(blocks):
+        if _family(block) != "table" or not groups_by_block[t_idx]:
+            continue
+        page = parse_page_index(block)
+        if page is None:
+            continue
+        if results[t_idx].evidence and results[t_idx].evidence.get("status") == "rebound":
+            continue
+        first_group = groups_by_block[t_idx][0]
+        raw = "".join(text for _pointer, text, _node in first_group.runs)
+        lead = _number(raw, patterns)
+        if lead is None or lead[0] not in patterns.figure_labels:
+            continue
+        tbl_match = next(
+            (
+                match for match in patterns.table_token_re.finditer(raw)
+                if match.start() > 0 and _offset_in_text_run(first_group, match.start())
+                and _number(raw[match.start():], patterns) is not None
+            ),
+            None,
+        )
+        if tbl_match is not None:
+            prefix_raw = raw[:tbl_match.start()]
+            if len(patterns.token_re.findall(prefix_raw)) != 1:
+                continue
+            fig_frag = _fragment(first_group, 0, tbl_match.start())
+            rem_first = _fragment(first_group, tbl_match.start(), len(raw))
+            tail_frags = [
+                _fragment(grp, 0, sum(len(run[1]) for run in grp.runs))
+                for grp in groups_by_block[t_idx][1:]
+            ]
+            tbl_frags = [frag for frag in (rem_first, *tail_frags) if frag.text]
+        elif len(groups_by_block[t_idx]) == 1 and len(patterns.token_re.findall(raw)) == 1:
+            fig_frag = _fragment(first_group, 0, len(raw))
+            tbl_frags = []
+        else:
+            continue
+        if not fig_frag.text:
+            continue
+        candidates = [
+            idx for idx in range(t_idx)
+            if _family(blocks[idx]) == "figure" and parse_page_index(blocks[idx]) == page and not results[idx].captions
+        ]
+        if len(candidates) != 1:
+            continue
+        target = candidates[0]
+        target_captions = [fig_frag.text]
+        table_captions = [frag.text for frag in tbl_frags]
+        _validate_repair(groups_by_block[t_idx], [[fig_frag], tbl_frags], [target_captions, table_captions])
+        results[target].captions = target_captions
+        results[target].source_items = ((t_idx, 0, fig_frag.text),)
+        if results[target].evidence is not None:
+            results[target].evidence.update(
+                status="rebound",
+                reasons=[],
+                bindings=[_binding(fig_frag, target, blocks, "cross_family_figure_caption/v1", patterns=patterns)],
+            )
+        results[t_idx].captions = table_captions
+        results[t_idx].source_items = tuple(
+            (t_idx, pos + 1, frag.text) for pos, frag in enumerate(tbl_frags)
+        )
+        if results[t_idx].evidence is not None:
+            results[t_idx].evidence.update(
+                status="rebound",
+                reasons=[],
+                bindings=[
+                    _binding(frag, t_idx, blocks, "cross_family_figure_caption/v1", patterns=patterns)
+                    for frag in tbl_frags
+                ],
+            )
+
+
+def _paragraph_evidence(
+    blocks: list[dict[str, Any]],
+    results: list[ReconciledCaption],
+    *,
+    patterns: _CaptionPatternSet = _LEGACY_PATTERNS,
+) -> None:
     for index, block in enumerate(blocks):
         if _source_type(block) not in {"paragraph", "text", "para"} or _family(block) is not None:
             continue
         text = clean_text(mineru_raw_text_preserving_lines(block))
-        tokens = list(CAPTION_TOKEN_RE.finditer(text))
+        tokens = list(patterns.token_re.finditer(text))
         if not tokens:
             continue
-        parsed = _number(text) or _number(tokens[0].group())
+        parsed = _number(text, patterns) or _number(tokens[0].group(), patterns)
         if parsed is None:
             continue
-        family = "table" if parsed[0] in {"表", "table"} else "figure"
+        family = "table" if parsed[0] in patterns.table_labels else "figure"
         adjacent = [target for target in (index - 1, index + 1) if 0 <= target < len(blocks)
                     and _family(blocks[target]) == family]
         if not adjacent or all(results[target].captions for target in adjacent):
             continue
         reasons: list[str] = []
-        if _number(text) is None:
+        if _number(text, patterns) is None:
             reasons.append("not_caption_title")
         if len(tokens) != 1:
             reasons.append("split_boundary_uncertain")
@@ -413,7 +693,11 @@ def _paragraph_evidence(blocks: list[dict[str, Any]], results: list[ReconciledCa
                 evidence["status"] = "evidence_only"
 
 
-def reconcile_captions(raw_blocks: list[dict[str, Any]]) -> list[ReconciledCaption]:
+def reconcile_captions(
+    raw_blocks: list[dict[str, Any]],
+    *,
+    allow_inline_caption_split: bool = False,
+) -> list[ReconciledCaption]:
     """从已验证源块重建结果；不修改输入，也不追加前次运行的证据。"""
 
     results: list[ReconciledCaption] = []
@@ -457,6 +741,7 @@ def reconcile_captions(raw_blocks: list[dict[str, Any]]) -> list[ReconciledCapti
                                "bindings": [], "reasons": []}
         results.append(result)
         groups_by_block.append(groups)
+    patterns = _multilang_patterns() if allow_inline_caption_split else _LEGACY_PATTERNS
     index = 0
     while index < len(raw_blocks):
         family = _family(raw_blocks[index])
@@ -468,14 +753,28 @@ def reconcile_captions(raw_blocks: list[dict[str, Any]]) -> list[ReconciledCapti
                and parse_page_index(raw_blocks[index]) == parse_page_index(raw_blocks[end])
                and _consecutive(raw_blocks[end - 1], raw_blocks[end])):
             end += 1
-        _reconcile_group(list(range(index, end)), raw_blocks, groups_by_block, results)
+        _reconcile_group(
+            list(range(index, end)), raw_blocks, groups_by_block, results,
+            allow_inline_caption_split=allow_inline_caption_split,
+            patterns=patterns,
+        )
         if end < len(raw_blocks) and _family(raw_blocks[end]) == family:
             combined = [*range(index, end), end]
-            counts = [sum(len(_split_group(group, family)) for group in groups_by_block[item]) for item in combined]
+            split_for_count = (
+                (lambda g: _split_group(g, family, patterns=patterns))
+                if patterns is not _LEGACY_PATTERNS
+                else (lambda g: _split_group(g, family))
+            )
+            counts = [
+                sum(len(split_for_count(group)) for group in groups_by_block[item])
+                for item in combined
+            ]
             if 0 in counts and any(count > 1 for count in counts):
                 reason = "cross_page" if parse_page_index(raw_blocks[end - 1]) != parse_page_index(raw_blocks[end]) else "non_contiguous_source"
                 for item in combined:
                     _uncertain(results[item], [reason])
         index = end
-    _paragraph_evidence(raw_blocks, results)
+    if allow_inline_caption_split:
+        _reconcile_cross_family_table_figure_captions(raw_blocks, groups_by_block, results, patterns=patterns)
+    _paragraph_evidence(raw_blocks, results, patterns=patterns)
     return results

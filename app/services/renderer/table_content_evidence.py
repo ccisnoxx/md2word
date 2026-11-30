@@ -22,7 +22,9 @@ from app.services.tables.models import canonical_sha256, make_cell_id
 from app.services.tables.quality import LegacyValueColumnReplay, TableValidationPolicy, ValidatorVersion
 from app.services.tables.validator import validate_document_tables
 from app.services.document_ir.table_reference_assets import decode_table_references
-from app.services.document_ir.table_placeholder import decode_placeholders
+from app.services.document_ir.table_placeholder import (
+    decode_placeholders, missing_notice_table_block_ids, missing_notice_table_pointers,
+)
 _NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W = "{" + _NS["w"] + "}"
 
@@ -85,7 +87,8 @@ def _table_rendering_evidence(
             flags.append("ir_docx_integrity:table_row_count_mismatch")
         if headers != list(range(unit.header_rows)):
             flags.append("ir_docx_integrity:table_header_mismatch")
-        if observed and any(not row["cant_split"] for row in observed["rows"]):
+        expected_cant_split = list(unit.row_cant_split) if unit.row_cant_split else [True] * unit.rows
+        if observed and [row["cant_split"] for row in observed["rows"]] != expected_cant_split:
             flags.append("ir_docx_integrity:table_geometry_mismatch")
         if observed is None or observed["grid_columns"] != unit.columns:
             flags.append("ir_docx_integrity:table_geometry_mismatch")
@@ -164,6 +167,12 @@ def _table_rendering_evidence(
         flags.append("ir_docx_integrity:table_fragment_map_mismatch")
     blockers = list(dict.fromkeys(quality_blockers))
     warning_flags = list(dict.fromkeys(warnings))
+    noticed_table_blocks = missing_notice_table_block_ids(document)
+    missing_notice_table_count = sum(
+        1 for block in document.blocks
+        if block.type == "table" and is_visible_body_block(block)
+        and not (block.html or "").strip() and block.id in noticed_table_blocks
+    )
     result = {
         "version": TABLE_RENDERING_VERSION, "policy_version": TABLE_RENDERING_POLICY,
         "render_input_sha256": plan.input_sha256,
@@ -178,6 +187,8 @@ def _table_rendering_evidence(
         "missing_fragment_count": sum(fragment.source.html_state == "missing" for unit in plan.units for fragment in unit.fragments),
         "tables": tables,
     }
+    if missing_notice_table_count:
+        result["missing_notice_table_block_count"] = missing_notice_table_count
     return result, list(dict.fromkeys(flags))
 
 
@@ -221,6 +232,8 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
     blocks = {block.id: block for block in document.blocks}
     observations = evidence["docx_quality"]["table_observations"]
     corrected = _value_column_corrections(certified_plan) if certified_plan is not None else {}
+    noticed_pointers = missing_notice_table_pointers(document)
+    noticed_blocks = missing_notice_table_block_ids(document)
     tables = []
     for group, validation in zip(groups, source.reports, strict=True):
         corrections = corrected.get(group.logical_group_id)
@@ -266,13 +279,43 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
             flags.append(EvidenceFlag(producer="table_placeholder", code="table_noneditable_placeholder",
                                       severity="warning" if item.get("structure_recovery") is not None else "blocker",
                                       identity=item["placeholder_id"], fragment_id=item["fragment_id"]))
+        placeholder_fids = {item.fragment_id for item in placeholders}
+        missing_notice_fids = [
+            fragment.fragment_id for fragment in group.fragments
+            if (
+                fragment.source_span.json_pointer in noticed_pointers
+                or (
+                    fragment.block_id is not None
+                    and fragment.block_id in noticed_blocks
+                    and not (blocks[fragment.block_id].html or "").strip()
+                )
+            )
+            and fragment.fragment_id not in placeholder_fids
+        ]
+        for fid in missing_notice_fids:
+            flags.append(EvidenceFlag(
+                producer="table_placeholder",
+                code="table_missing_source_notice",
+                severity="blocker",
+                identity="table-observation:" + canonical_sha256(["table_missing_source_notice", fid]),
+                fragment_id=fid,
+            ))
         members = list(dict.fromkeys(f.render_owner_block_id for f in group.fragments))
-        state = "mixed" if outputs and placeholders else "native" if outputs else "placeholder" if placeholders else "excluded_margin_artifact"
+        has_non_native = bool(placeholders or missing_notice_fids)
+        state = (
+            "mixed" if outputs and has_non_native
+            else "native" if outputs
+            else "mixed" if placeholders and missing_notice_fids
+            else "placeholder" if placeholders
+            else "missing_notice" if missing_notice_fids
+            else "excluded_margin_artifact"
+        )
         if state == "excluded_margin_artifact" and any(is_visible_body_block(blocks[identity]) for identity in members):
             raise TableEvidenceError("table_evidence_integrity")
         tables.append(TableEvidence(table_id=group.logical_group_id, logical_group_id=group.logical_group_id,
             member_block_ids=members, anchor_block_id=members[0], source_grid=source_grid_summary(validation), validation=validation,
-            references=refs, outputs=outputs, placeholders=placeholders, render_state=state, flags=flags,
+            references=refs, outputs=outputs, placeholders=placeholders, missing_notice_fragment_ids=missing_notice_fids,
+            render_state=state, flags=flags,
             status=flags_status(flags), value_column_corrections=corrections))
     return aggregate_table_evidence(source, ir_model_sha256=canonical_sha256(document.model_dump(mode="json")),
         docx_sha256=hashlib.sha256(content).hexdigest(), tables=tables,

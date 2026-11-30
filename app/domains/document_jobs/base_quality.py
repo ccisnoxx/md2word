@@ -56,8 +56,8 @@ class TableStructureReviewSummary(BaseModel):
     source_pointer: Annotated[str, Field(max_length=160, pattern=r"^/(?:content_list/)?[0-9]+(?:/[0-9]+)?$")]
     page_number: Annotated[int, Field(ge=1)] | None
     reason: TableStructureReason
-    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page"]
-    severity: Literal["warning"] = "warning"
+    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page", "missing_notice"]
+    severity: Literal["warning", "blocker"] = "warning"
     manual_review_required: Literal[True] = True
 
 
@@ -129,8 +129,10 @@ def project_base_quality(value: Any, *, generation: int | None = None) -> dict:
                 "evaluation_state": "incomplete"}
     public = contribution.model_dump(mode="json")
     recovery_codes = {review.reason for review in contribution.table_structure_reviews}
+    notice_codes = {"table_missing_source_notice", "image_missing_source_notice"}
     public["warning_codes"] = [code for code in contribution.warning_codes
-        if code in ISSUE_CODES or code in {"formula_text_fallback", LEDGER_RECOVERED} or code in recovery_codes]
+        if code in ISSUE_CODES or code in {"formula_text_fallback", LEDGER_RECOVERED}
+        or code in recovery_codes or code in notice_codes]
     return public
 
 
@@ -187,10 +189,21 @@ def derive_base_quality(job: Any) -> dict | None:
     table_structure_reviews = [
         TableStructureReviewSummary(source_pointer=item["source_pointer"],
             page_number=item["page_index"] + 1 if item["page_index"] is not None else None,
-            reason=item["reason"], preserved_as=item["preserved_as"])
+            reason=item["reason"], preserved_as=item["preserved_as"],
+            severity="blocker" if item["preserved_as"] == "missing_notice" else "warning")
         for item in source.get("table_structure_reviews", ())
     ]
     codes.update(review.reason for review in table_structure_reviews)
+    from app.services.document_ir.models import MissingAssetNotice
+    missing_notices: list[MissingAssetNotice] = []
+    try:
+        missing_notices = [MissingAssetNotice.model_validate(item) for item in source.get("missing_asset_notices", ())]
+    except (ValidationError, TypeError):
+        complete = False
+    for notice in missing_notices:
+        # 存在无源图缺失提示时强制累加 blocker，确保内部草稿可下载但正式发布恒为阻断。
+        blockers += 1
+        codes.add("table_missing_source_notice" if notice.object_kind == "table" else "image_missing_source_notice")
     source_count = source.get("expected_source_block_count")
     if (type(source_count) is not int or source_count < 0 or source_count != source.get("ir_main_block_count")
             or source.get("source_block_count_delta") != 0
@@ -234,8 +247,11 @@ def derive_base_quality(job: Any) -> dict | None:
             complete = False
     mandatory = metadata.get("renderer_content_contract_version") == "renderer-content/v2"
     complete = complete and mandatory and metadata.get("render_trace_status") == "complete"
+    from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY
     from app.services.renderer.render_plan import read_render_plan
     from app.services.renderer.block_evidence import read_block_render_evidence
+    plan = None
+    trace = None
     try:
         plan = read_render_plan(metadata.get("render_plan"))
         trace = read_block_render_evidence(metadata.get("block_render_evidence"))
@@ -277,8 +293,25 @@ def derive_base_quality(job: Any) -> dict | None:
                 preservation = retained_tables.get(record.block_id)
                 if preservation is None or record.disposition != "rendered":
                     continue
-                role = "table" if preservation == "native" else "image_fallback"
+                role = (
+                    "table" if preservation == "native"
+                    else "body" if preservation == "missing_notice"
+                    else "image_fallback"
+                )
                 if any(target.role == role and target.part == "word/document.xml" for target in record.targets):
+                    compared_layout_hints.update((
+                        f"layout_bbox_missing:{record.block_id}",
+                        f"layout_wide_table:{record.block_id}",
+                        f"layout_two_column_candidate:{record.block_id}:left",
+                        f"layout_two_column_candidate:{record.block_id}:right",
+                    ))
+            noticed_by_block = {notice.block_id: notice.object_kind for notice in missing_notices}
+            for record in trace.block_render_map:
+                kind = noticed_by_block.get(record.block_id)
+                if kind is None or record.disposition != "rendered":
+                    continue
+                expected_role = "body" if kind == "table" else "image_fallback"
+                if any(target.role == expected_role and target.part == "word/document.xml" for target in record.targets):
                     compared_layout_hints.update((
                         f"layout_bbox_missing:{record.block_id}",
                         f"layout_wide_table:{record.block_id}",
@@ -316,6 +349,12 @@ def derive_base_quality(job: Any) -> dict | None:
                             compared_layout_hints.add(f"layout_wide_table:{fragment.block_id}")
             if table.validator_version == BINDING_VALIDATOR_VERSION and verified_value_table_blocks:
                 compared_layout_hints.update(_verified_layout_hints(plan, trace, verified_value_table_blocks))
+    if complete and plan is not None and getattr(plan, "layout_strategy", None) == SINGLE_COLUMN_LAYOUT_STRATEGY:
+        # 单栏重排策略不采纳源双栏，将源双栏候选提示按策略显式对账，避免正常单栏文档卡在 pending。
+        compared_layout_hints.update(
+            flag for flag in metadata.get("layout_quality_flags", [])
+            if isinstance(flag, str) and flag.startswith("layout_two_column_candidate:")
+        )
     if LEDGER_RECOVERED in metadata.get("layout_quality_flags", []):
         warnings += 1
         codes.add(LEDGER_RECOVERED)

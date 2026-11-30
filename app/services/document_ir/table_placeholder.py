@@ -18,7 +18,7 @@ VERSION = "table-placeholder/v1"
 BLOCKER = "table_noneditable_placeholder"
 LABEL = "表格非编辑占位；质量阻塞，不可交付"
 REVIEW_LABEL = "已按来源图像保留表格；该表格不可编辑，请人工复核"
-TableStructureReason = Literal["invalid_table_html", "invalid_table_merge", "empty_table_html"]
+TableStructureReason = Literal["invalid_table_html", "invalid_table_merge", "empty_table_html", "render_failed"]
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 MAX_PLACEHOLDERS = 64
@@ -73,10 +73,34 @@ class TablePlaceholderBinding(BaseModel):
 
 
 def placeholder_recovery_matches_state(html_state: str, reason: TableStructureReason | None) -> bool:
-    """非空原表只允许因已识别的 HTML 或合并格问题改用图像。"""
+    """非空原表只允许因已识别的 HTML、合并格或渲染失败问题改用非原生保留。"""
     if html_state == "present":
-        return reason in {"invalid_table_html", "invalid_table_merge"}
-    return reason in {None, "invalid_table_html"}
+        return reason in {"invalid_table_html", "invalid_table_merge", "render_failed"}
+    return reason in {None, "invalid_table_html", "empty_table_html", "render_failed"}
+
+
+def missing_notice_table_pointers(document) -> set[str]:
+    """返回在结构复核中显式登记为无源图缺失提示的表格源指针集合。"""
+    return {
+        review.source_pointer for review in document.metadata.table_structure_reviews
+        if review.preserved_as == "missing_notice"
+    }
+
+
+def missing_notice_table_block_ids(document) -> set[str]:
+    """返回已登记无源图缺失提示的表格块 ID 集合。"""
+    return {
+        notice.block_id for notice in document.metadata.missing_asset_notices
+        if notice.object_kind == "table"
+    }
+
+
+def missing_notice_image_block_ids(document) -> set[str]:
+    """返回已登记无源图缺失提示的图片块 ID 集合。"""
+    return {
+        notice.block_id for notice in document.metadata.missing_asset_notices
+        if notice.object_kind == "image"
+    }
 
 
 def placeholder_label(binding: TablePlaceholderBinding) -> str:
@@ -167,7 +191,11 @@ def prepare_placeholders(document, references, *, source_loader: Callable[[], Pd
     from app.services.document_ir.table_reference_assets import decode_table_references
 
     decoded = {item.fragment.fragment_id: item for item in decode_table_references(document)}
-    needed = [item for item in decoded.values() if item.fragment.needs_placeholder]
+    noticed_pointers = missing_notice_table_pointers(document)
+    needed = [
+        item for item in decoded.values()
+        if item.fragment.needs_placeholder and item.fragment.source_span.json_pointer not in noticed_pointers
+    ]
     if not needed:
         return []
     counts = build_page_counts(document) or {}
@@ -289,7 +317,11 @@ def decode_placeholders(document, *, require_bound: bool = False) -> list[TableP
     if metadata.table_placeholders_version != VERSION:
         fail()
     refs = {item.fragment.fragment_id: item for item in decode_table_references(document)}
-    needed = {key for key, value in refs.items() if value.fragment.needs_placeholder}
+    noticed_pointers = missing_notice_table_pointers(document)
+    needed = {
+        key for key, value in refs.items()
+        if value.fragment.needs_placeholder and value.fragment.source_span.json_pointer not in noticed_pointers
+    }
     if not needed or len(bindings) > MAX_PLACEHOLDERS or [b.fragment_id for b in bindings] != [key for key in refs if key in needed]:
         fail()
     assets = {asset.id: asset for asset in document.assets}

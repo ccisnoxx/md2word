@@ -97,7 +97,7 @@ def build_source_integrity(document_ir: DocumentIR) -> dict[str, Any]:
 
     # 旧 IR 没有 inventory，无法可靠重建 source 合同；仅正式 converter 产物执行对账。
     if expected_total is None and not expected_types:
-        return {
+        evidence = {
             "expected_source_block_count": None,
             "ir_main_block_count": accounted_count,
             "degraded_source_block_count": degraded_count,
@@ -110,15 +110,28 @@ def build_source_integrity(document_ir: DocumentIR) -> dict[str, Any]:
             "blocking_quality_flags": flags,
             **versioned_ledgers,
         }
+        if document_ir.metadata.table_structure_reviews:
+            evidence["table_structure_reviews"] = [
+                item.model_dump(mode="json") for item in document_ir.metadata.table_structure_reviews
+            ]
+        if document_ir.metadata.missing_asset_notices:
+            evidence["missing_asset_notices"] = [
+                item.model_dump(mode="json") for item in document_ir.metadata.missing_asset_notices
+            ]
+        return evidence
 
     if expected_total is not None and expected_total != accounted_count:
         flags.append("source_ir_integrity:block_count_mismatch")
     if expected_types and expected_types != dict(actual_types):
         flags.append("source_ir_integrity:type_count_mismatch")
 
-    from app.services.document_ir.table_placeholder import decode_placeholders
+    from app.services.document_ir.table_placeholder import (
+        decode_placeholders, missing_notice_image_block_ids, missing_notice_table_block_ids,
+    )
     from app.services.document_ir.table_figure import validate_table_figure_bindings
     represented = {item.owner_block_id for item in decode_placeholders(document_ir)}
+    noticed_images = missing_notice_image_block_ids(document_ir)
+    noticed_tables = missing_notice_table_block_ids(document_ir)
     table_figures = validate_table_figure_bindings(document_ir)
     assets_by_id = {asset.id for asset in document_ir.assets}
     for block in main_blocks:
@@ -126,10 +139,10 @@ def build_source_integrity(document_ir: DocumentIR) -> dict[str, Any]:
         if source_type in VISUAL_SOURCE_TYPES or block.id in table_figures:
             if block.type != "image":
                 flags.append(f"source_ir_integrity:type_mismatch:{source_type}")
-            elif not block.asset_ref or block.asset_ref not in assets_by_id:
+            elif (not block.asset_ref or block.asset_ref not in assets_by_id) and block.id not in noticed_images:
                 flags.append(f"source_ir_integrity:payload_missing:{source_type}")
         elif source_type == "table" and (block.type != "table" or (
-            not (block.html or "").strip() and block.id not in represented
+            not (block.html or "").strip() and block.id not in represented and block.id not in noticed_tables
         )):
             flags.append("source_ir_integrity:payload_missing:table")
         elif source_type in FORMULA_SOURCE_TYPES and (
@@ -169,10 +182,48 @@ def build_source_integrity(document_ir: DocumentIR) -> dict[str, Any]:
     if document_ir.metadata.table_structure_reviews:
         evidence["table_structure_reviews"] = [item.model_dump(mode="json")
                                                 for item in document_ir.metadata.table_structure_reviews]
+    if document_ir.metadata.missing_asset_notices:
+        evidence["missing_asset_notices"] = [item.model_dump(mode="json")
+                                             for item in document_ir.metadata.missing_asset_notices]
     # 历史 IR 无账本时不新增键，持久化证据重算后须与原存储结构逐字节一致。
     if ledger_summary is not None:
         evidence["list_item_ledger"] = ledger_summary
     return evidence
+
+
+def validate_missing_asset_notices(document_ir: DocumentIR) -> None:
+    """核对无源图缺失提示登记与实际块状态一致，禁止伪造标记或跳过正常块。"""
+    from app.services.document_ir.table_placeholder import missing_notice_table_pointers
+
+    notices = document_ir.metadata.missing_asset_notices
+    blocks = {block.id: block for block in document_ir.blocks}
+    marked_ids = {block.id for block in document_ir.blocks if block.metadata.get("missing_asset_notice") is True}
+    seen_ids: set[str] = set()
+    placeholder_owners = {binding.owner_block_id for binding in document_ir.metadata.table_placeholders}
+    noticed_pointers = missing_notice_table_pointers(document_ir)
+    continuation_notice_owners = {
+        fragment.render_owner_block_id
+        for group in document_ir.metadata.logical_table_groups
+        for fragment in group.fragments
+        if fragment.block_id is None and fragment.source_span.json_pointer in noticed_pointers
+    }
+    for notice in notices:
+        if notice.block_id in seen_ids:
+            raise ValueError("DocumentIR 缺失提示登记重复。")
+        seen_ids.add(notice.block_id)
+        block = blocks.get(notice.block_id)
+        if block is None or block.type != notice.object_kind or block.metadata.get("missing_asset_notice") is not True:
+            raise ValueError("DocumentIR 缺失提示登记与目标块不匹配。")
+        if notice.object_kind == "image" and block.asset_ref is not None:
+            raise ValueError("DocumentIR 缺失图片提示块不得同时绑定资产。")
+        if (
+            notice.object_kind == "table"
+            and notice.block_id not in continuation_notice_owners
+            and ((block.html or "").strip() or block.id in placeholder_owners)
+        ):
+            raise ValueError("DocumentIR 缺失表格提示块不得同时包含 HTML 或图片占位。")
+    if marked_ids != seen_ids:
+        raise ValueError("DocumentIR 块级缺失提示标记缺少对应元数据登记。")
 
 
 def _legacy_list_item_ledger_summary(main_blocks: list[DocumentIRBlock]) -> dict[str, Any] | None:
@@ -217,7 +268,10 @@ def is_visible_body_block(block: DocumentIRBlock) -> bool:
     if block.type == "table":
         return True  # 空表也必须进入布局；合法占位或完整性失败由权威 decoder 判断。
     if block.type == "image":
-        return bool(block.asset_ref or block.captions or block.footnotes or (block.text or "").strip())
+        return bool(
+            block.asset_ref or block.captions or block.footnotes or (block.text or "").strip()
+            or block.metadata.get("missing_asset_notice") is True
+        )
     if block.type == "list":
         return bool(block.list_items or (block.text or "").strip())
     if block.type == "formula":

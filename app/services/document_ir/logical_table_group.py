@@ -507,7 +507,18 @@ def validate_logical_table_groups(document: DocumentIR) -> None:
                         relation.rule_id != EMPTY_RULE or relation.evidence_codes != ["normalization_receipt"]):
                     _fail("normalization_relation")
                 if target.upstream_coverage is not None:
-                    if (predecessor.get(target.source_span.json_pointer) != source.source_span.json_pointer
+                    is_v2 = target.upstream_coverage.schema_version == "mineru-premerged-table-coverage/v2"
+                    prev_pointer = predecessor.get(target.source_span.json_pointer)
+                    valid_predecessors = {source.source_span.json_pointer}
+                    if is_v2:
+                        valid_predecessors.update(
+                            other.source_span.json_pointer
+                            for other in group.fragments[: order[target.fragment_id]]
+                            if (other.render_owner_block_id == target.render_owner_block_id
+                                and other.upstream_coverage is not None
+                                and other.upstream_coverage.schema_version == "mineru-premerged-table-coverage/v2")
+                        )
+                    if (prev_pointer not in valid_predecessors
                             or candidates[target.render_owner_block_id, target.source_span.page_index] != 1):
                         _fail("upstream_coverage_order")
                     validate_upstream_table_coverage(source, target, report)

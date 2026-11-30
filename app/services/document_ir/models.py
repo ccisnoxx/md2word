@@ -54,7 +54,10 @@ class UpstreamTableCoverage(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True,
                               revalidate_instances="always")
-    schema_version: Literal["mineru-premerged-table-coverage/v1"] = "mineru-premerged-table-coverage/v1"
+    schema_version: Literal[
+        "mineru-premerged-table-coverage/v1",
+        "mineru-premerged-table-coverage/v2",
+    ] = "mineru-premerged-table-coverage/v1"
     package_sha256: _Sha256
     content_list_sha256: _Sha256
     layout_sha256: _Sha256
@@ -74,6 +77,7 @@ class UpstreamTableCoverage(BaseModel):
     repeated_prefix_rows: int = Field(ge=0)
     row_start: int = Field(gt=0)
     row_end: int = Field(gt=0)
+    boundary_merged: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class TableFragment(BaseModel):
@@ -168,6 +172,28 @@ class TableReferenceProvenance(BaseModel):
     retry_count: int = Field(ge=0)
 
 
+MissingAssetObjectKind = Literal["image", "table"]
+MissingAssetNoticeReason = Literal[
+    "missing_image_asset",
+    "invalid_image_asset",
+    "invalid_table_html",
+    "invalid_table_merge",
+    "empty_table_html",
+    "render_failed",
+]
+
+
+class MissingAssetNotice(BaseModel):
+    """无可用源图时以可见缺失提示保留的对象契约；强制阻断发布但不伪造内容。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    block_id: str = Field(min_length=1)
+    object_kind: MissingAssetObjectKind
+    source_pointer: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    page_index: int | None = Field(default=None, ge=0)
+    reason: MissingAssetNoticeReason
+
+
 class TableStructureReview(BaseModel):
     """同代保留方式及原始表格定位，不包含原文。"""
 
@@ -176,7 +202,7 @@ class TableStructureReview(BaseModel):
     page_index: int | None = Field(ge=0)
     block_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     reason: TableStructureReason
-    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page"]
+    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page", "missing_notice"]
 
 
 class SourceItemLedgerScope(BaseModel):
@@ -215,6 +241,8 @@ class DocumentIRMetadata(BaseModel):
     table_placeholders_version: Literal["table-placeholder/v1"] | None = None
     table_placeholders: list[TablePlaceholderBinding] = Field(default_factory=list)
     table_structure_reviews: list[TableStructureReview] = Field(default_factory=list, exclude_if=lambda value: not value)
+    # 无源图缺失对象的可见提示登记；为空时不序列化以保持既有 IR 身份一致。
+    missing_asset_notices: list[MissingAssetNotice] = Field(default_factory=list, exclude_if=lambda value: not value)
     # 旧源件缺省即保留原批次抽取范围，不能从已存批次反推。
     translation_item_scope: AnnotationTranslationScope | None = Field(default=None, exclude_if=lambda value: value is None)
     translation_items_applied: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -341,6 +369,8 @@ class DocumentIR(BaseModel):
         validate_logical_table_groups(self)
         validate_table_annotation_sources(self)
         validate_table_figure_bindings(self)
+        from app.services.document_ir.integrity import validate_missing_asset_notices
+        validate_missing_asset_notices(self)
         decode_table_references(self)
         from app.services.document_ir.table_placeholder import decode_placeholders
         decode_placeholders(self)

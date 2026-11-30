@@ -24,10 +24,7 @@ from app.domains.document_jobs.models import (
 )
 from app.domains.saved_views.models import SavedViewRecord
 from app.domains.saved_views.repository import SavedViewScope
-from app.domains.jobs.models import (
-    JobEvent,
-    utc_now,
-)
+from app.domains.jobs.models import utc_now
 from app.domains.audit.models import AuditEvent
 from app.core.config import Settings
 from app.domains.files.cleanup_history import FileRetentionCleanupRunHistoryRecord, FileRetentionSignedCleanupPlan
@@ -411,6 +408,12 @@ class _FakeMysqlCursor:
             if " limit " in normalized:
                 rows = rows[: int(params[-1])]
             self._rows = [{"payload": row["payload"]} for row in rows]
+            return
+        if normalized == "select user_id, payload from internal_users force index (primary) order by user_id for update":
+            self._rows = [
+                {"user_id": key, "payload": self.database.internal_users[key]["payload"]}
+                for key in sorted(self.database.internal_users)
+            ]
             return
         if normalized.startswith("select count(*) as count from internal_users"):
             self._rows = [{"count": len(self.database.internal_users)}]
@@ -1872,25 +1875,30 @@ class PersistenceAdapterTests(TestCase):
             database_path = Path(temp_dir) / "metadata.sqlite3"
             first_adapters = build_sqlite_persistence_adapters(database_path)
             job_id = "job_persisted"
-            first_adapters.job_event_repository.append_event(
+            first_adapters.document_job_event_repository.append_document_job_event(
                 job_id,
-                JobEvent(
-                    stage="job_created",
+                DocumentJobEventRecord(
+                    id="event_persisted",
+                    tenant_id="tenant_default",
+                    company_id="company_default",
+                    job_id=job_id,
+                    created_by="operator",
+                    stage="uploaded",
+                    event_type="job_created",
                     message="created",
-                    status="accepted",
                     trace_id="trace_persisted",
                 ),
             )
 
             second_adapters = build_sqlite_persistence_adapters(database_path)
-            persisted_events = second_adapters.job_event_repository.list_events(job_id)
-            with second_adapters.job_event_repository.backend.connect() as connection:
+            persisted_events = second_adapters.document_job_event_repository.list_document_job_events(job_id)
+            with second_adapters.document_job_event_repository.backend.connect() as connection:
                 tables = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
         self.assertIn("job_events", tables)
         self.assertFalse({"jobs", "job_files", "stage_messages"} & tables)
 
-        self.assertEqual([event.stage for event in persisted_events], ["job_created"])
+        self.assertEqual([event.event_type for event in persisted_events], ["job_created"])
 
     def test_document_jobs_api_pdf_callback_flow_uses_database_repository(self):
         with TemporaryDirectory() as temp_dir:
@@ -2151,7 +2159,6 @@ class PersistenceAdapterTests(TestCase):
         self.assertFalse(database_file_exists)
 
     def _exercise_metadata_contract(self, adapters: PersistenceAdapters) -> None:
-        job_event_repository = adapters.job_event_repository
         audit_event_repository = adapters.audit_event_repository
         acceptance_run_repository = adapters.acceptance_run_repository
         document_file_repository = adapters.document_file_repository
@@ -2163,29 +2170,6 @@ class PersistenceAdapterTests(TestCase):
         saved_view_repository = adapters.saved_view_repository
 
         job_id = "job_contract"
-
-        job_event_repository.append_event(
-            job_id,
-            JobEvent(
-                stage="job_created",
-                message="created",
-                status="accepted",
-                trace_id="trace_1",
-            ),
-        )
-        job_event_repository.append_event(
-            job_id,
-            JobEvent(
-                stage="translation_completed",
-                message="completed",
-                status="succeeded",
-                trace_id="trace_2",
-            ),
-        )
-        self.assertEqual(
-            [event.stage for event in job_event_repository.list_events(job_id)],
-            ["job_created", "translation_completed"],
-        )
 
         audit_event_repository.append_audit_event(
             AuditEvent(

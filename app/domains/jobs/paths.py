@@ -51,16 +51,3 @@ def build_job_paths(data_dir: Path, job_id: str) -> JobPaths:
         files_json=job_root / "files.json",
         events_jsonl=job_root / "events.jsonl",
     )
-
-
-def ensure_job_dirs(paths: JobPaths) -> None:
-    for directory in (paths.input_dir, paths.work_dir, paths.output_dir, paths.translation_dir, paths.resources_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-
-
-def resolve_artifact_path(paths: JobPaths, logical_path: str) -> Path:
-    resolved_root = paths.root.resolve()
-    candidate = (paths.root / logical_path).resolve()
-    if candidate != resolved_root and resolved_root not in candidate.parents:
-        raise ValueError(f"产物路径越界: {logical_path}")
-    return candidate

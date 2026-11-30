@@ -3,14 +3,15 @@ doc_type: dev-guide
 slug: translation-profile-and-segment-trace-guide
 component: translation-profile-and-segment-trace
 status: current
-summary: 面向集成方说明如何通过 Translation Profile API 管理翻译配置，并在翻译 job 中读取 segment trace。
+summary: 面向集成方说明如何通过 Translation Profile API 管理翻译配置，并在正式翻译任务中读取 QA 证据。
 tags: [backend, translation, resource-versioning, jobs, audit]
 last_reviewed: 2026-07-23
 doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D44-04、D44-05 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # Translation Profile 与 Segment Trace 指南
@@ -19,7 +20,7 @@ verification_scope: >-
 
 ## 概述
 
-Translation Profile 把翻译配置从 settings-only 升级为“先改 draft，再发布 immutable version，最后通过默认指针影响后续翻译任务”。MySQL resource mode 下，job 创建会按 `language_pair` 绑定不可变 Translation Profile 版本快照；Segment Trace 是翻译 job 的 JSON 产物，用来追踪每个 segment 的原文、模型输入、AI 初译和最终渲染文本。
+Translation Profile 把翻译配置从 settings-only 升级为“先改 draft，再发布 immutable version，最后通过默认指针影响后续翻译任务”。MySQL resource mode 下，job 创建会按 `language_pair` 绑定不可变 Translation Profile 版本快照；正式任务通过翻译 QA 接口读取片段、术语与调用摘要；原文/初译对照受调试归档可用性及采用调用绑定限制。旧 Jobs 的 `translation_trace` JSON 不属于正式下载合同。
 
 适用场景：
 
@@ -123,7 +124,7 @@ curl -sS \
 | draft | 可变草稿，更新后不影响已发布版本 |
 | published version | 不可变发布版本，写入 `resource_type=translation_profile` |
 | default version | 当前默认 published version，翻译 job 创建时会按 `language_pair` 绑定它 |
-| Segment Trace | `translation_trace` job artifact，记录 segment 级翻译证据 |
+| 翻译 QA 证据 | 正式接口组装 DocumentIR、AI call log 与可用的 debug archive，不是单件 `translation_trace` artifact |
 
 Translation Profile payload 保存模型、目标语言、领域、分批阈值及多个命名 Prompt 的 Markdown；`prompt_version` 是唯一当前 Prompt ID 指针。payload 不保存 `OPENAI_API_KEY` 或 secret header。
 
@@ -178,33 +179,11 @@ curl -sS -X POST \
 
 后续同 `language_pair` 的翻译 job 会在创建时绑定新的默认版本。已经创建或完成的 job 不会被回写 profile 快照。
 
-### 查看 trace 里的关键字段
+### 查看正式翻译 QA 证据
 
-`translation_trace` 的顶层字段包含 job、profile 和模型信息：
+正式接口从 `document_ir`、`ai_call_log` 和 `ai_debug_archive` 组装 QA，不提供单件 `translation_trace` 下载。责任入口为 `app/domains/document_jobs/use_cases/translation_qa.py`，字段合同见 [Document Jobs API](../api/document-jobs.md)。原文/初译对照取决于匹配的调试归档及已采用调用；归档缺失、过期或未绑定时，不能据摘要推断全文证据可用。
 
-```json
-{
-  "schema_version": 1,
-  "job_id": "job_xxx",
-  "translation_profile": {
-    "translation_profile_id": "electronics-en2zh",
-    "version": "2026.05.29-1",
-    "snapshot_hash": "sha256:..."
-  },
-  "model": "deepseek-v4-flash",
-  "prompt_version": "translation-minimal-v1",
-  "segments": []
-}
-```
-
-每个 segment 至少关注：
-
-| 字段 | 含义 |
-|---|---|
-| `source_text` | MinerU 页面块中的原文 |
-| `model_input_text` | 保护型号、单位、上下标变量后的模型输入 |
-| `ai_translation_text` | 模型返回的初译文本 |
-| `final_text` | 恢复占位符后最终用于渲染的文本 |
+旧 Jobs 的 trace JSON 及 `model_input_text` 等字段示例不作为正式接口合同；本地脚本自己的 trace 文件仍按其输出格式读取。
 
 ### legacy backend 下保持兼容路径
 
@@ -227,15 +206,14 @@ curl -sS -X POST \
 
 - MySQL resource mode 下，job 创建已接收 `translation_profile_id` / `translation_profile_version`；`direct` 任务传 profile 会返回 `400`。
 - file / sqlite backend 下，显式传 `translation_profile_id` 或 `translation_profile_version` 会返回 `503`，未显式选择时继续 settings / `.env` 兼容路径。
-- `JobRecord` 保存 `resource_snapshot`；trace 中记录本轮执行时物化的 profile 摘要，旧 job 不会被回填快照。
-- `translation_mode=direct` 不生成 `translation_trace`，也不解析默认 Translation Profile。
+- 正式 `DocumentJobRecord` 将不可变资源快照保存在 `request_snapshot.resources`；旧 `JobRecord.resource_snapshot` 仅为兼容/适配模型，不是正式任务的持久化字段。旧任务不会被回填资源快照。
+- `translation_mode=direct` 不执行翻译，也不解析默认 Translation Profile。
 - 一个 profile draft 可包含多个命名 Prompt，但 `prompt_version` 始终只指向一个当前方案；Prompt 修改只在发布后影响后续任务。
-- `translation_trace`、job response、普通日志和 debug archive 不保存 system Prompt Markdown；正文保留在不可变 published profile payload 中。
+- 正式 job response、普通日志和 debug archive 不保存 system Prompt Markdown；正文保留在不可变 published profile payload 中。
 - 当前支持 `en2zh` / `ru2zh` / `zh2en` / `zh2ru` 四种真实翻译路径。
 
 ## 相关文档
 
 - [translation-profiles.md](../api/translation-profiles.md)
-- [jobs.md](../api/jobs.md)
 - [term-rule-set-versioning-guide.md](term-rule-set-versioning-guide.md)
 - [backend-local-setup-and-architecture.md](backend-local-setup-and-architecture.md)

@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D43-09 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # DocumentIR v2
@@ -85,5 +86,10 @@ Sample P0 quality pass.
 ## Translation Constraint
 
 DocumentIR translation may rewrite text fields, list items, and table HTML text
-nodes. It must preserve page records, block IDs, block order, layout, captions,
-footnotes, and asset references.
+nodes. For new source artifacts declaring `translation_item_scope=annotations-v1`,
+it may also translate caption and footnote text while preserving array positions,
+source relationships, and aliases. Historical source artifacts without that scope
+retain the legacy translation range. Page records, block IDs/order, layout, table
+structure, and asset references remain unchanged. See the
+[DocumentIR contract](../contracts/document-ir-contract.md#7-翻译不变量) and
+[translation scope contract](../../.trellis/spec/backend/translation-integrity-validator.md).

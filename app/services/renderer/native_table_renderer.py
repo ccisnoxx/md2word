@@ -14,11 +14,15 @@ from docx.table import _Cell
 
 from app.conversion.docx_rules.formula import MathSpan, content_math_spans, formula_block_span
 from app.services.renderer.block_evidence import LocalTarget, paragraph_target
+from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY
 from app.services.renderer.table_renderer import (
     TableRenderError,
+    content_driven_column_widths,
     iter_grid_rows,
+    single_column_cell_margin_dxa,
     table_annotation_style,
     table_config_for_columns,
+    table_continuation_missing_notice_text,
 )
 from app.services.renderer.template_config import TemplateConfigPackage
 from app.services.tables.models import CellRun
@@ -88,7 +92,7 @@ class WordNativeTableRendererMixin:
     """原生网格表格写入；表格创建、列宽、行标志与占位图由 WordTableRendererMixin 提供。"""
 
     def _append_grid_cell(self, tr: Any, table: Any, width: int, span: int,
-                          *, merge: str | None = None) -> Any:
+                          *, merge: str | None = None, cell_margin_dxa: int | None = None) -> Any:
         """局部 _Cell 不触发 Table._cells 的全表代理重建；CT_Tc.new 自带必需 p。"""
         tc = CT_Tc.new()
         tr.append(tc)
@@ -98,6 +102,8 @@ class WordNativeTableRendererMixin:
             tc.grid_span = span
         if merge is not None:
             tc.vMerge = merge
+        if cell_margin_dxa is not None:
+            self._set_cell_margins(cell, left_right_dxa=cell_margin_dxa, top_bottom_dxa=40)
         return cell
 
     def _fill_native_grid_runs(self, paragraph, runs, config, *, reference_bookmarks=None):
@@ -120,26 +126,35 @@ class WordNativeTableRendererMixin:
                 self._render_mixed_math(paragraph, part.source, run_style, config.terminology,
                     reference_bookmarks, _native_literal=True, _spans=part.spans)
 
-    def _append_native_rows(self, table, fragment, width, config, context):
+    def _append_native_rows(
+        self, table, fragment, width, config, context,
+        *, column_widths: list[int] | None = None, row_cant_split: tuple[bool, ...] = (),
+        cell_margin_dxa: int | None = None,
+    ):
         """每个来源 cell 写一次；垂直合并的延续只继承几何，不复制文字或公式。"""
-        widths = [Twips(Emu(value).twips) for value in self._table_column_widths(fragment.render.grid.columns, width)]
+        raw_widths = column_widths if column_widths is not None else self._table_column_widths(fragment.render.grid.columns, width)
+        widths = [Twips(Emu(value).twips) for value in raw_widths]
         created = []
         for source_row, row_cells in iter_grid_rows(fragment.render.grid, block_index=fragment.block_index):
             if source_row < fragment.removed_header_rows:
                 continue
+            output_row = fragment.output_start + source_row - fragment.removed_header_rows
             tr = OxmlElement("w:tr")
             table._tbl.append(tr)
             created.append(tr)
             properties = tr.get_or_add_trPr()
-            self._ensure_row_flag(properties, "w:cantSplit")
+            allow_cant_split = row_cant_split[output_row] if output_row < len(row_cant_split) else True
+            if allow_cant_split:
+                self._ensure_row_flag(properties, "w:cantSplit")
             cursor = 0
             for owner in row_cells:
                 while cursor < owner.column:
-                    self._append_grid_cell(tr, table, widths[cursor], 1)
+                    self._append_grid_cell(tr, table, widths[cursor], 1, cell_margin_dxa=cell_margin_dxa)
                     cursor += 1
                 continuation = owner.row < source_row
                 cell = self._append_grid_cell(tr, table, sum(widths[owner.column:owner.column + owner.colspan]),
-                    owner.colspan, merge="continue" if continuation else "restart" if owner.rowspan > 1 else None)
+                    owner.colspan, merge="continue" if continuation else "restart" if owner.rowspan > 1 else None,
+                    cell_margin_dxa=cell_margin_dxa)
                 header = owner.row == 0 or owner.is_header
                 if not continuation:
                     self._set_formula_source(table, fragment.source.block_id,
@@ -153,7 +168,7 @@ class WordNativeTableRendererMixin:
                 self._format_table_cell(cell, header, config)
                 cursor = owner.column + owner.colspan
             while cursor < fragment.render.grid.columns:
-                self._append_grid_cell(tr, table, widths[cursor], 1)
+                self._append_grid_cell(tr, table, widths[cursor], 1, cell_margin_dxa=cell_margin_dxa)
                 cursor += 1
             for paragraph in tr.iter(qn("w:p")):
                 paragraph.get_or_add_pPr().get_or_add_keepNext().val = False
@@ -199,7 +214,18 @@ class WordNativeTableRendererMixin:
             collector.add(contract.anchor_block_id, [paragraph_target(paragraph, "body")])
         width = self._available_table_width(document)
         table_config = table_config_for_columns(config, unit.columns)
-        table = self._add_configured_table(document, 0, unit.columns, width, table_config)
+        single_column_flow = context.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        unit_grids = [fragment.render.grid for fragment in unit.fragments if fragment.render is not None]
+        column_widths = (
+            content_driven_column_widths(unit_grids, unit.columns, width)
+            if single_column_flow
+            else self._table_column_widths(unit.columns, width)
+        )
+        cell_margin_dxa = single_column_cell_margin_dxa(unit.columns) if single_column_flow else None
+        table = self._add_configured_table(
+            document, 0, unit.columns, width, table_config,
+            column_widths=column_widths, single_column_flow=single_column_flow,
+        )
         machine = OxmlElement("w:tblCaption")
         machine.set(qn("w:val"), unit.key)
         table._tbl.tblPr.append(machine)
@@ -207,7 +233,11 @@ class WordNativeTableRendererMixin:
         for fragment in unit.fragments:
             if fragment.render is None or fragment.status == "header_only":
                 continue
-            rows = self._append_native_rows(table, fragment, width, table_config, context)
+            rows = self._append_native_rows(
+                table, fragment, width, table_config, context,
+                column_widths=column_widths, row_cant_split=unit.row_cant_split,
+                cell_margin_dxa=cell_margin_dxa,
+            )
             for output_index, row in enumerate(rows, fragment.output_start):
                 if output_index < unit.header_rows:
                     self._ensure_row_flag(row.get_or_add_trPr(), "w:tblHeader", value="true")
@@ -222,6 +252,18 @@ class WordNativeTableRendererMixin:
         if context.placeholders:
             self._render_table_placeholders(document, {fragment.source.fragment_id for fragment in unit.fragments},
                 context.assets, context.image_loader, context, config)
+        if context.missing_notice_table_pointers:
+            for fragment in unit.fragments:
+                if (fragment.render is None
+                        and fragment.source.source_span.json_pointer in context.missing_notice_table_pointers):
+                    notice_paragraph = document.add_paragraph()
+                    self._fill_paragraph(
+                        notice_paragraph,
+                        table_continuation_missing_notice_text(fragment.source, translated=context.translated),
+                        config.table_note,
+                        terminology=None,
+                    )
+                    collector.add(fragment.source.render_owner_block_id, [paragraph_target(notice_paragraph, "body")])
         for item in contract.annotations:
             if item.disposition == "rendered" and item.role == "note":
                 annotation(item)

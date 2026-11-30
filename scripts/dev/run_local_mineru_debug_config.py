@@ -15,12 +15,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.clients.openai_sdk import DEFAULT_MODEL
+from app.core.config import Settings
 from app.core.conversion_config import APP_CONFIG
+from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY, normalize_layout_strategy
 from scripts.dev import formal_mineru_conversion
 from scripts.dev.run_local_mineru_conversion import configure_logging, normalize_translation_mode
 
 
-DEFAULT_CONFIG_PATH = ROOT / "scripts" / "dev" / "local_mineru_debug_config.json"
+DEFAULT_CONFIG_PATH = ROOT / "scripts" / "dev" / "local_mineru_debug_direct_config.json"
 PATH_KEYS = {
     "input_path",
     "output_path",
@@ -41,6 +43,8 @@ KNOWN_KEYS = {
     *ALIASES,
     "no_template",
     "use_mineru_header_footer",
+    "layout_strategy",
+    "allow_missing_asset_notices",
     "document_language",
     "translation_mode",
     "translation_model",
@@ -62,7 +66,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--config",
         default=str(DEFAULT_CONFIG_PATH),
-        help="JSON config path. Defaults to scripts/dev/local_mineru_debug_config.json.",
+        help="JSON config path. Defaults to scripts/dev/local_mineru_debug_direct_config.json.",
     )
     return parser.parse_args(argv)
 
@@ -82,6 +86,13 @@ def build_conversion_kwargs(config_path: Path = DEFAULT_CONFIG_PATH, *, repo_roo
     if not input_path:
         raise ValueError("local MinerU debug config requires input_path.")
 
+    layout_strategy = normalize_layout_strategy(
+        config.get("layout_strategy") or Settings().default_render_layout_strategy,
+    )
+    allow_missing_asset_notices = config.get("allow_missing_asset_notices")
+    if allow_missing_asset_notices is None:
+        allow_missing_asset_notices = layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+
     return {
         "input_path": resolve_config_path(input_path, repo_root=repo_root),
         "output_path": _resolve_optional_path(config, "output_path", repo_root=repo_root),
@@ -90,6 +101,8 @@ def build_conversion_kwargs(config_path: Path = DEFAULT_CONFIG_PATH, *, repo_roo
         "subscript_config": _resolve_optional_path(config, "subscript_config", repo_root=repo_root),
         "no_template": bool(config.get("no_template", False)),
         "use_mineru_header_footer": bool(config.get("use_mineru_header_footer", False)),
+        "layout_strategy": layout_strategy,
+        "allow_missing_asset_notices": bool(allow_missing_asset_notices),
         "document_language": str(config.get("document_language") or "auto"),
         "translation_mode": normalize_translation_mode(str(config.get("translation_mode") or "direct")),
         "translation_request_output": _resolve_optional_path(config, "translation_request_output", repo_root=repo_root),

@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "识别后端当前实现合同及相关规范入口，不运行其通用测试清单。"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "识别前端当前实现合同；本任务不改变界面或运行前端检查。"}
+{"file": "docs/engineering/documentation-governance.md", "reason": "遵守文档生命周期、核验范围及历史证据边界；本任务不计算非必要摘要。"}
+{"file": ".trellis/tasks/11-22-documentation-code-alignment/design.md", "reason": "阶段隔离、判断优先级、完整证据格式及最终只读复核边界。"}
+{"file": ".trellis/tasks/11-22-documentation-code-alignment/research/baseline.json", "reason": "工作区保护边界。完整清单由主会话维护；子 agent 只加载 prompt 分配的 Dxx 清单，避免向每个子 agent 注入全项目资料。"}

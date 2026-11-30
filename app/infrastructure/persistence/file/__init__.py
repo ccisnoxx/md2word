@@ -16,7 +16,6 @@ from app.infrastructure.persistence.file.document_jobs import (
 )
 from app.infrastructure.persistence.file.files import FileDocumentFileRepository
 from app.infrastructure.persistence.file.internal_users import FileInternalUserRepository
-from app.infrastructure.persistence.file.jobs import FileJobEventRepository
 from app.infrastructure.persistence.file.retention_policies import FileRetentionPolicyRepository
 from app.infrastructure.persistence.file.saved_views import FileSavedViewRepository
 from app.infrastructure.persistence.file.terminology_releases import FileTerminologyReleaseRepository
@@ -30,7 +29,6 @@ __all__ = [
     "FileDocumentJobRepository",
     "FileDocumentJobTranslationBatchRepository",
     "FileInternalUserRepository",
-    "FileJobEventRepository",
     "FilePersistenceBackend",
     "FileRetentionCleanupLockRepository",
     "FileRetentionCleanupRunHistoryRepository",
