@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "TABLE-001~005、LAYOUT-SINGLE-001 与来源项账本的正式表格结构恢复及参数值列核定合同。"}
+{"file": ".trellis/spec/backend/translation-integrity-validator.md", "reason": "译后 IR 范围（annotations-v1）、translation_items_applied、fan-in 校验与 <eq> 公式边界保护合同。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "ApplicationError、表格占位失败诊断投影与 translation_validating 安全失败收口合同。"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "Vue 3 复核工作台 composable 所有权、样式边界与前端最小验证门禁。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "P1-2 跨后端投影、OpenAPI 契约与前端复核抽屉边界的数据流一致性约束。"}
+{"file": ".trellis/tasks/11-30-p1-table-translation-and-review-binding/design.md", "reason": "P1-1 译后原生容错表骨架等价校验与 P1-2 强身份绑定及原子导入的详细设计。"}
