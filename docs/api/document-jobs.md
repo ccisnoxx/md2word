@@ -127,7 +127,14 @@ direct：uploaded → parsing → parsed → ir_converting
 
 #### 参数值列同包核定
 
-取证功能开启且任务归属在配置名单内时，正式原排版可核对同源 PDF。实物认证通过后，仅移除对应的活动 flag，报告保留修正证据。证据不足时保留源单元格跨度，生成可下载的内部 DOCX，并保留 `warning`。表格详情的可选 `unresolved_value_columns` 记录仍有效的 finding、原格位置、受控原因及 `manual_review_required: true`。对存在活动待核定数值列发现或未解析项的原生表，`GET /api/v1/document-jobs/{job_id}/quality/tables` 同时在同一已认证快照下返回可选 `value_column_review_bindings`（按片段携带 `report_sha256`、`generation`、`table_id`、`fragment_id`、`page_index`、`json_pointer`、`raw_html_sha256`、`content_list_sha256`、`source_pdf_sha256` 与逐格 `finding_id`/`cell_id`/`source_row_index`/`source_cell_index`/`content_sha256`/`original_column_range`，无原始 HTML 或正文，全核定后省略），供人工核定工作台将展示表格、参考图与提交载荷锁定为同一目标并阻止跨表错绑。
+取证功能开启且任务归属在配置名单内时，正式原排版可核对同源 PDF。实物认证通过后，仅移除对应的活动 flag，报告保留修正证据。证据不足时保留源单元格跨度，生成可下载的内部 DOCX，并保留 `warning`。表格详情的可选 `unresolved_value_columns` 记录仍有效的 finding、原格位置、受控原因及 `manual_review_required: true`。对存在活动待核定数值列发现或未解析项的**单片段**原生表，`GET /api/v1/document-jobs/{job_id}/quality/tables` 同时在同一已认证快照下返回可选 `value_column_review_bindings`（按片段携带 `report_sha256`、`generation`、`table_id`、`fragment_id`、`page_index`、`json_pointer`、`raw_html_sha256`、`content_list_sha256`、`source_pdf_sha256` 与逐格 `finding_id`/`cell_id`/`source_row_index`/`source_cell_index`/`content_sha256`/`original_column_range`，无原始 HTML 或正文，全核定后省略），供人工核定工作台将展示表格、参考图与提交载荷锁定为同一目标并阻止跨表错绑；对跨页多片段逻辑表（`len(source_spans) > 1`），短期安全收敛为不投影可操作 binding（保留 `value_column_findings`、`unresolved_value_columns` 与整份报告级 `table_semantics_confirmation_required`），前端以只读提示引导用户在生成的 Word 中人工修改。
+
+#### 译后对象级降级与复核内容接口（`/review/blocks`）
+
+当翻译任务在单栏渲染阶段触发对象级局部降级（将出错表格块 `block.html` 清空并转为 Word 可见缺失提示 `missing_notice`）后，`GET /api/v1/document-jobs/{job_id}/review/blocks` 与 `GET /api/v1/document-jobs/{job_id}/review/blocks/{block_id}` 沿最终 IR 元数据中的 `degraded_from_document_ir_file_id` 链（支持多跳、有环与跳数上限保护）核验并读取降级前根译文 IR：
+- 严格核对同租户/公司/任务、同源 PDF、同代次、同翻译批次与 AI 调用日志元数据，且两份 IR 差异必须严格限定在已登记 `missing_asset_notices` 对应的对象级降级白名单字段内（任何未登记篡改或异常链继续返回 `409` / 越权 `403`）；
+- 使用已验证的降级前根译文 IR 核验 `source_units == target_units` 与 AI 调用日志 `restored_sha256` 并向详情接口提供 `target` 侧表格译文对照，同时仍以最终 IR 反映真实 Word 渲染态与阻塞标记；
+- 仅在发生此类降级时，响应输出两个向后兼容可选字段：`content_snapshot.degraded_target_source_ir_file_id`（降级前根译文 IR 文件 ID）与降级块上的 `render_degradation: "missing_notice"`（未降级块与正常任务均省略）。
 
 内部管理员可向 `POST /api/v1/document-jobs/{job_id}/new-generation` 提交 `action: "replay_table_value_columns"`、`table_value_column_reviews`、`request_id`、`note` 和当前 `expected_source`。同包核定要求当前任务在试点名单中，并且当前报告、主件、原 PDF 和 MinerU 存档通过身份核对。无效核定在新代接纳前拒绝，当前代 DOCX 继续可下载。首次接受返回 `202`。同一请求重放返回 `200`，可用 `GET /api/v1/document-jobs/{job_id}/generation-requests/{request_id}` 对账。新代需重新生成 Word 并经过实物认证及既有审批流程。普通新代沿用原解析路径。
 

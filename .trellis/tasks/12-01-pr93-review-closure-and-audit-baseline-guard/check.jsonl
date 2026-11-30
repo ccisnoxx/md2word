@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "复核 P1-1 降级链异常/篡改失败关闭与 P1-2 多片段拒绝边界。"}
+{"file": ".trellis/spec/backend/translation-integrity-validator.md", "reason": "复核 P1-1 未放宽 source_units 与 AI 调用日志 restored_sha256 核验底线。"}
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "复核 P1-2 多片段逻辑表绑定收敛与报告级语义确认保留。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "复核最小定向测试覆盖、OpenAPI 一致性与未验证边界披露。"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "复核前端类型同步、只读态 UI 禁用完整度与构建检查。"}
+{"file": ".trellis/tasks/12-01-pr93-review-closure-and-audit-baseline-guard/design.md", "reason": "逐条对照验收标准与防篡改/防覆盖反例，确认未扩大任务范围。"}

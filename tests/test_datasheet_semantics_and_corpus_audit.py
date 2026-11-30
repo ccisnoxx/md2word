@@ -673,6 +673,125 @@ class DatasheetSemanticsAndCorpusAuditTests(unittest.TestCase):
             self.assertIn("严格验收门禁", broken_report)
             self.assertIn("persisted_verification_failed", broken_report)
 
+    def test_v9_write_baseline_protects_existing_baseline_on_gate_failure_and_supports_force_flag(self) -> None:
+        """验证严格巡检失败绝不覆盖既有基线（哈希不变），仅显式强制参数才覆写并保持退出码 2。"""
+        import hashlib
+
+        sample_ok = [[
+            {
+                "type": "title",
+                "bbox": [50, 40, 300, 65],
+                "content": {"title_content": _text_node("1. Overview"), "level": 1},
+            },
+            {
+                "type": "paragraph",
+                "bbox": [50, 80, 480, 110],
+                "content": {"paragraph_content": _text_node("Normal paragraph body.")},
+            },
+        ]]
+        sample_regressed = [[
+            {
+                "type": "title",
+                "bbox": [50, 40, 300, 65],
+                "content": {"title_content": _text_node("1. Overview"), "level": 1},
+            },
+            {
+                "type": "image",
+                "bbox": [50, 80, 320, 260],
+                "content": {"image_source": {"path": "images/missing_fig.png"}},
+            },
+        ]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            corpus_dir = tmp_dir / "corpus"
+            out_dir = tmp_dir / "out"
+            _write_mineru_package_dir(corpus_dir / "vendor_a", sample_ok, images={})
+            _write_mineru_package_dir(corpus_dir / "vendor_b", sample_ok, images={})
+            baseline_file = tmp_dir / "baseline.json"
+
+            # 0. 单独传 --force-write-failing-baseline 缺少 --write-baseline 返回参数错误 1
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--force-write-failing-baseline",
+                    "--no-write-docx",
+                ]),
+                1,
+            )
+
+            # 1. 全通过时 --write-baseline（无需手传 --strict）隐式严格验收通过并原子写入基线，且无残留 .tmp 文件
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--write-baseline", str(baseline_file),
+                    "--no-write-docx",
+                ]),
+                0,
+            )
+            self.assertTrue(baseline_file.exists())
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+            original_hash = hashlib.sha256(baseline_file.read_bytes()).hexdigest()
+            passed_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(passed_summary["baseline_write"]["status"], "written")
+
+            # 2. 空目录仅传 --write-baseline：隐式严格门禁拦截，退出码 2 且不创建新基线文件
+            empty_dir = tmp_dir / "empty"
+            empty_dir.mkdir()
+            never_created = tmp_dir / "empty_baseline.json"
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(empty_dir),
+                    "--output-dir", str(out_dir),
+                    "--write-baseline", str(never_created),
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            self.assertFalse(never_created.exists())
+
+            # 3. 发生指标退化且 --baseline 与 --write-baseline 指向同一文件：返回 2 且原基线哈希完全不变
+            _write_mineru_package_dir(corpus_dir / "vendor_b", sample_regressed, images={})
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--write-baseline", str(baseline_file),
+                    "--fail-on-regression",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            self.assertEqual(hashlib.sha256(baseline_file.read_bytes()).hexdigest(), original_hash)
+            skipped_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(skipped_summary["baseline_write"]["status"], "skipped_gate_failed")
+            self.assertIn("baseline_regression", [item["code"] for item in skipped_summary["gate_failures"]])
+            skipped_report = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("基线写入：已跳过", skipped_report)
+
+            # 4. 显式传入 --force-write-failing-baseline：允许原子覆写失败基线，但退出码仍为 2
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--write-baseline", str(baseline_file),
+                    "--fail-on-regression",
+                    "--force-write-failing-baseline",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            self.assertNotEqual(hashlib.sha256(baseline_file.read_bytes()).hexdigest(), original_hash)
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+            forced_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(forced_summary["baseline_write"]["status"], "forced_on_gate_failure")
+            forced_report = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("强制覆写", forced_report)
+
 
 if __name__ == "__main__":
     unittest.main()

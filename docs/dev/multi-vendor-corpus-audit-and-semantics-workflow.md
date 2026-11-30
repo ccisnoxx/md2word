@@ -114,11 +114,15 @@ flowchart LR
 | `empty_paragraphs` | 正文顶层可见空段落数（不含纯分节符段落） | `single_column_flow/v1` 下应保持为 `0` |
 | `heading_counts` / `toc_heading_style_ok` / `cover_roles` | H1/H2/H3 分布、目录是否使用 `TOC Heading` 样式、封面 `part_number`/`category` 识别 | 核对无编号手册是否正常分出多级标题、目录未误入大纲 |
 
-### 3.3 退出码与回归判定
+### 3.3 退出码、严格门禁与基线写保护
 
-- 退出码 `0`：巡检完成，且未开启 `--fail-on-regression` 或未检测到任何退化项；
-- 退出码 `1`：命令行参数非法（例如单独传 `--fail-on-regression` 未指定 `--baseline`）；
-- 退出码 `2`：开启 `--fail-on-regression` 且检出至少 1 项阻断级（`blocking`）或质量级（`quality`）退化。
+- 退出码 `0`：巡检完成，且未开启门禁或全部门禁项通过；
+- 退出码 `1`：命令行参数非法（例如单独传 `--fail-on-regression` 未指定 `--baseline`，或单独传 `--force-write-failing-baseline` 未指定 `--write-baseline`）；
+- 退出码 `2`：开启 `--strict`、`--fail-on-regression` 或 `--write-baseline`（隐式开启严格验收），且检出零样本（`empty_sample_set`）、持久化验真失败（`persisted_verification_failed`）、基线交集为空（`empty_baseline_overlap`）、缺失基线样本（`missing_baseline_samples`）或阻断级/质量级指标退化（`baseline_regression`）。
+- **基线写保护与原子落盘**：
+  - 传入 `--write-baseline` 时默认隐式启用严格验收；只要 `gate_failures` 非空，脚本会**跳过写入并保持既有基线文件完全不变**（新路径亦不创建），在 `summary.json`（`baseline_write.status = "skipped_gate_failed"`）、`report.md` 与 stderr 明确记录跳过原因并返回退出码 `2`；
+  - 仅在显式传入 `--force-write-failing-baseline` 时才允许将门禁未通过的结果原子覆写到目标基线（退出码仍返回 `2`）；
+  - 基线文件均通过同目录临时文件 + `fsync` + `os.replace()` 原子写入，防止写盘中断损坏既有基线。
 
 ---
 
