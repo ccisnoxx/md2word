@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "复核 P2-1 报告级确认状态与 P2-2 混合/缺失提示表格证据闭环。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "复核多片段逻辑表 failure_context 定位精度与非可降级异常失败关闭底线。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "复核最小有效测试覆盖、OpenAPI 快照同步与未验证范围诚实披露。"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "复核前端类型对齐、游标竞态与 409 冲突处理及 Vitest/build 校验。"}
+{"file": ".trellis/tasks/11-30-p2-review-pagination-multifragment-audit-gate/design.md", "reason": "逐条核对验收标准与反例边界，确保不扩大至第三批范围。"}
