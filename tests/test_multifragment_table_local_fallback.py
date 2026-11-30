@@ -1,0 +1,526 @@
+"""跨页多片段逻辑表对象级恢复与精确片段定位测试（P2-2 / V5-V7）。"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from docx import Document
+from fastapi.testclient import TestClient
+
+from app.domains.translation.document_ir_translator import DocumentIRTranslationService
+from app.domains.translation.models import TranslationTextItem
+from app.main import create_app
+from app.services.document_ir.integrity import DocumentIntegrityError
+from app.services.document_ir.models import DocumentIR
+from app.services.failure_context import attach_failure_context
+from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY
+from app.services.renderer.render_evidence import validate_persisted_renderer_content
+from app.services.renderer.word_renderer import DocumentIRWordRenderer
+from tests import test_fastapi_jobs_backend as fixtures
+from tests.document_job_list_query_v2_publication_fixtures import RecordingPreviewProvider
+from tests.test_pdf_crop import _source as make_pdf_source
+from tests.test_translation_integrity_execution import ControlledProvider
+
+PAGE1_TABLE_HTML = (
+    "<table><tr><th>Parameter</th><th>MIN</th><th>MAX</th></tr>"
+    "<tr><td>Gain</td><td>1.0</td><td>2.0</td></tr></table>"
+)
+PAGE2_TABLE_HTML = (
+    "<table><tr><th>Parameter</th><th>MIN</th><th>MAX</th></tr>"
+    "<tr><td>Bandwidth</td><td>10</td><td>20</td></tr></table>"
+)
+
+
+def _make_continuation_provider() -> ControlledProvider:
+    """保持中文标准续表题注前缀（表 4-1 / 续），使翻译后跨页逻辑表仍合并为同一原生 TableRenderUnit。"""
+    provider = ControlledProvider()
+
+    def _transform(request, items):
+        result = []
+        for req_item, out_item in zip(request.items, items):
+            if req_item.text.startswith("Table "):
+                translated = req_item.text.replace("Table ", "表 ", 1).replace("(continued)", "（续）")
+                result.append(TranslationTextItem(id=out_item.id, text=translated))
+            else:
+                result.append(out_item)
+        return tuple(result)
+
+    provider.transform = _transform
+    return provider
+
+
+def _two_page_logical_table_zip() -> bytes:
+    """构造跨 2 页且构成单个 LogicalTableGroup 的 MinerU v2 压缩包。"""
+    pages = [
+        [
+            {
+                "type": "paragraph",
+                "bbox": [40, 40, 960, 120],
+                "content": {"paragraph_content": [{"type": "text", "content": "Intro before multipage table."}]},
+            },
+            {
+                "type": "table",
+                "bbox": [40, 650, 960, 960],
+                "content": {
+                    "table_caption": [{"type": "text", "content": "Table 4-1. Electrical Limits"}],
+                    "html": PAGE1_TABLE_HTML,
+                },
+            },
+        ],
+        [
+            {
+                "type": "table",
+                "bbox": [40, 40, 960, 340],
+                "content": {
+                    "table_caption": [{"type": "text", "content": "Table 4-1. Electrical Limits (continued)"}],
+                    "html": PAGE2_TABLE_HTML,
+                },
+            },
+            {
+                "type": "paragraph",
+                "bbox": [40, 420, 960, 520],
+                "content": {"paragraph_content": [{"type": "text", "content": "Outro after multipage table."}]},
+            },
+        ],
+    ]
+    layout = {"pdf_info": [{"page_idx": idx, "page_size": [1000, 1000]} for idx in range(2)]}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("sample_content_list_v2.json", json.dumps(pages))
+        archive.writestr("layout.json", json.dumps(layout))
+    return buf.getvalue()
+
+
+def _premerged_upstream_coverage_zip() -> bytes:
+    """构造带 upstream_coverage 空续片的跨 2 页逻辑表，用于验证主片降级时同步清理上游覆盖。"""
+    p0_pre = (
+        "<table><tr><td>Pin</td><td>Signal</td><td>Desc</td></tr>"
+        "<tr><td>1</td><td>VDD</td><td>Supply</td></tr></table>"
+    )
+    p1_pre = (
+        "<table><tr><td>Pin</td><td>Signal</td><td>Desc</td></tr>"
+        "<tr><td>2</td><td>GND</td><td>Ground</td></tr></table>"
+    )
+    merged = (
+        "<table><tr><td>Pin</td><td>Signal</td><td>Desc</td></tr>"
+        "<tr><td>1</td><td>VDD</td><td>Supply</td></tr>"
+        "<tr><td>2</td><td>GND</td><td>Ground</td></tr></table>"
+    )
+    content_v2 = [
+        [
+            {
+                "type": "paragraph",
+                "bbox": [40, 20, 960, 70],
+                "content": {"paragraph_content": [{"type": "text", "content": "Before premerged table."}]},
+            },
+            {
+                "type": "table",
+                "bbox": [100, 100, 900, 600],
+                "content": {
+                    "html": merged,
+                    "image_source": {"path": "images/"},
+                    "table_caption": [{"type": "text", "content": "Table 1. Pin Map"}],
+                },
+            },
+        ],
+        [
+            {
+                "type": "table",
+                "bbox": [100, 100, 900, 400],
+                "content": {"html": "", "image_source": {"path": "images/"}},
+            },
+            {
+                "type": "paragraph",
+                "bbox": [40, 460, 960, 520],
+                "content": {"paragraph_content": [{"type": "text", "content": "After premerged table."}]},
+            },
+        ],
+    ]
+
+    def _ltbl(idx: int, bbox: list[int], html_val: str | None, *, caption: str | None = None, deleted: bool = False):
+        children = []
+        if caption:
+            children.append({"type": "table_caption", "lines": [{"spans": [{"type": "text", "content": caption}]}]})
+        body: dict = {
+            "type": "table_body",
+            "index": idx,
+            "bbox": bbox,
+            "lines": [] if deleted else [{"spans": [{"type": "table", "html": html_val}]}],
+        }
+        if deleted:
+            body["lines_deleted"] = True
+        children.append(body)
+        return {"type": "table", "index": idx, "bbox": bbox, "blocks": children}
+
+    layout = {
+        "_version_name": "3.4.4",
+        "pdf_info": [
+            {
+                "page_idx": 0,
+                "page_size": [500, 800],
+                "preproc_blocks": [_ltbl(0, [50, 80, 450, 480], p0_pre, caption="Table 1. Pin Map")],
+                "para_blocks": [_ltbl(0, [50, 80, 450, 480], merged, caption="Table 1. Pin Map")],
+            },
+            {
+                "page_idx": 1,
+                "page_size": [500, 800],
+                "preproc_blocks": [_ltbl(0, [50, 80, 450, 320], p1_pre)],
+                "para_blocks": [_ltbl(0, [50, 80, 450, 320], None, deleted=True)],
+            },
+        ],
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("sample_content_list_v2.json", json.dumps(content_v2))
+        archive.writestr("layout.json", json.dumps(layout))
+    return buf.getvalue()
+
+
+def _two_separate_tables_zip() -> bytes:
+    """构造同页两张相互独立的表格（分属两个 LogicalTableGroup），用于测试跨组降级拒绝。"""
+    blocks = [
+        {"type": "table", "html": PAGE1_TABLE_HTML, "page_idx": 0, "table_caption": ["Table 1. First"]},
+        {"type": "text", "text": "Separator text.", "page_idx": 0},
+        {"type": "table", "html": PAGE2_TABLE_HTML, "page_idx": 0, "table_caption": ["Table 2. Second"]},
+    ]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("content_list.json", json.dumps(blocks))
+    return buf.getvalue()
+
+
+class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
+    """验证单栏策略下多片段逻辑表的单片段精准降级、整组降级及失败关闭负例。"""
+
+    def _run_eager_job(
+        self,
+        zip_bytes: bytes,
+        *,
+        translation_mode: str = "direct",
+        provider: ControlledProvider | None = None,
+    ) -> dict:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = fixtures.build_test_runtime(
+                Path(directory),
+                auth_jwt_secret_key="test-jwt-secret",
+                auth_internal_users_json=fixtures.build_auth_users_json(),
+                document_jobs_worker_backend="eager",
+            )
+            runtime.settings.default_render_layout_strategy = SINGLE_COLUMN_LAYOUT_STRATEGY
+            execution = runtime.document_job_execution_service
+            execution.fake_mineru_client.result_zip_bytes = zip_bytes
+            execution.settings.word_preview_backend = "sandboxed"
+            execution.rendering.results.word_preview_service.provider = RecordingPreviewProvider()
+            if provider is not None:
+                execution.translation_batches.deps.document_ir_translation_service = DocumentIRTranslationService(provider)
+            with TestClient(create_app(runtime)) as client:
+                headers = fixtures.build_auth_header(client)
+                source = fixtures.FastAPIJobsBackendTests._upload_source_pdf(
+                    self, client, headers, pdf_content=make_pdf_source(media="0 0 612 792").content,
+                )
+                created = client.post(
+                    "/api/v1/document-jobs",
+                    headers=headers,
+                    json={
+                        "source_file_id": source["id"],
+                        "translation_mode": translation_mode,
+                        "document_language": "en",
+                    },
+                )
+                self.assertEqual(created.status_code, 201, created.text)
+                job_id = created.json()["job_id"]
+                job = client.get(f"/api/v1/document-jobs/{job_id}", headers=headers).json()
+                review = client.get(f"/api/v1/document-jobs/{job_id}/review", headers=headers).json()
+                review_blocks_status = client.get(
+                    f"/api/v1/document-jobs/{job_id}/review/blocks",
+                    headers=headers,
+                ).status_code
+                approve_status = None
+                if job["status"] == "succeeded" and review.get("source"):
+                    expected = {
+                        key: review["source"][key]
+                        for key in ("generation", "result_file_id", "result_sha256", "file_review_source_revision", "receipt_sha256")
+                    }
+                    approve_status = client.patch(
+                        f"/api/v1/document-jobs/{job_id}/review",
+                        headers=headers,
+                        json={"status": "approved", "expected_source": expected},
+                    ).status_code
+                download_resp = client.get(f"/api/v1/document-jobs/{job_id}/download-url", headers=headers)
+                docx_bytes = (
+                    client.get(download_resp.json()["download_url"]).content
+                    if download_resp.status_code == 200 else None
+                )
+                record = runtime.document_job_repository.get_document_job(job_id)
+                result_file = (
+                    runtime.document_file_repository.get_document_file(record.result_file_id)
+                    if record and record.result_file_id else None
+                )
+                ir_file = (
+                    runtime.document_file_repository.get_document_file(record.document_ir_file_id)
+                    if record and record.document_ir_file_id else None
+                )
+                ir_bytes = runtime.file_upload_service.read_file_content(ir_file) if ir_file else None
+                files = [f for f in runtime.document_file_repository.list_document_files() if f.job_id == job_id]
+                events = runtime.document_job_event_repository.list_document_job_events(job_id)
+                return {
+                    "job": job,
+                    "approve_status": approve_status,
+                    "review_blocks_status": review_blocks_status,
+                    "docx": docx_bytes,
+                    "result_metadata": result_file.metadata if result_file else None,
+                    "ir_bytes": ir_bytes,
+                    "files": files,
+                    "events": events,
+                }
+
+    def test_v5_second_fragment_writer_failure_degrades_only_bad_fragment_in_direct_and_translation(self) -> None:
+        original_append = DocumentIRWordRenderer._append_native_rows
+
+        for mode in ("direct", "en2zh"):
+            with self.subTest(mode=mode):
+                failed_once = {"done": False}
+
+                def fail_fragment_two(renderer_self, table, fragment, width, config, context, **kwargs):
+                    if not failed_once["done"] and fragment.source.source_span.page_index == 1:
+                        failed_once["done"] = True
+                        raise RuntimeError("simulated fragment 2 writer error")
+                    return original_append(renderer_self, table, fragment, width, config, context, **kwargs)
+
+                provider = _make_continuation_provider() if mode == "en2zh" else None
+                with patch.object(DocumentIRWordRenderer, "_append_native_rows", fail_fragment_two):
+                    outcome = self._run_eager_job(
+                        _two_page_logical_table_zip(),
+                        translation_mode=mode,
+                        provider=provider,
+                    )
+
+                self.assertTrue(failed_once["done"])
+                job = outcome["job"]
+                self.assertEqual(job["status"], "succeeded", job.get("error_message"))
+                self.assertEqual((job["quality_status"], job["delivery_status"]), ("blocked", "internal_draft"))
+                if mode == "direct":
+                    self.assertEqual(outcome["review_blocks_status"], 200)
+                self.assertGreaterEqual(outcome["approve_status"], 400)
+                self.assertFalse(any(f.metadata.get("origin") == "pdf_page_raster" for f in outcome["files"]))
+
+                word = Document(io.BytesIO(outcome["docx"]))
+                # 第 1 片段保持原生可编辑表格，第 2 片段降级为可见缺失提示。
+                self.assertEqual(len(word.tables), 1)
+                table_text = " ".join(cell.text for row in word.tables[0].rows for cell in row.cells)
+                self.assertIn("Gain", table_text)
+                self.assertNotIn("Bandwidth", table_text)
+
+                texts = [p.text for p in word.paragraphs if p.text.strip()]
+                expected_intro = "译文：Intro before multipage table." if mode == "en2zh" else "Intro before multipage table."
+                expected_outro = "译文：Outro after multipage table." if mode == "en2zh" else "Outro after multipage table."
+                self.assertIn(expected_intro, texts)
+                self.assertIn(expected_outro, texts)
+                self.assertTrue(any("第 2 页" in t and "表格结构异常且无可用源图" in t for t in texts))
+
+                meta = outcome["result_metadata"]
+                self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "mixed")
+                self.assertEqual(meta["table_evidence"]["tables"][0]["status"], "blocked")
+
+                degrade_events = [
+                    ev for ev in outcome["events"]
+                    if ev.event_type == "file_registered" and ev.payload.get("missing_notice_block_ids")
+                ]
+                self.assertEqual(len(degrade_events), 1)
+                self.assertEqual(len(degrade_events[0].payload["missing_notice_block_ids"]), 1)
+                self.assertEqual(degrade_events[0].payload["failure_context"]["source_page_index"], 1)
+
+                ir = DocumentIR.model_validate_json(outcome["ir_bytes"])
+                self.assertEqual(len(ir.metadata.missing_asset_notices), 1)
+                validate_persisted_renderer_content(ir, outcome["docx"], meta)
+
+    def test_v6_whole_logical_table_setup_failure_degrades_group_as_local_unit_in_direct_and_translation(self) -> None:
+        original_add_table = DocumentIRWordRenderer._add_configured_table
+
+        for mode in ("direct", "en2zh"):
+            with self.subTest(mode=mode):
+                failed_once = {"done": False}
+
+                def fail_table_setup(renderer_self, document, rows, cols, width, config, **kwargs):
+                    if not failed_once["done"]:
+                        failed_once["done"] = True
+                        raise RuntimeError("simulated whole logical table setup error")
+                    return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
+
+                provider = _make_continuation_provider() if mode == "en2zh" else None
+                with patch.object(DocumentIRWordRenderer, "_add_configured_table", fail_table_setup):
+                    outcome = self._run_eager_job(
+                        _two_page_logical_table_zip(),
+                        translation_mode=mode,
+                        provider=provider,
+                    )
+
+                self.assertTrue(failed_once["done"])
+                job = outcome["job"]
+                self.assertEqual(job["status"], "succeeded", job.get("error_message"))
+                self.assertEqual((job["quality_status"], job["delivery_status"]), ("blocked", "internal_draft"))
+                if mode == "direct":
+                    self.assertEqual(outcome["review_blocks_status"], 200)
+                self.assertGreaterEqual(outcome["approve_status"], 400)
+                self.assertFalse(any(f.metadata.get("origin") == "pdf_page_raster" for f in outcome["files"]))
+
+                word = Document(io.BytesIO(outcome["docx"]))
+                self.assertEqual(len(word.tables), 0)
+                texts = [p.text for p in word.paragraphs if p.text.strip()]
+                expected_intro = "译文：Intro before multipage table." if mode == "en2zh" else "Intro before multipage table."
+                expected_outro = "译文：Outro after multipage table." if mode == "en2zh" else "Outro after multipage table."
+                self.assertIn(expected_intro, texts)
+                self.assertIn(expected_outro, texts)
+                self.assertTrue(any("第 1 页" in t and "表格结构异常且无可用源图" in t for t in texts))
+                self.assertTrue(any("第 2 页" in t and "表格结构异常且无可用源图" in t for t in texts))
+
+                meta = outcome["result_metadata"]
+                self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "missing_notice")
+                self.assertEqual(meta["table_evidence"]["tables"][0]["status"], "blocked")
+
+                degrade_events = [
+                    ev for ev in outcome["events"]
+                    if ev.event_type == "file_registered" and ev.payload.get("missing_notice_block_ids")
+                ]
+                self.assertEqual(len(degrade_events), 1)
+                self.assertEqual(len(degrade_events[0].payload["missing_notice_block_ids"]), 2)
+
+                ir = DocumentIR.model_validate_json(outcome["ir_bytes"])
+                self.assertEqual(len(ir.metadata.missing_asset_notices), 2)
+                validate_persisted_renderer_content(ir, outcome["docx"], meta)
+
+    def test_v6_premerged_upstream_coverage_table_degrades_cleanly_without_orphans(self) -> None:
+        original_add_table = DocumentIRWordRenderer._add_configured_table
+        failed_once = {"done": False}
+
+        def fail_once(renderer_self, document, rows, cols, width, config, **kwargs):
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("simulated premerged table setup failure")
+            return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
+
+        with patch.object(DocumentIRWordRenderer, "_add_configured_table", fail_once):
+            outcome = self._run_eager_job(_premerged_upstream_coverage_zip())
+
+        self.assertTrue(failed_once["done"])
+        job = outcome["job"]
+        self.assertEqual(job["status"], "succeeded", job.get("error_message"))
+        self.assertEqual((job["quality_status"], job["delivery_status"]), ("blocked", "internal_draft"))
+
+        ir = DocumentIR.model_validate_json(outcome["ir_bytes"])
+        group = ir.metadata.logical_table_groups[0]
+        self.assertTrue(all(fragment.upstream_coverage is None for fragment in group.fragments))
+        self.assertEqual(len(ir.metadata.missing_asset_notices), 1)
+        meta = outcome["result_metadata"]
+        self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "missing_notice")
+        validate_persisted_renderer_content(ir, outcome["docx"], meta)
+
+    def test_v6_mixed_empty_continuation_owner_still_degrades_without_duplicate_notice(self) -> None:
+        # 主表第 1 页有效、第 2 页为空续表（建 IR 时已为第 1 页主块挂上 missing_asset_notice），
+        # 运行期若主表渲染也失败，应顺利降级为整组 missing_notice 且不产生重复 MissingAssetNotice。
+        blocks = [
+            {"type": "text", "text": "Before mixed failure.", "page_idx": 0},
+            {"type": "table", "table_body": PAGE1_TABLE_HTML, "table_caption": ["Table 2. Mixed"], "page_idx": 0},
+            {"type": "table", "html": "", "img_path": "images/", "bbox": [50, 80, 760, 320], "page_idx": 1},
+            {"type": "text", "text": "After mixed failure.", "page_idx": 1},
+        ]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("content_list.json", json.dumps(blocks))
+
+        original_add_table = DocumentIRWordRenderer._add_configured_table
+        failed_once = {"done": False}
+
+        def fail_once(renderer_self, document, rows, cols, width, config, **kwargs):
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("simulated mixed table setup failure")
+            return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
+
+        with patch.object(DocumentIRWordRenderer, "_add_configured_table", fail_once):
+            outcome = self._run_eager_job(buf.getvalue())
+
+        self.assertTrue(failed_once["done"])
+        self.assertEqual(outcome["job"]["status"], "succeeded", outcome["job"].get("error_message"))
+        ir = DocumentIR.model_validate_json(outcome["ir_bytes"])
+        self.assertEqual(len(ir.metadata.missing_asset_notices), 1)
+        meta = outcome["result_metadata"]
+        self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "missing_notice")
+        validate_persisted_renderer_content(ir, outcome["docx"], meta)
+
+    def test_v7_cross_group_block_ids_and_integrity_error_refuse_object_degradation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = fixtures.build_test_runtime(
+                Path(directory),
+                auth_jwt_secret_key="test-jwt-secret",
+                auth_internal_users_json=fixtures.build_auth_users_json(),
+                document_jobs_worker_backend="eager",
+            )
+            runtime.settings.default_render_layout_strategy = SINGLE_COLUMN_LAYOUT_STRATEGY
+            execution = runtime.document_job_execution_service
+            execution.fake_mineru_client.result_zip_bytes = _two_separate_tables_zip()
+            with TestClient(create_app(runtime)) as client:
+                headers = fixtures.build_auth_header(client)
+                source = fixtures.FastAPIJobsBackendTests._upload_source_pdf(
+                    self, client, headers, pdf_content=make_pdf_source(media="0 0 612 792").content,
+                )
+                created = client.post(
+                    "/api/v1/document-jobs",
+                    headers=headers,
+                    json={"source_file_id": source["id"], "translation_mode": "direct", "document_language": "en"},
+                )
+                self.assertEqual(created.status_code, 201, created.text)
+                job_id = created.json()["job_id"]
+                job = runtime.document_job_repository.get_document_job(job_id)
+                ir_file = runtime.document_file_repository.get_document_file(job.document_ir_file_id)
+                ir = DocumentIR.model_validate_json(runtime.file_upload_service.read_file_content(ir_file))
+
+                table_ids = [block.id for block in ir.blocks if block.type == "table"]
+                self.assertEqual(len(table_ids), 2)
+                self.assertEqual(len(ir.metadata.logical_table_groups), 2)
+
+                # 1. 跨组多块异常绝不允许降级。
+                cross_group_error = RuntimeError("cross-group failure")
+                attach_failure_context(
+                    cross_group_error,
+                    operation_index=0,
+                    operation_kind="logical_table",
+                    section_id="section:0001",
+                    block_ids=table_ids,
+                    source_page_index=0,
+                    unit_id="unit:test",
+                )
+                degraded = execution.rendering._degrade_render_failure_object(
+                    job, ir_file, ir, cross_group_error, trace_id=None,
+                )
+                self.assertIsNone(degraded)
+
+                # 2. DocumentIntegrityError 属于契约完整性错误，绝不允许降级。
+                integrity_error = DocumentIntegrityError(
+                    "ir_docx_integrity:table_count_mismatch",
+                    {"blocking_quality_flags": ["ir_docx_integrity:table_count_mismatch"]},
+                )
+                attach_failure_context(
+                    integrity_error,
+                    operation_index=0,
+                    operation_kind="logical_table",
+                    section_id="section:0001",
+                    block_ids=[table_ids[0]],
+                    source_page_index=0,
+                    unit_id="unit:test",
+                )
+                degraded_integrity = execution.rendering._degrade_render_failure_object(
+                    job, ir_file, ir, integrity_error, trace_id=None,
+                )
+                self.assertIsNone(degraded_integrity)
+
+
+if __name__ == "__main__":
+    unittest.main()

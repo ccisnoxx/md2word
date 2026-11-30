@@ -233,11 +233,24 @@ class WordNativeTableRendererMixin:
         for fragment in unit.fragments:
             if fragment.render is None or fragment.status == "header_only":
                 continue
-            rows = self._append_native_rows(
-                table, fragment, width, table_config, context,
-                column_widths=column_widths, row_cant_split=unit.row_cant_split,
-                cell_margin_dxa=cell_margin_dxa,
-            )
+            try:
+                rows = self._append_native_rows(
+                    table, fragment, width, table_config, context,
+                    column_widths=column_widths, row_cant_split=unit.row_cant_split,
+                    cell_margin_dxa=cell_margin_dxa,
+                )
+            except Exception as error:
+                # 仅记录出错片段索引，保持 word_renderer._dispatch_operation 为 failure_context 唯一装配者。
+                if (
+                    fragment.block_index is not None
+                    and not (isinstance(error, TableRenderError) and error.block_index is not None)
+                    and getattr(error, "_md2word_failing_block_index", None) is None
+                ):
+                    try:
+                        setattr(error, "_md2word_failing_block_index", fragment.block_index)
+                    except (AttributeError, TypeError):
+                        pass
+                raise
             for output_index, row in enumerate(rows, fragment.output_start):
                 if output_index < unit.header_rows:
                     self._ensure_row_flag(row.get_or_add_trPr(), "w:tblHeader", value="true")

@@ -34,7 +34,7 @@ from app.services.renderer.layout_plan import (
 )
 from app.services.renderer.block_evidence import RenderCollector, WordRenderResult, ItemEvidence, paragraph_target
 from app.services.renderer.block_anchors import bookmark_inventory, materialize_block_anchors
-from app.services.renderer.table_renderer import WordTableRendererMixin
+from app.services.renderer.table_renderer import TableRenderError, WordTableRendererMixin
 from app.services.renderer.template_config import TemplateConfigPackage
 from app.services.renderer.template_conformance import build_template_conformance_report
 from app.services.renderer.text_renderer import WordTextRendererMixin
@@ -243,12 +243,29 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
                         decision=decisions[block.id], table_model=tables.get(block.id, (None, None))[0], page_width=operation.page_width)
         except Exception as error:
             # 只补充定位后原样抛出：异常类型、失败分类与错误码不变。
-            # 块类操作本身不带页索引，取首块渲染决策中的源页。
-            decision = decisions.get(operation.block_ids[0]) if operation.block_ids else None
-            page_index = (operation.source_page_index if operation.source_page_index is not None
-                          else decision.source_page_index if decision is not None else None)
+            # 多片段逻辑表若可定位到单个出错片段，优先收敛到该片段块及其真实源页。
+            failure_block_ids = list(operation.block_ids)
+            page_index = operation.source_page_index
+            if operation.kind == "logical_table":
+                failing_index = (
+                    error.block_index
+                    if isinstance(error, TableRenderError) and error.block_index is not None
+                    else getattr(error, "_md2word_failing_block_index", None)
+                )
+                if type(failing_index) is int and 0 <= failing_index < len(document_ir.blocks):
+                    failing_block = document_ir.blocks[failing_index]
+                    if failing_block.id in operation.block_ids:
+                        failure_block_ids = [failing_block.id]
+                        failing_decision = decisions.get(failing_block.id)
+                        if failing_decision is not None and failing_decision.source_page_index is not None:
+                            page_index = failing_decision.source_page_index
+                        elif failing_block.page_index is not None:
+                            page_index = failing_block.page_index
+            if page_index is None:
+                decision = decisions.get(failure_block_ids[0]) if failure_block_ids else None
+                page_index = decision.source_page_index if decision is not None else None
             attach_failure_context(error, operation_index=operation_index, operation_kind=operation.kind,
-                section_id=operation.section_id, block_ids=list(operation.block_ids),
+                section_id=operation.section_id, block_ids=failure_block_ids,
                 source_page_index=page_index, unit_id=getattr(operation, "unit_id", None),
                 **_source_page_context(document_ir))
             raise

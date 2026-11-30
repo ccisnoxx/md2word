@@ -55,6 +55,151 @@ from app.services.renderer.render_evidence_validation import ensure_renderer_int
 from app.services.renderer.resource_identity import RenderResourceInputs
 
 
+def _is_table_block_already_missing_notice(block: Any) -> bool:
+    """仅当表块已清空 HTML 且标记缺失提示时视为已降级；带原生 HTML 的续表宿主仍允许降级。"""
+    return block.metadata.get("missing_asset_notice") is True and not (block.html or "").strip()
+
+
+def _find_single_logical_table_group(document_ir: DocumentIR, block_ids: list[str]) -> Any | None:
+    """确认多块异常全部归属同一个 LogicalTableGroup，跨组或无组时返回 None 失败关闭。"""
+    target_set = set(block_ids)
+    matched = [
+        group
+        for group in document_ir.metadata.logical_table_groups
+        if target_set <= {
+            bid
+            for fragment in group.fragments
+            for bid in (fragment.block_id, fragment.render_owner_block_id)
+            if bid is not None
+        }
+    ]
+    return matched[0] if len(matched) == 1 else None
+
+
+def _degrade_table_blocks_to_missing_notice(candidate: DocumentIR, target_block_ids: list[str]) -> None:
+    """将目标表格块（单块或同逻辑表整组）统一转为可见缺失提示，去重登记并清理失效上游覆盖。"""
+    blocks_by_id = {block.id: block for block in candidate.blocks}
+    target_id_set = set(target_block_ids)
+    reviews_by_pointer = {
+        review.source_pointer: review for review in candidate.metadata.table_structure_reviews
+    }
+    notices_by_block = {
+        notice.block_id: notice for notice in candidate.metadata.missing_asset_notices
+    }
+
+    for block_id in target_block_ids:
+        block = blocks_by_id[block_id]
+        block.html = None
+        block.metadata["missing_asset_notice"] = True
+
+    matched_fragments = []
+    degraded_fids: set[str] = set()
+    for group in candidate.metadata.logical_table_groups:
+        for fragment in group.fragments:
+            if fragment.block_id in target_id_set or fragment.render_owner_block_id in target_id_set:
+                matched_fragments.append(fragment)
+                degraded_fids.add(fragment.fragment_id)
+
+    # 若主片被降级，依赖该主片上游覆盖的空续片必须同步解除 upstream_coverage 并转入 missing_notice。
+    if degraded_fids:
+        for group in candidate.metadata.logical_table_groups:
+            for fragment in group.fragments:
+                if (
+                    fragment.fragment_id not in degraded_fids
+                    and fragment.upstream_coverage is not None
+                    and fragment.upstream_coverage.primary_fragment_id in degraded_fids
+                ):
+                    matched_fragments.append(fragment)
+                    degraded_fids.add(fragment.fragment_id)
+
+    for fragment in matched_fragments:
+        fragment.value_column_review = None
+        span = fragment.source_span
+        owner_id = fragment.render_owner_block_id
+        owner_block = blocks_by_id[owner_id]
+        existing_review = reviews_by_pointer.get(span.json_pointer)
+        if (
+            fragment.block_id is None
+            and fragment.upstream_coverage is None
+            and existing_review is not None
+            and existing_review.preserved_as == "missing_notice"
+            and fragment.structure_recovery == existing_review.reason
+        ):
+            owner_block.metadata["missing_asset_notice"] = True
+            if owner_id not in notices_by_block:
+                notices_by_block[owner_id] = MissingAssetNotice(
+                    block_id=owner_id,
+                    object_kind="table",
+                    source_pointer=span.json_pointer,
+                    page_index=owner_block.page_index,
+                    reason=existing_review.reason,
+                )
+            continue
+
+        if fragment.upstream_coverage is not None:
+            fragment.upstream_coverage = None
+        fragment.structure_recovery = "render_failed"
+        owner_block.metadata["missing_asset_notice"] = True
+        reviews_by_pointer[span.json_pointer] = TableStructureReview(
+            source_pointer=span.json_pointer,
+            page_index=span.page_index,
+            block_id=owner_id,
+            reason="render_failed",
+            preserved_as="missing_notice",
+        )
+        if owner_id not in notices_by_block:
+            notices_by_block[owner_id] = MissingAssetNotice(
+                block_id=owner_id,
+                object_kind="table",
+                source_pointer=span.json_pointer,
+                page_index=owner_block.page_index,
+                reason="render_failed",
+            )
+
+    for block_id in target_block_ids:
+        if block_id not in notices_by_block:
+            block = blocks_by_id[block_id]
+            source_pointer = (
+                block.metadata.get("mineru_source", {}).get("json_pointer")
+                if isinstance(block.metadata.get("mineru_source"), dict) else None
+            )
+            notices_by_block[block_id] = MissingAssetNotice(
+                block_id=block_id,
+                object_kind="table",
+                source_pointer=source_pointer,
+                page_index=block.page_index,
+                reason="render_failed",
+            )
+
+    candidate.metadata.missing_asset_notices = list(notices_by_block.values())
+    if matched_fragments:
+        candidate.metadata.table_structure_reviews = list(reviews_by_pointer.values())
+        candidate.metadata.pdf_value_column_unresolved = tuple(
+            item for item in candidate.metadata.pdf_value_column_unresolved
+            if item.fragment_id not in degraded_fids
+        )
+
+    removed_bindings = [
+        binding for binding in candidate.metadata.table_placeholders
+        if binding.fragment_id in degraded_fids or binding.owner_block_id in target_id_set
+    ]
+    if removed_bindings:
+        removed_ids = {binding.fragment_id for binding in removed_bindings}
+        candidate.metadata.table_placeholders = [
+            binding for binding in candidate.metadata.table_placeholders
+            if binding.fragment_id not in removed_ids and binding.owner_block_id not in target_id_set
+        ]
+        if not candidate.metadata.table_placeholders:
+            candidate.metadata.table_placeholders_version = None
+        retained_assets = {binding.asset_ref for binding in candidate.metadata.table_placeholders}
+        dropped_assets = {
+            binding.asset_ref for binding in removed_bindings
+            if binding.asset_ref.startswith("table-placeholder:") and binding.asset_ref not in retained_assets
+        }
+        if dropped_assets:
+            candidate.assets = [asset for asset in candidate.assets if asset.id not in dropped_assets]
+
+
 class WordRenderExecution:
     """Word 渲染执行：由 DocumentJobExecutionService 构造并持有，负责渲染编排与页面降级。
 
@@ -394,7 +539,7 @@ class WordRenderExecution:
         self, job: DocumentJobRecord, ir_file: DocumentFileRecord, document_ir: DocumentIR, error: Exception,
         *, trace_id: str | None,
     ) -> tuple[DocumentJobRecord, DocumentFileRecord, bytes, DocumentIR] | DocumentJobRecord | None:
-        """单栏对象级容错：将可精确定位的单个出错表/图块转为可见缺失提示并从干净 Document 重渲染。
+        """单栏对象级容错：支持单块（表/图）及同逻辑表多片段整组转为可见缺失提示并重新渲染。
 
         同时适用于直转与翻译模式，不拖垮同页正常正文，也不重调上游解析或翻译模型。
         """
@@ -403,92 +548,82 @@ class WordRenderExecution:
                 or isinstance(error, (ApplicationError, OSError, MinerUError, TablePlaceholderError, DocumentIntegrityError,
                                       SoftTimeLimitExceeded))):
             return None
-        block_ids = context.get("block_ids") or []
-        if len(block_ids) != 1:
+        raw_block_ids = context.get("block_ids") or []
+        unique_block_ids = list(dict.fromkeys(
+            item for item in raw_block_ids if isinstance(item, str) and item
+        ))
+        if not unique_block_ids:
             return None
-        target_block_id = block_ids[0]
-        target_block = next((block for block in document_ir.blocks if block.id == target_block_id), None)
-        if (target_block is None or target_block.type not in {"table", "image"}
-                or target_block.metadata.get("missing_asset_notice") is True
-                or TABLE_FIGURE_FIELD in target_block.metadata):
-            return None
-        if target_block.type == "table" and document_ir.metadata.legacy_value_column_replay is not None:
-            return None
+        blocks_by_id = {block.id: block for block in document_ir.blocks}
+        if len(unique_block_ids) == 1:
+            target_block_id = unique_block_ids[0]
+            target_block = blocks_by_id.get(target_block_id)
+            if (target_block is None or target_block.type not in {"table", "image"}
+                    or TABLE_FIGURE_FIELD in target_block.metadata):
+                return None
+            if target_block.type == "image" and target_block.metadata.get("missing_asset_notice") is True:
+                return None
+            if target_block.type == "table" and (
+                _is_table_block_already_missing_notice(target_block)
+                or document_ir.metadata.legacy_value_column_replay is not None
+            ):
+                return None
+            target_kind = target_block.type
+            degrade_block_ids = [target_block_id]
+        else:
+            # 多块异常仅允许单栏逻辑表且全部成员属于同一 LogicalTableGroup 时整组局部降级。
+            if (context.get("operation_kind") != "logical_table"
+                    or document_ir.metadata.legacy_value_column_replay is not None):
+                return None
+            for block_id in unique_block_ids:
+                block = blocks_by_id.get(block_id)
+                if block is None or block.type != "table" or TABLE_FIGURE_FIELD in block.metadata:
+                    return None
+            if all(_is_table_block_already_missing_notice(blocks_by_id[block_id]) for block_id in unique_block_ids):
+                return None
+            group = _find_single_logical_table_group(document_ir, unique_block_ids)
+            if group is None:
+                return None
+            group_member_ids = list(dict.fromkeys(
+                bid
+                for fragment in group.fragments
+                for bid in (fragment.block_id, fragment.render_owner_block_id)
+                if bid is not None
+            ))
+            degrade_block_ids = []
+            for member_id in group_member_ids:
+                member = blocks_by_id.get(member_id)
+                if member is None or member.type != "table" or TABLE_FIGURE_FIELD in member.metadata:
+                    return None
+                if not _is_table_block_already_missing_notice(member):
+                    degrade_block_ids.append(member_id)
+            if not degrade_block_ids:
+                return None
+            target_kind = "table"
+
         try:
             candidate = document_ir.model_copy(deep=True)
-            block = next(item for item in candidate.blocks if item.id == target_block_id)
-            source_pointer = (
-                block.metadata.get("mineru_source", {}).get("json_pointer")
-                if isinstance(block.metadata.get("mineru_source"), dict) else None
-            )
-            if block.type == "table":
-                block.html = None
-                block.metadata["missing_asset_notice"] = True
-                matched_fragments = [
-                    fragment for group in candidate.metadata.logical_table_groups for fragment in group.fragments
-                    if fragment.block_id == block.id or fragment.render_owner_block_id == block.id
-                ]
-                matched_fids = {fragment.fragment_id for fragment in matched_fragments}
-                reviews_by_pointer = {
-                    review.source_pointer: review for review in candidate.metadata.table_structure_reviews
-                }
-                for fragment in matched_fragments:
-                    fragment.structure_recovery = "render_failed"
-                    fragment.value_column_review = None
-                    span = fragment.source_span
-                    if source_pointer is None:
-                        source_pointer = span.json_pointer
-                    reviews_by_pointer[span.json_pointer] = TableStructureReview(
-                        source_pointer=span.json_pointer,
-                        page_index=span.page_index,
-                        block_id=block.id,
-                        reason="render_failed",
-                        preserved_as="missing_notice",
-                    )
-                if matched_fragments:
-                    candidate.metadata.table_structure_reviews = list(reviews_by_pointer.values())
-                    candidate.metadata.pdf_value_column_unresolved = tuple(
-                        item for item in candidate.metadata.pdf_value_column_unresolved
-                        if item.fragment_id not in matched_fids
-                    )
-                removed_bindings = [
-                    binding for binding in candidate.metadata.table_placeholders
-                    if binding.fragment_id in matched_fids or binding.owner_block_id == block.id
-                ]
-                if removed_bindings:
-                    removed_ids = {binding.fragment_id for binding in removed_bindings}
-                    candidate.metadata.table_placeholders = [
-                        binding for binding in candidate.metadata.table_placeholders
-                        if binding.fragment_id not in removed_ids and binding.owner_block_id != block.id
-                    ]
-                    if not candidate.metadata.table_placeholders:
-                        candidate.metadata.table_placeholders_version = None
-                    dropped_assets = {
-                        binding.asset_ref for binding in removed_bindings
-                        if binding.asset_ref.startswith("table-placeholder:")
-                    }
-                    candidate.assets = [asset for asset in candidate.assets if asset.id not in dropped_assets]
-                candidate.metadata.missing_asset_notices.append(
-                    MissingAssetNotice(
-                        block_id=block.id,
-                        object_kind="table",
-                        source_pointer=source_pointer,
-                        page_index=block.page_index,
-                        reason="render_failed",
-                    )
-                )
+            if target_kind == "table":
+                _degrade_table_blocks_to_missing_notice(candidate, degrade_block_ids)
             else:
+                target_block_id = degrade_block_ids[0]
+                block = next(item for item in candidate.blocks if item.id == target_block_id)
+                source_pointer = (
+                    block.metadata.get("mineru_source", {}).get("json_pointer")
+                    if isinstance(block.metadata.get("mineru_source"), dict) else None
+                )
                 block.asset_ref = None
                 block.metadata["missing_asset_notice"] = True
-                candidate.metadata.missing_asset_notices.append(
-                    MissingAssetNotice(
-                        block_id=block.id,
-                        object_kind="image",
-                        source_pointer=source_pointer,
-                        page_index=block.page_index,
-                        reason="render_failed",
+                if not any(notice.block_id == block.id for notice in candidate.metadata.missing_asset_notices):
+                    candidate.metadata.missing_asset_notices.append(
+                        MissingAssetNotice(
+                            block_id=block.id,
+                            object_kind="image",
+                            source_pointer=source_pointer,
+                            page_index=block.page_index,
+                            reason="render_failed",
+                        )
                     )
-                )
             candidate = DocumentIR.model_validate(candidate.model_dump(mode="python"))
         except (TablePlaceholderError, ValueError):
             return None
@@ -508,12 +643,14 @@ class WordRenderExecution:
         )
         if switched is None:
             return job
-        object_label = "表格" if target_block.type == "table" else "图片"
+        object_label = "跨页表格" if len(degrade_block_ids) > 1 else ("表格" if target_kind == "table" else "图片")
         self.lifecycle.record_event(
             switched, event_type="file_registered", stage="rendering",
             message=f"{object_label}块渲染失败，已切换为对象级缺失提示并重新渲染。",
             payload={"file_id": new_ir_file.id, "file_type": "document_ir", "document_ir_file_id": new_ir_file.id,
-                     "degraded_from_document_ir_file_id": ir_file.id, "missing_notice_block_id": target_block_id,
+                     "degraded_from_document_ir_file_id": ir_file.id,
+                     "missing_notice_block_id": degrade_block_ids[0],
+                     "missing_notice_block_ids": degrade_block_ids,
                      "failure_context": context},
             trace_id=trace_id,
         )
