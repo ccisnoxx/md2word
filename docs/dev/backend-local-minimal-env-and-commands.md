@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D43-03、D43-04、D43-05、D43-06、D43-10 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 最小 `.env`
@@ -74,7 +75,7 @@ OPENAI_MODEL=deepseek-v4-flash
 TRANSLATION_MAX_PAGES=20
 TRANSLATION_MAX_CHARS=60000
 DEFAULT_TEMPLATE_ID=default
-TEMPLATES_MANIFEST_PATH=template_configs/templates_manifest.yaml
+TEMPLATES_MANIFEST_PATH=resources/template_configs/templates_manifest.yaml
 TEMPLATES_STORAGE_PATH=data/config/templates
 TEMPLATE_STATE_PATH=data/config/template_state.json
 ```
@@ -102,37 +103,33 @@ TEMPLATE_STATE_PATH=data/config/template_state.json
 - `LOG_FORMAT=text`
   - 默认输出便于本地阅读的文本日志
   - 容器或云日志采集环境可改为 `LOG_FORMAT=json`
-- `JOBS_ACCESS_MODE=open`
+- `JOBS_ACCESS_MODE=open`（以下为未挂载 legacy Jobs 的配置说明，不用于正式 Document Jobs 联调）
   - 只适合本地联调
   - 生产或可被外部访问的环境不要使用 `open`
   - 准生产和生产应改成 `token` 或 `admin`
   - `token` 模式需要同时配置 `JOBS_ACCESS_TOKEN`
   - artifact 下载成功会写 audit event；`open` 模式下 actor 固定为 `anonymous`，即使请求带 `X-Actor-Id` 也不会采信
-- `JOBS_OPS_ACCESS_MODE=admin`
-  - `retry`、`cancel`、`recover-mineru-result`、`cleanup-local-files` 默认要求 `X-Admin-Token`
-  - 需要本地调这些运维接口时，设置 `ADMIN_TOKEN` 并在请求里带上 `X-Admin-Token`
-  - 只有明确要复用普通 jobs 访问口径时，才改成 `JOBS_OPS_ACCESS_MODE=jobs`
-  - `retry`、`cancel`、`cleanup-local-files` 成功会写 audit event；认证通过后可用 `X-Actor-Id` 标记操作者
+- 正式 Document Jobs 的 `retry` / `cancel` 使用 Bearer JWT 与任务授权，审计 actor 来自认证用户；见 [Document Jobs API](../api/document-jobs.md)。旧 `JOBS_OPS_ACCESS_MODE`、`X-Admin-Token`、`X-Actor-Id` 用法不适用于这些正式写入口。
 - `TEMPLATES_STORAGE_PATH`
   - API 新增或替换模板时保存 DOCX 版本文件的目录
-  - 默认位于 `data/config/templates`
+  - 由 `Settings.templates_storage_dir` 解析；代码默认在 `var/config/templates`，本页 `DATA_DIR=data` 示例对应 `data/config/templates`
 - `DATA_DIR`
-  - 默认就是仓库内 `data/`
+  - 代码默认是仓库内 `var/`；本页示例显式选择 `DATA_DIR=data`
 - `JOBS_REPOSITORY_BACKEND=file`
   - 是代码默认值，适合本地开发和最小联调
   - sqlite 准生产可在完成 integrity check 和 metadata shadow copy 后显式改为 `database`
   - MySQL 生产化 metadata store 可显式改为 `mysql`
 - `JOBS_METADATA_DATABASE_PATH=data/metadata.sqlite3`
   - 仅 `JOBS_REPOSITORY_BACKEND=database` 时使用
-  - 保存 jobs、files、events 和 stage messages 的 sqlite metadata；不保存 artifact 二进制文件
+  - SQLite metadata 的当前装配同样以 `app/infrastructure/persistence/factory.py` 为准；不包含旧 stage messages 链路，也不保存 artifact 二进制文件
 - `JOBS_REPOSITORY_BACKEND=mysql`
-  - 使用 MySQL 保存 jobs、files、events、stage messages 和 resource_versions 基础表
+  - MySQL metadata 的当前装配以 `app/infrastructure/persistence/factory.py` 为准，包含正式任务、文件、事件、callback 与翻译批次等端口，不再装配旧 stage messages 链路
   - 需要安装 `PyMySQL`，并配置 `JOBS_MYSQL_HOST/PORT/USER/PASSWORD/DATABASE`
-  - artifact 二进制文件仍由 `JOBS_ARTIFACT_STORAGE_BACKEND` 控制，默认继续保存在本地 jobs 目录
-  - 启动后 `/health/ready` 预期显示 `configured_repository_backend=mysql`、`effective_repository_backend=mysql`、`stage_message_store=mysql`
+  - artifact 二进制由 `JOBS_ARTIFACT_STORAGE_BACKEND` 与 Files 的 provider/object_key 合同控制；共享 `jobs/{job_id}/resources` 仍是资源快照目录，不是正式文件对象根
+  - 启动后 `/health/ready` 的 dependency checks 应显示 `configured_repository_backend=mysql`、`effective_repository_backend=mysql`；正式任务观察字段见 [Health API](../api/health.md)
   - 旧 file metadata 到 MySQL 的 shadow copy 运维脚本已随 B05 移除。
 - `JOBS_ARTIFACT_STORAGE_BACKEND=local_file`
-  - 是代码默认值，保留 artifact 二进制在 `data/jobs/{job_id}/`
+  - 是代码默认值；正式 Files 二进制以 `Settings.data_path / "document_file_objects"` 为根，再追加文件记录的 `object_key`，由 `FileUploadService.resolve_file_object_path` 解析
   - 可显式切到 `local_object` 或 `s3`
 - `JOBS_ARTIFACT_STORAGE_BACKEND=s3`
   - 需要配置 `JOBS_ARTIFACT_S3_BUCKET`

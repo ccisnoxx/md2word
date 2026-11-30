@@ -3,7 +3,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  既有正文与工具入口/参数声明的局部静态对照；仅追加元数据，原扫描和制品结论未重新执行验证。原文及输入身份见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：既有正文与工具入口/参数声明的局部静态对照；仅追加元数据，原扫描和制品结论未重新执行验证。原文及输入身份见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D44-01 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # 仓库卫生检查
@@ -23,7 +24,7 @@ python3 scripts/ops/check_repository_hygiene.py --files docs/dev/new-note.md scr
 - `--staged` 通过 NUL 分隔的 Git 接口读取本次新增、修改和重命名目的路径的完整 index blob；适用于初始提交和部分暂存。删除没有待提交内容，无需读取。它不 stash、不暂存文件，也不改写 index 或工作树。
 - `--tracked` 读取当前跟踪工作树；与暂存扫描的输入不同。工作树缺失或读取失败会报错，不自动搜索 ignored 或其他未跟踪私有配置。
 - `--files` 只读取显式指定的仓库相对路径，供尚未暂存的任务新增候选使用；不会自动扩展到整个工作区。
-- 退出码 `0` 表示所检查范围无规则命中，`1` 表示违规，`2` 表示输入或 Git 读取失败。成功读取的空集合合法。
+- 退出码 `0` 表示所检查范围无规则命中，`1` 表示规则命中或工作树单文件读取失败（`worktree-read-failed`），`2` 表示参数、输入路径或 Git `ScanError` 类失败。成功读取的空集合合法；读取失败不能当作通过。
 
 文件名以 `.tmp` 结尾时拒绝提交，大小写不敏感。文本规则拒绝 `/Users/`、`/home/` 和 Windows `Users` 下的真实个人用户目录绝对路径（包括常见 JSON 转义），并允许明确变量或语义占位符。现有服务器部署使用的 `/root/` 不包含开发者用户名，不在该个人路径规则内。私网地址规则用 `ipaddress.IPv4Address` 验证候选，只识别 RFC1918 IPv4；标准回环和绑定地址可用于已有开发场景。不声称覆盖内部域名、公网拓扑或全部 IPv6。
 
@@ -79,11 +80,10 @@ test -x .githooks/pre-commit
 
 ## 精确例外与历史证据
 
-私网部署例外由 `check_repository_hygiene.py` 的 `PRIVATE_IP_EXCEPTIONS` 唯一维护，以**精确路径 + private-ip 规则 + 整行 UTF-8 SHA-256 + 中文理由**绑定。当前是三份文件中的五个不同内容行：
+私网部署例外由 `check_repository_hygiene.py` 的 `PRIVATE_IP_EXCEPTIONS` 唯一维护，以**精确路径 + private-ip 规则 + 整行 UTF-8 SHA-256 + 中文理由**绑定。当前是两份文件中的四个不同内容行：
 
 | 路径 | 理由 |
 |---|---|
-| `.trellis/tasks/11-06-list-loading-performance/production-switch-plan.md` | 记录既有生产监听与代理协议边界的一行 |
 | `deploy/nginx/md2word-api.962850.xyz.conf` | 既有 HTTP、HTTPS 私网监听的两行 |
 | `docs/deploy/hostdzire-dmit-md2word.md` | WireGuard 两端和现有转发拓扑的两行 |
 

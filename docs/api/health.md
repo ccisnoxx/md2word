@@ -15,7 +15,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D07-06、D07-07、D07-08、D07-09 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -216,7 +217,7 @@ Health API 当前有五条入口：
 | `template_docx_exists` | 默认 Word 模板是否可读 |
 | `layout_config_exists` | 页面布局 YAML 是否可读 |
 | `subscript_config_exists` | 术语上下标 YAML 是否可读 |
-| `translation_prompt_exists` | `resources/prompts/translation_en2zh.md` 是否存在 |
+| `translation_prompt_exists` | 所有受支持语言对的默认 Prompt 是否均存在；集合及路径由 `app/domains/translation/modes.py` 维护 |
 | `mineru_api_token_configured` | 当前有效配置是否包含 MinerU API token；运行时文件优先，文件不存在时读取 `MINERU_API_TOKEN` |
 | `mineru_config_source` | 当前账号与密钥绑定来源：`settings` 或 `runtime_config` |
 | `mineru_config_updated_at` | 配置中心最近更新时间；环境变量来源时为 `null` |
@@ -224,14 +225,14 @@ Health API 当前有五条入口：
 | `mineru_callback_url_configured` | 是否配置 `MINERU_CALLBACK_URL` |
 | `mineru_uid_configured` | 当前有效配置是否包含 MinerU UID；运行时文件优先，用于请求头和 callback checksum 验签 |
 | `public_deployment_mode` | 当前公开部署模式；公开域名部署应为 `single_tenant_public` |
-| `openai_api_key_configured` | 是否配置 `OPENAI_API_KEY` |
-| `openai_base_url_configured` | 是否显式配置 `OPENAI_BASE_URL` |
-| `openai_model` | 当前默认翻译模型名 |
-| `translation_provider_backend` | 当前翻译 provider backend；`en2zh` 线上可用时应为 `openai_compatible` |
+| `openai_api_key_configured` | 有效 AI Provider 配置是否包含 API key；不是凭据有效性测试 |
+| `openai_base_url_configured` | 有效 AI Provider 配置是否包含 base URL |
+| `openai_model` | 有效 AI Provider 配置的模型名 |
+| `translation_provider_backend` | 有效 AI Provider 配置的 backend；翻译可用条件要求 `openai_compatible` |
 | `translation_debug_archive_enabled` | 是否允许 admin 为 `en2zh_pdf_to_word` 保存短期全文调试归档 |
 | `default_translation_mode` | 当前默认转换模式 |
 | `translation_client_configured` | 翻译客户端是否具备最小配置 |
-| `translation_available` | 当前 `en2zh` 分支是否可用；需要 provider backend、OpenAI-compatible client 和翻译 prompt 同时可用 |
+| `translation_available` | 翻译配置是否具备可用条件；需要 provider backend、OpenAI-compatible client 和全部语言对默认 Prompt 同时可用；不代表运行验收 |
 | `translation_unavailable_reason` | 翻译不可用时的原因 |
 | `default_template_version` | MySQL resource mode 下当前默认 Template Version，形如 `{template_id}@{version}`；无默认值时为 `null` |
 | `default_term_rule_version` | MySQL resource mode 下当前默认 Term Rule Version，形如 `{set_id}@{version}`；无默认值时为 `null` |
@@ -253,17 +254,16 @@ Health API 当前有五条入口：
 - `template_docx_exists=false`
   - 说明默认模板缺失，`direct` 和 `en2zh` 都无法成功生成 DOCX。
 - `translation_available=false`
-  - 说明 `translation_mode=en2zh` 目前不可用，优先检查 `TRANSLATION_PROVIDER_BACKEND`、`OPENAI_API_KEY` 和翻译 prompt。
+  - 说明翻译配置当前不满足可用条件，优先检查[有效 AI Provider 配置](../../app/domains/translation/provider_config.py)（API：`/api/v1/ai-provider-config`）及各语言对默认 Prompt。
 - `translation_prompt_exists=false`
-  - 说明翻译 prompt 资源缺失，`en2zh` 会被预检拒绝。
+  - 说明至少一个受支持语言对的默认 Prompt 缺失；按 `app/domains/translation/modes.py` 的完整集合排查。
 - `mineru_api_token_configured=false`
   - 说明依赖 MinerU 的 `/api/v1/document-jobs` 异步解析不可用，创建任务会被预检拒绝或停留在等待恢复状态。
 - `mineru_config_error=mineru_config_invalid`
   - 说明共享运行时文件不可读取或格式非法。系统不会回退环境变量，应由管理员进入 `/settings/mineru` 覆盖修复。
-- `mineru_callback_url_missing`
-  - 说明已配置 MinerU token 但未配置异步回调 URL，document_jobs 可能停在 `running/parsing` 等待重投递或人工恢复。
+- MinerU callback 与主动轮询均为支持的模式；未配置 callback URL 本身不是告警或任务停滞依据。已知 batch 的 `running/parsing` 轮询任务由 Celery 延时续投；停滞时应结合 Worker、队列和任务事件排查。
 - `mineru_uid_missing`
-  - 说明已启用 MinerU callback，但实例缺少 `MINERU_UID`，无法按官方 `uid + seed + content` 规则验签。
+  - 说明已启用 MinerU callback，但有效账号绑定缺少 UID。通过 `/settings/mineru` 或 [MinerU Config API](mineru-config.md)检查；运行时绑定优先，损坏文件必须修复，不能用环境变量绕过。
 - `document_job_callback_replayable_messages>0`
   - 正式 callback 仍有 pending/running 消息；结合任务事件、Worker 状态和正式恢复流程排查。
 - `document_job_callback_failed_messages>0`

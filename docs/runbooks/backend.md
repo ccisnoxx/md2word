@@ -10,8 +10,9 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
   §2.3 单独按 ab03ba49 静态核对 Word 预览的配置、产物登记与读取、失败处置和下载授权；生产运行与 B1 回退仍待验证。
+  2026-11-22 仅静态核对并修正 D44-07、D44-08 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # 后端运行与线上验证说明
@@ -218,6 +219,7 @@ docs/api/openapi.json
 hostdzire 准生产/生产环境还应带运行时和 Golden Sample 预检：
 
 ```bash
+GOLDEN_SAMPLE_BASE_URL="http://127.0.0.1:${MD2WORD_API_BIND_PORT:-18000}" \
 GOLDEN_SAMPLE_USERNAME=admin \
 GOLDEN_SAMPLE_PASSWORD='<admin-password>' \
 .venv/bin/python scripts/ops/check_release.py \
@@ -272,7 +274,7 @@ curl -sS "http://127.0.0.1:8000/api/v1/document-jobs/{job_id}/download-url" \
 
 ## 3.1 翻译 Provider 批次诊断
 
-英译中 / 俄译中任务在 `ir_converting` 阶段会把 DocumentIR 文本拆成 provider batches。单任务诊断入口是内部工作台：
+新翻译任务在 `translating` 阶段安装并执行 provider batches；全部叶子成功后进入 `translation_validating` 做 fan-in、回填与最终 IR 认证，再进入渲染。旧 `ir_converting` 在途翻译任务仅保留恢复兼容。单任务诊断入口是内部工作台：
 
 ```text
 /jobs/{job_id} -> 诊断 -> Provider 批次
@@ -294,7 +296,7 @@ curl -sS "http://127.0.0.1:8000/api/v1/document-jobs/{job_id}/translation-batche
 | 正常成功 | 当前 leaf batches 均为 `succeeded`，任务 `status=succeeded`，结果文件存在。 | 可进入下载、QA 或验收复核。 |
 | 截断自动恢复 | 父 batch 为 `split`，`finish_reason=length` 或 `truncation_retry=true`，子 batches 后续 `succeeded`。 | 这是预期恢复路径；记录 job id、batch id 和 AI call log file id 数量即可。 |
 | 批次失败且重试耗尽 | batch 为 `failed`，`retryable=false`，`attempt_count=max_attempts`，`error_code/error_message` 有摘要。 | 使用任务级 `retry`，或把 job id、batch id、页范围、attempt、finish_reason 和 error 摘要交给开发排查。 |
-| 批次仍在执行 | batch 为 `pending` / `queued` / `running`，任务仍在 `ir_converting`。 | 等待 bounded polling；若 `updated_at` 长时间不变，再检查 worker、Celery queue 和 lease 过期恢复。 |
+| 批次仍在执行 | batch 为 `pending` / `queued` / `running`，新任务仍在 `translating`（旧 `ir_converting` 在途任务按恢复兼容处理）。 | 等待 bounded polling；若 `updated_at` 长时间不变，再检查 worker、Celery queue 和 lease 过期恢复。 |
 | 疑似 fan-in 卡住 | 当前 leaf batches 均已 `succeeded`，但任务没有推进到渲染/结果保存。 | 记录全部 leaf batch id、generation、job retry_count、最近事件和 trace_id，升级开发排查 finalizer。 |
 | 无 batch 记录 | 非翻译任务，或翻译任务尚未进入 provider batch 创建阶段。 | 先看任务 mode、stage、事件和 callback summary；不要把 direct PDF 任务视为异常。 |
 

@@ -3,7 +3,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文说明/空白模板用途与相应 runner 参数、样本清单的局部静态核对；未运行回归、填验收或签字。输入身份见 ../../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文说明/空白模板用途与相应 runner 参数、样本清单的局部静态核对；未运行回归、填验收或签字。输入身份见 ../../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D44-13 所列章节/导航；逐条原文、源码入口及修改见 ../../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # 电子元器件 PDF 样例
@@ -50,7 +51,7 @@ tests/fixtures/component_pdf_samples/
      --apply
    ```
 
-3. 只在 `app/conversion` 中修复转换行为。
+3. 按[组件回归治理](../../../docs/dev/component-pdf-regression-governance.md)定位 DocumentIR、renderer 或 `app/conversion` 共享规则的实际 owner，在单一正式核心修复，不另建 sandbox 转换路径。
 4. 运行电子元器件样例回归：
 
    ```bash

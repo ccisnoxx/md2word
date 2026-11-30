@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D43-01、D43-02 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -33,8 +34,8 @@ B05 第 3、4 步已删除旧 Jobs 服务、stage 调度/启动重放、独立 S
   - 汇总 v1 API 子路由
 - `routers/auth.py`、`routers/health.py`
   - API 组合层自有的 auth 和 health 入口
-- `schemas.py`
-  - auth/health 的 v1 请求和响应模型；业务 domain schema 不放在这里
+- `routers/auth_schemas.py`、`routers/health_schemas.py`
+  - auth/health 路由私有的 v1 请求和响应模型；业务 schema 仍归各 domain
 
 ### `app/domains/`
 
@@ -80,8 +81,7 @@ B05 第 3、4 步已删除旧 Jobs 服务、stage 调度/启动重放、独立 S
   - `.env` 和路径配置
 - `logging.py`
   - access / business / system 三类日志配置
-- `auth_models.py`、`document_ir_models.py`、`template_config_models.py`
-  - 跨 domain 或 conversion/rendering 边界共享的基础记录
+- 跨边界模型按责任模块维护：认证上下文在 `app/services/auth/models.py`，DocumentIR 在 `app/services/document_ir/models.py`，模板配置定义在 `app/domains/templates/layout_config_schema.py`（renderer 的 `template_config.py` 重导出）。
 
 ### `var/`
 

@@ -19,7 +19,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D08-08 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -88,7 +89,7 @@ verification_scope: >-
 - 所有请求必须携带当前 draft 的 `expected_snapshot_hash`；过期写入返回 `409 draft_snapshot_conflict`。
 - 新建 Prompt 默认复制指定 Prompt 正文，ID 由服务端生成，名称在单个 profile 内唯一。
 - 内置、当前启用或曾随任一 published/superseded/disabled profile 版本保存的 Prompt 不可删除。
-- Prompt 操作只修改草稿；只有发布并设默认后才影响后续新任务，既有 published 版本和历史任务不变。
+- Prompt 操作只修改草稿，不影响执行；发布后可显式绑定该版本用于新任务，设默认只改变未显式选择版本的新任务默认绑定。既有 published 版本和历史任务不变。
 - audit 只记录 profile/Prompt ID、正文 hash 和字符数，不记录 Markdown。
 
 ### `POST /api/v1/translation-profiles/{profile_id}/publish`

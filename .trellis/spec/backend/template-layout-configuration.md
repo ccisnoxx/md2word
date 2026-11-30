@@ -157,8 +157,8 @@
 
 - `tests.test_template_layout_config_schema`：真实 seed、严格 schema、只读/未知/非有限数值/颜色/边距/Logo 路径、旧字体字段归一化和显式空字符串。
 - `tests.test_fastapi_jobs_backend`：admin 权限、指定 draft 读取、dirty patch、409 CAS、结构化 422、seed 不变、旧 YAML GET 补齐和新 draft 显式持久化。
-- `tests.test_text_render_characterization`：正式三字体、旧单字体和显式空字符串的四槽位行为。
-- `tests.test_render_config_characterization`：legacy YAML loader 与语言 override 不改写显式新字体。
+- `tests.test_document_ir_word_renderer_layout`：正式三字体的正文/页眉/页脚 OOXML 四槽位，以及部分旧单字体继承；显式空字符串目前只定位到 helper 断言。三字体、旧单字体和显式空值的完整四槽位行为仍为要求，不能以 helper 覆盖冒充全部 DOCX 回归。
+- `tests.test_template_layout_config_schema`：legacy YAML 加载、旧字段补齐及显式空值保持。语言 override 不改写显式新字体仍为要求；本次未定位到直接专项回归，不能由术语加载测试或 schema 测试推断已覆盖。
 - `tests.test_document_ir_word_renderer_layout`：正文、页眉、页脚、装饰块和模板既有页码域的 OOXML 字体槽位。
 - 持久化测试：create-only 冲突、整数序列单调、DB 失败清理 staging/目标目录。
 - bundled seed 测试：锁定 v1 固定 SHA-256 和旧字段兼容读取；严格校验 v2 显式三类字体；用 fake-MySQL adapter 覆盖“已有 v1 默认不迁移”和“空库默认 v2”。

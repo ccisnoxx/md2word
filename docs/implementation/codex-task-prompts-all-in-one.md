@@ -3,12 +3,13 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文辅助/模板用途、原指令结构与Manifest定义的静态对照；仅追加治理字段和导语，未执行提示词、创建任务、修改状态或验收产品。原文字节、TR-406旧依赖差异及合并关系见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b4-preparation.md；45项实现证据沿用同目录manifest-reconciliation.md原范围。
+  此前治理记录：全文辅助/模板用途、原指令结构与Manifest定义的静态对照；仅追加治理字段和导语，未执行提示词、创建任务、修改状态或验收产品。原文字节、TR-406旧依赖差异及合并关系见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b4-preparation.md；45项实现证据沿用同目录manifest-reconciliation.md原范围。
+  2026-11-22 同步12份维护源的已举证导航修正；按 D27 归一化方法完整比较47个区块，保留既有 README 导航重定位和 TR-406 旧依赖边界。逐项映射及静态检查见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md；未执行提示词或产品验收。
 ---
 
 # md2word Codex 逐任务提示词（合并版）
 
-本页是独立提示词的合并阅读副本；嵌入的命令、目标、状态和“已接受”语句是待实际使用者确认的辅助内容，不代表本批授权或功能完成。原副本与链接保持，不向合并段再复制治理字段或执行状态；定义/AC 见 [原任务清单](codex-task-backlog.md)，状态及依赖门以 [Manifest](codex-task-manifest.yaml) 为准，独立入口见 [提示词索引](codex-prompts/README.md)。
+本页是独立提示词的合并阅读副本；嵌入的命令、目标、状态和“已接受”语句是待实际使用者确认的辅助内容，不代表本批授权或功能完成。原文范围与导航重定位规则保持，本次同步维护源已举证的源码导航修正，不向合并段再复制治理字段或执行状态；定义/AC 见 [原任务清单](codex-task-backlog.md)，状态及依赖门以 [Manifest](codex-task-manifest.yaml) 为准，独立入口见 [提示词索引](codex-prompts/README.md)。
 
 # md2word Codex 逐任务提示词
 
@@ -879,7 +880,7 @@ codex
 ## 重点调查代码区域
 
    - `app/domains/translation/modes.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/jobs.py`
    - `frontend/src/utils/format.ts`
    - `frontend/src/components/PdfUploadPanel.vue`
    - `frontend/src/**/document*`
@@ -1001,7 +1002,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 
 主要代码区域：
    - `app/domains/translation/modes.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/jobs.py`
    - `frontend/src/utils/format.ts`
    - `frontend/src/components/PdfUploadPanel.vue`
    - `frontend/src/**/document*`
@@ -1218,8 +1219,8 @@ codex
    - `app/domains/document_jobs/models.py`
    - `app/domains/document_jobs/workflow.py`
    - `app/domains/document_jobs/execution.py`
-   - `app/domains/document_jobs/service.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/use_cases/`
+   - `app/domains/document_jobs/schemas/`、`app/domains/document_jobs/views/jobs.py`
    - `frontend/src/**`
    - `tests/**`
    - `docs/api/**`
@@ -1340,8 +1341,8 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
    - `app/domains/document_jobs/models.py`
    - `app/domains/document_jobs/workflow.py`
    - `app/domains/document_jobs/execution.py`
-   - `app/domains/document_jobs/service.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/use_cases/`
+   - `app/domains/document_jobs/schemas/`、`app/domains/document_jobs/views/jobs.py`
    - `frontend/src/**`
    - `tests/**`
    - `docs/api/**`
@@ -1553,9 +1554,8 @@ codex
 
    - `app/domains/document_jobs/models.py`
    - `app/domains/document_jobs/repository.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/`、`app/domains/document_jobs/views/jobs.py`
    - `app/infrastructure/persistence/**`
-   - `app/infrastructure/mysql/**`
    - `tests/**`
    - `docs/api/**`
 
@@ -1676,9 +1676,8 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 主要代码区域：
    - `app/domains/document_jobs/models.py`
    - `app/domains/document_jobs/repository.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/`、`app/domains/document_jobs/views/jobs.py`
    - `app/infrastructure/persistence/**`
-   - `app/infrastructure/mysql/**`
    - `tests/**`
    - `docs/api/**`
 
@@ -1888,9 +1887,9 @@ codex
 
 ## 重点调查代码区域
 
-   - `app/domains/document_jobs/service.py`
+   - `app/domains/document_jobs/use_cases/downloads.py`、`app/domains/document_jobs/use_cases/read_model.py`、`app/domains/document_jobs/publication.py`
    - `app/domains/document_jobs/router.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/jobs.py`、`app/domains/document_jobs/views/jobs.py`
    - `frontend/src/**`
    - `tests/**`
    - `docs/api/**`
@@ -2009,9 +2008,9 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 ## 本任务范围
 
 主要代码区域：
-   - `app/domains/document_jobs/service.py`
+   - `app/domains/document_jobs/use_cases/downloads.py`、`app/domains/document_jobs/use_cases/read_model.py`、`app/domains/document_jobs/publication.py`
    - `app/domains/document_jobs/router.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/jobs.py`、`app/domains/document_jobs/views/jobs.py`
    - `frontend/src/**`
    - `tests/**`
    - `docs/api/**`
@@ -6489,7 +6488,7 @@ codex
 
 ## 重点调查代码区域
 
-   - `app/services/renderer/evidence.py`
+   - `app/services/renderer/render_evidence.py`
    - `app/services/renderer/docx_quality.py`
    - `app/services/tables/**`
    - `app/domains/document_jobs/**`
@@ -6608,7 +6607,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 ## 本任务范围
 
 主要代码区域：
-   - `app/services/renderer/evidence.py`
+   - `app/services/renderer/render_evidence.py`
    - `app/services/renderer/docx_quality.py`
    - `app/services/tables/**`
    - `app/domains/document_jobs/**`
@@ -8787,7 +8786,7 @@ codex
 
    - `app/domains/document_jobs/execution.py`
    - `app/domains/document_jobs/models.py`
-   - `app/domains/document_jobs/service.py`
+   - `app/domains/document_jobs/use_cases/`、`app/domains/document_jobs/translation_execution/`
    - `app/domains/translation/**`
    - `frontend/src/**`
    - `tests/**`
@@ -8907,7 +8906,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 主要代码区域：
    - `app/domains/document_jobs/execution.py`
    - `app/domains/document_jobs/models.py`
-   - `app/domains/document_jobs/service.py`
+   - `app/domains/document_jobs/use_cases/`、`app/domains/document_jobs/translation_execution/`
    - `app/domains/translation/**`
    - `frontend/src/**`
    - `tests/**`
@@ -9445,7 +9444,7 @@ codex
 ## 重点调查代码区域
 
    - `app/services/renderer/layout_plan.py`
-   - `app/services/renderer/evidence.py`
+   - `app/services/renderer/render_plan.py`、`app/services/renderer/block_evidence.py`、`app/services/renderer/render_evidence.py`
    - `app/services/renderer/word_renderer.py`
    - `app/services/document_ir/models.py`
    - `tests/**`
@@ -9564,7 +9563,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 
 主要代码区域：
    - `app/services/renderer/layout_plan.py`
-   - `app/services/renderer/evidence.py`
+   - `app/services/renderer/render_plan.py`、`app/services/renderer/block_evidence.py`、`app/services/renderer/render_evidence.py`
    - `app/services/renderer/word_renderer.py`
    - `app/services/document_ir/models.py`
    - `tests/**`
@@ -10763,7 +10762,7 @@ codex
 
 ## 重点调查代码区域
 
-   - `app/services/renderer/evidence.py`
+   - `app/services/renderer/render_evidence.py`、`app/services/renderer/block_evidence.py`
    - `app/services/preview/**`
    - `app/domains/document_jobs/**`
    - `tests/**`
@@ -10881,7 +10880,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 ## 本任务范围
 
 主要代码区域：
-   - `app/services/renderer/evidence.py`
+   - `app/services/renderer/render_evidence.py`、`app/services/renderer/block_evidence.py`
    - `app/services/preview/**`
    - `app/domains/document_jobs/**`
    - `tests/**`
@@ -11757,8 +11756,8 @@ codex
 ## 重点调查代码区域
 
    - `app/domains/document_jobs/router.py`
-   - `app/domains/document_jobs/service.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/use_cases/quality_review.py`、`app/domains/document_jobs/use_cases/review_writer.py`
+   - `app/domains/document_jobs/schemas/quality_review.py`、`app/domains/document_jobs/views/quality_review.py`
    - `app/api/v1/router.py`
    - `tests/**`
    - `docs/api/**`
@@ -11878,8 +11877,8 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 
 主要代码区域：
    - `app/domains/document_jobs/router.py`
-   - `app/domains/document_jobs/service.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/use_cases/quality_review.py`、`app/domains/document_jobs/use_cases/review_writer.py`
+   - `app/domains/document_jobs/schemas/quality_review.py`、`app/domains/document_jobs/views/quality_review.py`
    - `app/api/v1/router.py`
    - `tests/**`
    - `docs/api/**`
@@ -12428,7 +12427,7 @@ codex
 
    - `frontend/src/**`
    - `app/domains/document_jobs/router.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/jobs.py`、`app/domains/document_jobs/views/jobs.py`
    - `tests/**`
 
 ## 规划必须覆盖的交付物
@@ -12547,7 +12546,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 主要代码区域：
    - `frontend/src/**`
    - `app/domains/document_jobs/router.py`
-   - `app/domains/document_jobs/schemas.py`
+   - `app/domains/document_jobs/schemas/jobs.py`、`app/domains/document_jobs/views/jobs.py`
    - `tests/**`
 
 必须交付：
@@ -13430,7 +13429,7 @@ codex
 
 ## 重点调查代码区域
 
-   - `frontend/tests/e2e/**`
+   - `frontend/tests/smoke/**`（收集配置：`frontend/playwright.config.ts`）
    - `tests/**`
    - `scripts/ops/check_release.py`
    - `docs/engineering/testing-acceptance-strategy.md`
@@ -13550,7 +13549,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
 ## 本任务范围
 
 主要代码区域：
-   - `frontend/tests/e2e/**`
+   - `frontend/tests/smoke/**`（收集配置：`frontend/playwright.config.ts`）
    - `tests/**`
    - `scripts/ops/check_release.py`
    - `docs/engineering/testing-acceptance-strategy.md`
@@ -14782,7 +14781,7 @@ codex
    - `docs/testing/**`
    - `docs/deploy/**`
    - `README.md`
-   - `app/openapi.json`
+   - `docs/api/openapi.json`
    - `scripts/ops/**`
    - `.trellis/**`
 
@@ -14905,7 +14904,7 @@ Trellis 状态：保持 `in_progress`，人工验收前不要 archive
    - `docs/testing/**`
    - `docs/deploy/**`
    - `README.md`
-   - `app/openapi.json`
+   - `docs/api/openapi.json`
    - `scripts/ops/**`
    - `.trellis/**`
 

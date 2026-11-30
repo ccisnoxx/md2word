@@ -383,6 +383,8 @@ def cli_name(self) -> str:
 
 ## Template File Registration (Trellis-specific)
 
+The template registration/sync instructions in this section apply only when explicitly maintaining the Trellis upstream source repository and both source/template paths exist. This user project has no `packages/cli/` template tree: maintain its local `.trellis/scripts/` and do not create an upstream mirror.
+
 When adding new files to `src/templates/trellis/scripts/`:
 
 **Single registration point**: `src/templates/trellis/index.ts`
@@ -405,10 +407,6 @@ grep -l "newFileName" src/templates/trellis/index.ts  # Should match
 
 ### Template Sync Convention
 
-`.trellis/scripts/` (dogfooded) and `packages/cli/src/templates/trellis/scripts/` (template) must stay identical. After editing `.trellis/scripts/`, always sync:
-
-```bash
-rsync -av --delete --exclude='__pycache__' .trellis/scripts/ packages/cli/src/templates/trellis/scripts/
-```
+In the upstream repository, keep dogfooded scripts and their distributed templates aligned using that repository's maintenance procedure.
 
 **Gotcha**: Running rsync with wrong source/destination paths can create nested garbage directories (e.g., `.trellis/scripts/packages/cli/...`). Always double-check paths before running.

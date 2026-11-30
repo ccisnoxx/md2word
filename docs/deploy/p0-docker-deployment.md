@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: d45e46e1233c3f173fa1d738cf75b3ef7a393eb9
 owner: null
 verification_scope: >-
-  仅静态核对该提交的 dev/prod Dockerfile 和 Compose 中依赖安装链、服务、镜像引用与平台声明；制品来源/工具版本、运行配置和线上验收未重新验证。 依据与内容身份：.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b1-implementation.md。
+  此前治理记录：仅静态核对该提交的 dev/prod Dockerfile 和 Compose 中依赖安装链、服务、镜像引用与平台声明；制品来源/工具版本、运行配置和线上验收未重新验证。 依据与内容身份：.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b1-implementation.md。
+  2026-11-22 仅静态核对并修正 D43-07、D43-08 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # P0 Docker 部署说明
@@ -200,9 +201,9 @@ docker compose --env-file .env -f docker/dev/docker-compose.yml up -d --no-build
 ## 已知边界
 
 - 当前 compose 是单机 P0 部署，不包含 HTTPS、反向代理、对象存储生命周期规则和外部密钥系统。
-- `AUTH_INTERNAL_USERS_FILE` 和 `AUTH_INTERNAL_USERS_JSON` 都为空时，`/api/v1/auth/login` 会返回 `auth_unconfigured`。
+- `AUTH_JWT_SECRET_KEY` 缺失或受管内部用户仓储为空时，`/api/v1/auth/login` 返回 `auth_unconfigured`。`AUTH_INTERNAL_USERS_FILE` / `AUTH_INTERNAL_USERS_JSON` 仅用于空仓储的首次导入；已有受管用户时，两者为空不妨碍登录。
 - `MINERU_API_TOKEN` 为空时，PDF 端到端解析不能完成。
 - 管理员首次通过 `/settings/mineru` 保存账号与密钥后，运行时文件成为完整绑定的权威来源；只修改 `.env` 不会覆盖它。回滚到旧代码前应确认 `.env` 中仍有匹配的 token 与 UID。
-- `MINERU_CALLBACK_URL` 为空时，MinerU 异步完成不会主动推回；document_jobs 可能停在 `running/parsing` 等待后续重投递或人工排查。
-- `MINERU_UID` 为空且 callback payload 也不带 `uid` 时，ready health 会把 `mineru_uid_missing` 标为 blocker。
+- `MINERU_CALLBACK_URL` 为空时走主动轮询；已知 batch 的 `running/parsing` 任务由 Celery 延时续投，URL 缺失本身不是停滞依据。停滞需结合 Worker、队列和任务事件排查。
+- ready health 在 MinerU 绑定可读、已配置 callback URL 且有效 UID 缺失时报告 `mineru_uid_missing`，不读取 callback payload。实际收到 callback 后才按 payload 顶层 UID、规范化 data UID、有效配置 UID 的顺序验签；见 [运行时配置合同](../../.trellis/spec/backend/runtime-configuration.md)。
 - 如改用 S3/OSS，需要把 `JOBS_ARTIFACT_STORAGE_BACKEND` 改为 `s3` 并补齐 bucket、endpoint、access key、secret 和下载模式。

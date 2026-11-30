@@ -19,7 +19,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D08-07 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # Translation Term Sets API
@@ -117,7 +118,7 @@ verification_scope: >-
 | `changes[].source_term` | 术语唯一键来源；`update` 不支持重命名，重命名需 `delete + add`。 |
 | `changes[].target_term` | `add` 必填；`update` 传入时覆盖，不传则保持原值。 |
 | `changes[].case_sensitive` | 可选大小写敏感开关。 |
-| `changes[].status` | 可选，`active` 或 `disabled`。 |
+| `changes[].status` | 可选，`editing`、`publishable`、`deprecated`、`active`、`disabled`；行级 `add` 默认 `publishable`，CSV 导入默认仍为 `active`。 |
 | `changes[].priority` | 可选优先级。 |
 | `changes[].domain` / `category` / `note` | 可选维护元数据。 |
 

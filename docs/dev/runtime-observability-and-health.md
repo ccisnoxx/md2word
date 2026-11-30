@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D44-06 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 日志分层
@@ -185,7 +186,7 @@ API 启动时仅调用 `DocumentJobRecoveryService.run_startup_recovery`；正�
 - `translation_provider_backend`
 - `translation_prompt_exists`
 - job 事件里的 `error_code`
-- job 事件里的 `translation_started/translation_completed/translation_failed`
+- job 的实际 `stage`、`stage_started` / `stage_succeeded` / `stage_failed` 及 `translation_batch_*` 事件；`translation_failed` 是错误码/原因，不是事件类型
 
 当前最常见的是 `TRANSLATION_PROVIDER_BACKEND` 未设为 `openai_compatible` 或 `OPENAI_API_KEY` 未配置。
 

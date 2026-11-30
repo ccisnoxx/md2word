@@ -22,7 +22,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D08-01、D08-02、D08-03 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -42,7 +43,7 @@ verification_scope: >-
 - `sync-files` 会把当前 live truth 回写到 seed 与 runtime YAML
 - conversion 仍然只消费 runtime YAML，不直接读取 seed
 - 每次 import 或增量写入成功后都会刷新 runtime YAML
-- 当 MySQL resource service 启用 Term Rule Set versioning 时，legacy 写接口会返回 `400`，调用方应改用 `/api/v1/term-rule-sets/{set_id}/draft/rules` 更新草稿并发布
+- MySQL 正式装配下，admin 的 global rule CRUD 通过规则版本及 Term Rule Set 发布流程同步 live/runtime 并切换默认；`import` / `sync-files` 仍属于被拒绝的 legacy 写入（`400`）。责任入口：`app/domains/term_rules/router.py`、`review_service.py`、`versioning_service.py`。
 
 ## API 参考
 
@@ -79,7 +80,7 @@ verification_scope: >-
   - `custom_markdown`
   - `notes`
 - 成功后会刷新 `var/config/runtime_subscripts_dictionary.yaml`。
-- MySQL versioned mode 下返回 `400`，避免绕过 Term Rule Set draft / publish。
+- MySQL 正式装配下经 global 管理分支保存规则版本并发布，不绕过版本治理；缺少正式 review service 时仍受 legacy 写入 guard 限制。
 
 ### `PATCH /api/v1/term-rules/{rule_id}`
 
@@ -87,14 +88,14 @@ verification_scope: >-
 - 认证：Bearer admin JWT；兼容 legacy `X-Admin-Token`
 - 请求体为上述字段的任意子集。
 - 若替换 `segments` 且未显式传 `custom_html/custom_markdown`，服务会按 segments 重新生成渲染内容。
-- MySQL versioned mode 下返回 `400`，避免绕过 Term Rule Set draft / publish。
+- MySQL 正式装配下经 global 管理分支保存规则版本并发布，不绕过版本治理；缺少正式 review service 时仍受 legacy 写入 guard 限制。
 
 ### `DELETE /api/v1/term-rules/{rule_id}`
 
 - 用途：删除单条规则。
 - 认证：Bearer admin JWT；兼容 legacy `X-Admin-Token`
 - 成功后会刷新 runtime YAML。
-- MySQL versioned mode 下返回 `400`，避免绕过 Term Rule Set draft / publish。
+- MySQL 正式装配下经 global 管理分支保存规则版本并发布，不绕过版本治理；缺少正式 review service 时仍受 legacy 写入 guard 限制。
 
 ### `GET /api/v1/term-rules/export`
 
@@ -194,7 +195,7 @@ verification_scope: >-
   - `scope=all`：admin-only，返回全部
   - `scope=pending_review`：admin-only，返回待审核队列
   - `scope=approved_unpublished`：admin-only，返回已 approve 但尚未随 Term Rule Set 发布的 proposals
-  - `status`：可选状态过滤，支持 `pending_review`、`approved`、`rejected`
+  - `status`：可选状态过滤，支持 `pending_review`、`approved`、`rejected`、`published`
 
 ### `GET /api/v1/term-rule-proposals/{proposal_id}`
 
@@ -264,7 +265,7 @@ verification_scope: >-
 |---|---|
 | `id` | proposal ID |
 | `intent` | `create` / `update` / `disable` |
-| `status` | `pending_review` / `approved` / `rejected` |
+| `status` | `pending_review` / `approved` / `rejected` / `published` |
 | `target_rule_id` | update/disable 目标规则 |
 | `target_rule_snapshot` | 提交时的目标规则快照 |
 | `merged_term_rule_set_id` | approve 后合入的规则集 |
@@ -335,6 +336,6 @@ verification_scope: >-
 ## 当前限制
 
 - 当前 import 面向 v2 manifest，不再把 legacy `subscript_rules` YAML 当作者真源。
-- `source_term` 在 live store 内保持全局唯一。
-- MySQL versioned mode 下，legacy 写接口只保留 file/sqlite 兼容用途；生产术语变更应走 [term-rule-sets.md](term-rule-sets.md)。
+- active 规则在同一 `(scope_type, scope_id)` 内按 `normalized_term`（strip/casefold）唯一；跨 scope 同名规则和 inactive 历史可共存。指定部门的 runtime 投影允许部门规则覆盖同键 global 规则。
+- MySQL 正式 global CRUD 经版本化发布；legacy `import` / `sync-files` 在 versioned mode 下仍返回 `400`。需要草稿编辑时使用 [Term Rule Sets](term-rule-sets.md)。
 - MySQL mode 会把当前 term rule seed/runtime 投影到 `term_rule_categories`、`term_rules`、`term_rule_segments` 明细表；发布版本仍以 Term Rule Set 版本流程为准。

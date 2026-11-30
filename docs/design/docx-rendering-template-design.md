@@ -7,7 +7,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  本批仅阅读全文、核对用途和原字段：目标渲染设计及已写入的 RND-502/503 合同；保留细节，Word/部署预览未验边界不能丢。 未重新认证全篇当前实现或运行验收。依据：.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b2-preparation.md；逐项证据见同目录 manifest-reconciliation.md。
+  此前治理记录：本批仅阅读全文、核对用途和原字段：目标渲染设计及已写入的 RND-502/503 合同；保留细节，Word/部署预览未验边界不能丢。 未重新认证全篇当前实现或运行验收。依据：.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b2-preparation.md；逐项证据见同目录 manifest-reconciliation.md。
+  2026-11-22 仅静态核对并修正 D28-01、D28-02 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # DOCX 原生渲染与模板设计
@@ -30,7 +31,8 @@ app/services/renderer/
 ├── image_evidence.py
 ├── semantic_text.py
 ├── template_config.py
-├── evidence.py
+├── render_evidence.py
+├── render_evidence_validation.py
 └── docx_quality.py
 ```
 
@@ -87,7 +89,7 @@ skip_margin_artifact
 2. 简单变量 → Word run + 上下标；
 3. 当前无法转换 → 原位置显示 `【公式降级，需复核】` 与逐字原式，生成 `formula_text_fallback` warning；本版本不新增图片引擎。
 
-大表沿用既有展开几何；`docx_rules/table_expansion.py` 仅拥有共享内容投影，保留源 HTML 和重复出现的源坐标，渲染与公式库存使用同一投影，避免大表独立丢失上下标。
+正式表格渲染与公式库存共用原生表格计划及 `app/services/renderer/content_contract.py` 的内容视图，保留源 HTML、合并 owner 和公式。旧展开产物继续按 `docx_rules/table_expansion.py` 的历史 occurrence 投影认证，不作为当前正式生成几何；详见 [TABLE-001](../../.trellis/spec/backend/word-generation-rules.md#table-001-原生可编辑表格与-span-保真)。
 
 共享入口为 `app/conversion/docx_rules/formula.py`。支持子集必须完整消费输入；纯数字强公式正常登记；显式 group 的脚本基底保持完整。合法简单 `\tag{7}` 保留编号、`x^2+3` 仅对 `2` 上标、`\text{A B}` 保留空格。未知命令、畸形语法、不支持结构、无法安全归一化分别记录稳定 reason。合法 semantic sub/sup 内的 b/i/换行保留；畸形 HTML 及不能保真的嵌套数学组合整体原文降级，不能静默丢掉脚本。原式和已识别数学片段不经过术语替换，公式不得被翻译、改值或因失败删除。
 

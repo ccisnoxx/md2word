@@ -101,7 +101,7 @@ Do not format user or request values directly into SQL strings.
 **1. 范围与触发。** 线上分类逐条文件/保护读取反复建连是已测瓶颈。仅异常列表的首次有效复核与分类采用请求级会话；参数校验、起始时钟和搜索归一化先完成，分类结束立即关闭，页内动作仍复用 `observed_result_view`。详情、诊断、下载和POST默认路径不加入会话。
 
 **2. 签名。** `DocumentFileReaderProtocol` 只提供 `get_document_file(file_id) -> DocumentFileRecord | None` 与 `is_document_file_protected(file_id) -> bool`；`DocumentFileRepositoryProtocol.read_session() -> AbstractContextManager[DocumentFileReaderProtocol]`。
-`MysqlPersistenceBackend.read_session()` 产出 `Callable[[], AbstractContextManager[Any]]` 作为逐操作连接上下文；`MysqlDocumentFileRepository(..., read_connect=None)` 的局部实例仅让上述两方法使用它。service的 `list_visible_jobs`、`_effective_job`、`build_incident_classification_view`、`_build_result_read_view`、`_get_completed_result_file`、`_ensure_file_not_expired` 接受可选关键词 `file_reader`，缺省仍用原仓储。
+`MysqlPersistenceBackend.read_session()` 产出 `Callable[[], AbstractContextManager[Any]]` 作为逐操作连接上下文；`MysqlDocumentFileRepository(..., read_connect=None)` 的局部实例仅让上述两方法使用它。请求级接线在 `app/domains/document_jobs/incidents.py`，读取责任链在 `use_cases/queries.py`、`read_model.py` 和 `access.py`；相关方法显式传递可选 `file_reader`，缺省仍用原仓储。
 
 **3. 合同。** MySQL第一次读取才建物理连接，零读取不建连；每次原操作独立提交/回滚，下一次取得新的事务观察，绝不把会话改成长RR快照。会话退出关闭连接，不自动重连、重试、缓存或跳过读取。局部仓储与显式reader不修改共享service/backend的连接模式。file/SQLite会话无状态，复用原仓储行为。没有新增HTTP字段、数据库列或环境配置；写方法及锁定读取继续使用原 `backend.connect()`。
 
@@ -196,7 +196,7 @@ with file_repository.read_session() as reader:
 
 ## CON-103 状态投影与回填
 
-`DocumentJob` 的 `quality_status`、`review_status`、`delivery_status`、`quality_summary` 由 payload 权威保存；SQLite/MySQL 的同名投影列必须与同一连接写入同步，file backend 复用既有 job lock。复核只允许通过 `update_document_job_review_if_current` 比较当前 generation 和 result ID；`backfill_document_job_state_if_missing` 只补缺键，保留旧 QA、时间戳和未知 raw 键。SQLite/MySQL schema maintenance 或显式迁移失败时不降级写入，fake MySQL 仅证明 SQL/回滚调用形状，真实 InnoDB 与部署文件系统仍是线上启用门。
+`DocumentJob` 的 `quality_status`、`review_status`、`delivery_status`、`quality_summary` 由 payload 权威保存；SQLite/MySQL 的投影列必须与同一连接写入同步：三个状态列同名，`quality_summary` 映射为 `quality_summary_json`（编码 owner 为 `delivery_state.document_job_state_columns`），file backend 复用既有 job lock。复核只允许通过 `update_document_job_review_if_current` 比较当前 generation 和 result ID；`backfill_document_job_state_if_missing` 只补缺键，保留旧 QA、时间戳和未知 raw 键。SQLite/MySQL schema maintenance 或显式迁移失败时不降级写入，fake MySQL 仅证明 SQL/回滚调用形状，真实 InnoDB 与部署文件系统仍是线上启用门。
 
 ## DocumentJob 列表查询下推
 

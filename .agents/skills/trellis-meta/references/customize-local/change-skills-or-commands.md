@@ -5,9 +5,10 @@ When the user wants to change AI entry points, auto-trigger rules, or explicit c
 Before editing, classify the skill you are about to touch:
 
 - **Bundled upstream skill** — `trellis-meta`, `trellis-spec-bootstrap`, `trellis-session-insight`, `trellis-channel`. Source of truth lives in the Trellis CLI repo under `packages/cli/src/templates/common/bundled-skills/<name>/`; auto-dispatched to every platform's skill root by `getBundledSkillTemplates()` on `trellis init` / `trellis update`. Local edits here are tracked by `.trellis/.template-hashes.json` and will be flagged on the next update.
-- **Project-local skill** — anything else under `.{platform}/skills/`. Owned by the user; not refreshed by `trellis update`.
+- **Managed workflow/command-as-skill** — single-file workflow skills and commands may also be generated and refreshed by Trellis, even when their names are outside the four bundled skills. Check the actual template map and tracking metadata.
+- **Project-local skill** — user-owned content outside the actual Trellis template map and managed tracking; not refreshed by `trellis update`.
 
-The remainder of this file uses "skill" for the local file; the override and conflict rules differ between the two cases.
+The remainder of this file uses "skill" for the local file; the override and conflict rules depend on actual ownership.
 
 ## Read These Files First
 
@@ -15,7 +16,7 @@ The remainder of this file uses "skill" for the local file; the override and con
 2. Target platform skill/command/prompt/workflow directory
 3. Related agent or hook files
 4. Whether project rules already exist in `.trellis/spec/`
-5. `.trellis/.template-hashes.json` — confirms whether the skill you are about to edit is upstream-owned (entry present) or project-local (entry absent)
+5. `.trellis/.template-hashes.json` together with the actual template map — a tracking entry identifies a managed file; an absent entry alone does not establish project-local ownership
 
 ## Which Entry Type To Choose
 
@@ -48,17 +49,15 @@ description: "Use when customizing this project's deployment workflow and releas
 
 Do not write vague descriptions such as "helpful project skill"; they can trigger incorrectly.
 
-### Bundled vs. Project-Local
+### Managed vs. Project-Local
 
-The same directory shape is used by two very different ownership models:
-
-| Aspect | Bundled (`trellis-meta`, `trellis-spec-bootstrap`, `trellis-session-insight`, `trellis-channel`) | Project-local |
+| Aspect | Trellis-managed | Project-local |
 | --- | --- | --- |
-| Source of truth | `packages/cli/src/templates/common/bundled-skills/<name>/` in Trellis CLI repo | Inside the user project itself |
-| Dispatch | Auto-dispatched to every platform skill root by `getBundledSkillTemplates()` (`packages/cli/src/templates/common/index.ts`) on `trellis init` / `trellis update` | Created by the user (or another skill) and never moved |
-| Hash tracking | Every file recorded in `.trellis/.template-hashes.json`; conflict prompt on update | Not tracked |
-| Editing locally | Allowed but will be marked "modified by user" on next update | Free editing |
-| The right way to customize | Add a *new* project-local skill with a *different* name that supplements (or supersedes) the bundled one | Edit the file directly |
+| Source of truth | Bundled skill template, workflow-skill template, or command-as-skill template in the Trellis CLI repo | User-owned source inside the project |
+| Distribution | Refreshed by the applicable platform configurator on `trellis init` / `trellis update`; the four bundled directories use `getBundledSkillTemplates()` | Created and maintained by the user |
+| Identification | Check the actual template map and `.trellis/.template-hashes.json`, not only the skill name | Outside both the actual template map and managed tracking |
+| Editing locally | Local divergence may require a keep/overwrite choice during update | Edit directly within authorization |
+| Project-specific behavior | Prefer a separately named project-local skill or project Spec | Maintain the owned file |
 
 If the goal is "make my project's AI behave differently when discussing release notes," the answer is almost always a project-local skill, not surgery on `trellis-meta/`.
 

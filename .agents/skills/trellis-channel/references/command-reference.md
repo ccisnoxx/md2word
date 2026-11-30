@@ -199,10 +199,11 @@ trellis channel interrupt <name> [text]
 ```
 
 Behavior:
-- Appends an `interrupt` event with `reason: "user"` and a replacement
-  instruction body; supervisor performs provider-level interrupt where
-  supported (Claude `/interrupt`, Codex turn cancel).
-- Prints the appended event JSON on stdout.
+- Appends an `interrupt_requested` event with `reason: "user"` and a replacement
+  instruction body. The supervisor subsequently attempts provider-level interrupt
+  where supported (Claude `/interrupt`, Codex turn cancel); the request is not a
+  successful-interruption result.
+- Prints the appended request event JSON on stdout.
 
 ---
 
@@ -426,8 +427,8 @@ trellis channel title clear <name>
 ```
 
 Behavior:
-- Appends a `title` event projecting a stable display title onto the
-  channel. Output: event JSON.
+- Appends a channel metadata event with `kind: "channel"` and `action: "title"`,
+  projecting a stable display title onto the channel. Output: event JSON.
 
 ---
 

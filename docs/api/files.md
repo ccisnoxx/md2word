@@ -24,7 +24,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D07-05 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -53,7 +54,7 @@ Admin 文件库搜索只返回 `document_files` 安全摘要，用于定位文�
 | `size_bytes` | 是 | 文件大小。 |
 | `file_type` | 否 | 当前默认 `source_pdf`。 |
 | `checksum_sha256` | 否 | `sha256:<hex>`。 |
-| `job_id` | 否 | 可选关联任务。 |
+| `job_id` | 否 | 仅为兼容保留，不支持预绑定任务；推荐省略。其他前置检查通过后，非空白值返回 `400 invalid_request`。上传完成后通过 Document Jobs 创建任务。 |
 | `quota_override_reason` | 否 | Admin-only quota override 原因；仅在 ready policy 触发 block 时生效。 |
 | `quota_override_confirmation` | 否 | Admin-only quota override 确认短语，必须为 `OVERRIDE FILE QUOTA POLICY`。 |
 

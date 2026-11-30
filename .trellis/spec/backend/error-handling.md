@@ -64,19 +64,19 @@ When introducing a new stable API error code, add it to the `ApiErrorCode` liter
 
 ## HTTPException And Existing Helpers
 
-Current dominant convention for new application code is `ApiError`, but `HTTPException` still exists in the codebase:
+新应用层行为使用 `ApplicationError`；`ApiError` 与 `HTTPException` 仅用于 HTTP 边界，现有路由仍有直接 `HTTPException`：
 
 - `app/api/errors.py` wraps `HTTPException` into the unified error shape.
 - `not_found_http_exception()` 和 `bad_request_http_exception()` 将底层异常映射为 HTTP 错误。
 - Some existing routers, such as parts of `app/domains/term_rules/proposals_router.py` and `app/domains/config_workbench/router.py`, still raise `HTTPException` directly.
 
-当前未建立此约定：the repository has not fully eliminated direct `HTTPException`. Prefer `ApiError` for new domain/service behavior and use direct `HTTPException` only when matching an existing local router helper or FastAPI boundary pattern.
+新增 domain/service 行为使用 `ApplicationError`，由中央类别映射选择 HTTP 状态；仅在现有路由 helper 或 FastAPI 边界模式中使用 `ApiError` / `HTTPException`。
 
 ## 正式任务与资源快照错误
 
 正式任务状态规则由 `document_jobs` 领域维护，API 使用 `ApiError` 统一错误合同。旧 workflow/conversion 专属异常和 HTTP 映射已删除。
 
-`JobResourceSnapshotError` 仍由正式任务资源绑定使用，按自身状态码映射为 `resource_snapshot_error`；不能随旧 Jobs 实现删除。
+`JobResourceSnapshotError` 仍由正式任务资源绑定使用，只携带语义 `category` 与具体 `code`，HTTP 状态由中央类别映射决定。正式用例转为 `ApplicationError` 并保留具体 code；未经转换直接到 API 时才以 `resource_snapshot_error` 输出。不能随旧 Jobs 实现删除。
 
 ## MinerU 结果下载边界
 
@@ -87,7 +87,7 @@ Current dominant convention for new application code is `ApiError`, but `HTTPExc
 ### 2. 签名与 owner
 
 - 唯一策略：`app/clients/mineru_result_url.py::validate_mineru_result_url(full_zip_url: str, allowed_hosts: Sequence[str]) -> None`，非法时抛安全 `ValueError`。
-- `MinerUClient(*, api_token, result_host_allowlist, model_version="vlm", user_token="")`：结果名单为必传参数，由正式 `DocumentJobExecutionService` 持有的 `MinerUExecution` 默认客户端工厂（`_build_mineru_client`）从 `Settings.allowed_mineru_result_hosts` 注入。
+- `MinerUClient(*, api_token, result_host_allowlist, model_version="vlm", user_token="")`：结果名单为必传参数，由正式 `DocumentJobExecutionService` 持有的 `MinerUExecution` 默认客户端工厂（`build_mineru_client`）从 `Settings.allowed_mineru_result_hosts` 注入。
 - `download_result_zip(result_url: str, output_path: Path) -> Path`：先检查初始 URL，再由下载专用 Session 在公开 `send` 边界检查每个实际请求。
 
 ### 3. 合同
@@ -238,7 +238,14 @@ provider.translate(request)
 #### Correct
 
 ```python
-for batch_items in self._split_provider_batches(all_document_items):
+targets, items, batches = self.build_translation_plan(
+    document_ir, max_pages_per_batch=max_pages_per_batch,
+    max_chars_per_batch=self.max_chars_per_request,
+    batch_id_prefix="document_ir_provider_request",
+)
+items_by_id = {item.id: item for item in items}
+for batch in batches:
+    batch_items = [items_by_id[item_id] for item_id in batch.item_ids]
     prepared = self.build_provider_request(..., items=batch_items)
     result = provider.translate(prepared.request)
     validated = self.validator.validate(prepared.source_items, prepared.encoded_batch, result)

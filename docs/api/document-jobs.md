@@ -8,7 +8,7 @@ source_files:
   - app/domains/document_jobs/router.py
   - app/domains/document_jobs/schemas/jobs.py
   - app/domains/document_jobs/models.py
-  - app/domains/document_jobs/service.py
+  - app/domains/document_jobs/use_cases/__init__.py
   - app/domains/document_jobs/execution.py
 summary: Document Jobs API 提供 P0 PDF -> Word 任务创建、查询、事件、重试、clone、取消、归档、删除和下载入口。
 tags: [document-jobs, api, pdf, word]
@@ -17,7 +17,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D07-03、D07-04 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 ## 概述
@@ -461,7 +462,7 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 
 - 用途：Admin-only 预览删除任务会影响哪些文件。
 - 行为：只读，不修改任务、文件、事件或审计。
-- 限制：仅 `admin` 可调用，且仅 `succeeded` / `failed` / `canceled` 终态任务允许删除；`pending` / `queued` / `running` 返回 `409 conflict`。Operator 返回 `403 forbidden`，前端应隐藏任务级删除入口。
+- 限制：仅 `admin` 可调用，且仅 `succeeded` / `failed` / `canceled` 终态任务允许删除；`pending` / `queued` / `running` 返回 `409 conflict`。Operator 返回 `403 role_forbidden`，前端应隐藏任务级删除入口。
 - 响应：
   - `confirmation_phrase`：兼容旧前端的确认短语，例如 `DELETE docjob_xxx`；当前 admin UI 不再要求输入该短语。
   - `preview_hash`：执行删除时必须提交，任务或文件状态变化后会失效。

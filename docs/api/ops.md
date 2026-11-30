@@ -3,7 +3,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途与当前 v1 挂载/声明入口的局部静态核对；未逐字段认证 schema、权限、副作用或真实请求。工作区内容身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D07-13 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # Ops APIs
@@ -56,7 +57,8 @@ Capabilities:
 Default behavior:
 
 - Every real external/destructive capability is disabled or blocked by default.
-- Alert delivery, provider cancellation, S3 deletion, and scheduler execution remain blocked even if their enable flag is set because the real adapters or execution loops are not implemented yet.
+- Alert delivery has an implemented fixed Slack pilot adapter, but remains subject to the enable flag, fixed target, and active-alert gates. The B05 restriction below still prevents real sending with the retired alert code.
+- Provider cancellation, S3 deletion, and scheduler execution remain blocked even if their enable flag is set because their real adapters or execution loops are not implemented yet.
 - S3 deletion additionally reports the LocalStack/fake parity contract version and remains blocked until a future real adapter is implemented and verified.
 - Provider cancellation is also blocked because current verified public MinerU docs do not expose a provider-side cancellation endpoint or cancellation result semantics.
 - Quota enforcement can become `ready` only when `FILES_QUOTA_POLICY_ENABLED=true`, `FILES_QUOTA_POLICY_DRY_RUN=false`, `FILES_QUOTA_POLICY_KILL_SWITCH=false`, quota bytes are configured, and thresholds are valid.

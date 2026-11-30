@@ -83,7 +83,7 @@ CON-102路径A已获规划审核，候选按first-valid-receipt实现；实际�
 
 ### 8.1 范围与触发
 
-修改 DocumentJobStage、执行/批次推进、失败定位、取消/恢复、事件或前端阶段消费者时适用。模型 owner 为 `document_jobs/models.py`，推进和事件 owner 为 `execution.py`；批次状态与主任务 stage 是不同合同。不得为拆阶段重写 Renderer/Provider 算法或提前增加质量/复核/交付状态。
+修改 DocumentJobStage、执行/批次推进、失败定位、取消/恢复、事件或前端阶段消费者时适用。模型 owner 为 `document_jobs/models.py`，推进和事件 owner 为 `execution_support.py::DocumentJobLifecycle`，`execution.py` 负责宿主编排并向协作者传递同一生命周期实例；批次状态与主任务 stage 是不同合同。不得为拆阶段重写 Renderer/Provider 算法或提前增加质量/复核/交付状态。
 
 ### 8.2 接口与存储
 

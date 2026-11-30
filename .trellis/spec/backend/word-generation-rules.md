@@ -110,7 +110,7 @@ characterization tests 证明正式链路已实现某条规则。正式 renderer
 
 - 状态：`enforced-tested`
 - 输入信号：v2 `content` 节点、inline equation、显式 `list_items`、以列表标记起始的多行文本、目录点线和碎片化脚注。
-- 正式 owner：`app/conversion/docx_rules/mineru_content.py::join_text_fragments`、`::split_multiline_list_items`、`::split_toc_like_lines`、`::merge_footnote_fragments`；`app/services/document_ir/mineru_converter.py::_list_items`、`::_rich_text_nodes`。
+- 正式 owner：`app/conversion/docx_rules/mineru_content.py` 的共享正文/列表选择器、消费者及 `join_text_fragments`、`split_multiline_list_items`、`split_toc_like_lines`、`merge_footnote_fragments`；`app/services/document_ir/mineru_converter.py` 负责接线。
 - 预期输出：保留 inline equation 数学边界；多行列表拆成独立 item，未标记续行仍保留在同一 item；目录样式文本仅在足够高比例点线项时拆分；脚注按明确连续信号合并。`paragraph` 且 `role=body` 的正文按权威 text/runs 保留显式换行和连续空行，仍保持 paragraph 类型；数学源串内部的空白与 CRLF 原样保留，普通文本行尾 CRLF 归一为 LF。
 - 页级脚注：MinerU v2 `page_footnote.content.page_footnote_content` 使用正文 runs 的校验与解析，按原页位置作为 body paragraph 一次写入。源类型、源指针、页号及 bbox 保留。空 runs、错误容器、非法 typed run 及无法消费的语义旁支仍失败关闭。页级脚注与页脚或表注分别消费。回归见 `tests.test_mineru_artifact_validator` 的页级脚注用例。
 - 正文行结构 owner：`mineru_converter._text_for_block` 只对上述正文调用 `_raw_text(..., preserve_line_breaks=True)`；共享 `mineru_content.clean_text`、`clean_markdown_document`、`mineru_raw_text_preserving_lines` 的保留参数默认关闭，标题、页眉页脚、题注与表注不因此改变清洗语义。Word writer 的 `_apply_document_settings` 在正文存在显式换行时，为新件设置 `w:compat/w:doNotExpandShiftReturn=true`，使两端对齐段落的手动换行行不被拉满词距；保留其他兼容节点和原模板字节，不修改 normal alignment。该行为依据 [OOXML 官方定义](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.donotexpandshiftreturn?view=openxml-3.0.1)，仍需以真客户端验证显示。
@@ -139,7 +139,7 @@ characterization tests 证明正式链路已实现某条规则。正式 renderer
 
 - 状态：`enforced-tested`（本地验证，不代表线上任务已重试或部署验收）。
 - 输入信号：MinerU 跨栏或跨页合并后，content list 的正文为空；同文档布局的原节点有 `lines_deleted=true`、`lines=[]`，`preproc_blocks` 仍保有原文。
-- 正式 owner：`layout_signals.py::find_merged_paragraphs(content_list_path, *, policy)` 只读取选中 content list 同目录、同文档且唯一的 layout/middle；`artifact_validator.py::MinerUArtifactValidator.validate(..., merged_paragraphs=...)` 核对实际消费正文；converter 只负责接线。
+- 正式 owner：`layout_signals.py::read_same_document_layout(content_list_path, *, policy)` 负责读取选中 content list 同目录、同文档且唯一的 layout/middle，`find_merged_paragraphs(payload)` 负责纯证明计算；`artifact_validator.py::MinerUArtifactValidator.validate(..., merged_paragraphs=...)` 核对实际消费正文；converter 只负责接线。
 - 预期输出：按物理页、`index`、bbox 绑定合并前后节点，按 MinerU v3 的逐坐标截断规则把 PDF point 映射到 0..1000；原始 spans 的类型、文字、bbox 必须完整出现在同页或上一页的相邻接收正文中。接收段落经共享正文选择器投影后，除空白外必须与选中 content list 的完整接收正文一致，顺序及重复次数不可减少。源、目标身份在布局和 content list 中均须唯一。
 - 报告合同：保留空源节点、原始 locator 和 raw/effective/IR 清单计数，不重新插入已合并正文；仅记录 `mineru_merged_paragraph_empty` warning、固定 `reason=merged_paragraph_residue`，validator 为 `mineru-artifact-validator/v4`。原文只在内存对账，不进入事件或安全报告。
 - 基础质量消费：`document_jobs/base_quality.py::derive_base_quality` 明确接受 v3 与 v4 报告，两版沿用相同库存、完整性和风险分级合同；页级降级的 blocker 与合并正文的 warning 均须计入，不将已知 v4 当作证据缺失，也不自动接受未来未知版本。
@@ -214,7 +214,7 @@ characterization tests 证明正式链路已实现某条规则。正式 renderer
 - 状态：`implemented-gap`
 - 输入信号：模板 page setup（纸张宽高、边距、装订线）和 DocumentIR page 宽高方向。
 - 正式 owner：`app/services/renderer/page_layout_renderer.py::_apply_page_setup`、`::_apply_page_setup_to_section`、`::_configure_layout_page_section`；源页方向判定为 `app/services/renderer/layout_plan.py::_page_is_landscape`。
-- 预期输出：显式 layout config 决定 Word 的绝对纸张尺寸和边距；源页只决定 portrait/landscape。宽表本身不改变方向，源页宽大于高时才使用横向节。
+- 预期输出：显式 layout config 决定 Word 的绝对纸张尺寸和边距；源页只决定 portrait/landscape。宽表本身不改变方向；优先消费源页 `metadata.orientation`，未声明时才比较宽高。归一化 `1000×1000` 页的方向仍由物理页事实提供，见 IR-002。
 - 冲突/例外：v2 没有显式 page size 时当前使用 A4，可能覆盖 DOCX 模板自身的非 A4 尺寸；这是未裁决缺口。方向变化按 PAGE-002 分节。
 - 禁止：用 MinerU/PDF 物理数值直接重写 Word 纸张；见到宽表就横向；忽略显式源页方向。
 - 自动验证：`tests.test_document_ir_word_renderer_layout.DocumentIRWordRendererLayoutTests.test_render_to_bytes_uses_configured_page_size_and_header_bold_flag`、`.test_render_to_bytes_preserves_portrait_section_for_wide_table_page`、`.test_render_to_bytes_keeps_source_landscape_page_landscape`。
@@ -368,7 +368,7 @@ characterization tests 证明正式链路已实现某条规则。正式 renderer
 
 - 状态：`enforced-tested`
 - 输入信号：IR list block 或普通 paragraph 中可靠的 bullet marker；item level 和换行由 INPUT-004 产生。
-- 正式 owner：`app/services/renderer/text_renderer.py::_fill_list_paragraph`、`::_fill_auto_list_or_paragraph`；`app/services/renderer/list_numbering.py::_apply_bullet_numbering`；`app/conversion/docx_rules/text_semantics.py::normalize_list_item`。
+- 正式 owner：`app/services/renderer/render_plan.py::select_text_policy` 决定文本策略，`text_renderer.py::_fill_planned_text` / `_fill_list_paragraph` 执行计划；`list_numbering.py::_apply_bullet_numbering` 写原生编号，`app/conversion/docx_rules/text_semantics.py::normalize_list_item` 提供共享语义。
 - 预期输出：列表项使用 Word `numPr`/bullet numbering，不保留手写 marker；同一 item 的续行内容不丢失。
 - 冲突/例外：负数、负温度和普通破折号句不判为列表；v2 explicit list 优先于文本推断。
 - 禁止：用“• ”等字符模拟列表；全局拆分所有换行；为满足 analyzer 删除可见 marker 却不写 numbering。
@@ -416,7 +416,7 @@ characterization tests 证明正式链路已实现某条规则。正式 renderer
 
 - 状态：`enforced-tested`
 - 输入信号：table captions、condition/context-like annotation、table HTML 和 footnotes。
-- 正式 owner：`app/services/document_ir/table_annotations.py::split_table_annotation_texts`、`::is_table_context_annotation`；`app/services/renderer/table_renderer.py::_render_table_captions`、`::_render_table_notes`。
+- 正式 owner：`app/services/document_ir/table_annotations.py::is_table_context_annotation` 与 `mineru_converter.py` 的来源项消费负责分类接线；原生计划由 `app/services/renderer/native_table_renderer.py` 写注释，兼容路径保留 `table_renderer.py::_render_table_captions` / `_render_table_notes`。
 - 预期输出：真表题在表格前，条件/测试环境文字降为普通 context paragraph 并在表格前，表注在表格后；context 不生成 SEQ 题注。
 - `annotations-v1` 译后 IR 依据源字段和下标保留注释归属。独立注释即使译文相同也各自输出。续表注释需要已验证的源代表且译后仍满足续表兼容条件。已确认的 `text` 题注别名沿同一题注显示。原范围继续按其历史投影认证。
 - 冲突/例外：页顶表格组的分页挂在首个真实 caption/context；复合编号题注按 FIELD-002 处理。
@@ -709,7 +709,7 @@ characterization tests 证明正式链路已实现某条规则。正式 renderer
 - 状态：`enforced-tested`
 - 输入信号：有 source inventory 的 v2 source→IR 对账，及任意 DocumentIR→layout→DOCX 渲染结果。
 - 正式 owner：source→IR 由 `app/services/document_ir/integrity.py`；IR→layout/DOCX evidence 由 `app/services/renderer/render_evidence.py`（构建）与 `app/services/renderer/render_evidence_validation.py`（发布前完整性门）负责；发布边界由正式本地 adapter 和 `DocumentJobExecutionService` 负责。
-- 预期输出：evidence 同时记录 expected、actual、差值和稳定 `blocking_quality_flags`。可见 body block 必须且只能进入 layout 一次；每个可渲染 image/table 和 v2 显式 heading 必须分别对应一个 DOCX drawing/table/heading。确定性丢失失败关闭：source→IR 在线任务归类 `document_ir_failed`，IR→DOCX 归类 `render_failed`，本地不发布最终 DOCX。
+- 预期输出：evidence 同时记录 expected、actual、差值和稳定 `blocking_quality_flags`。可见 body block 必须且只能进入 layout 一次；每个可渲染 image 和 v2 显式 heading 必须分别对应 DOCX drawing/heading；表格按实际 RenderPlan 的逻辑表输出单元对账，逐源片段仍须唯一消费并留证。原生逻辑表对应 Word table，非编辑占位对应 drawing，分别认证，不要求每个源 table block 各有独立 Word table。确定性丢失失败关闭：source→IR 在线任务归类 `document_ir_failed`，IR→DOCX 归类 `render_failed`，本地不发布最终 DOCX。
 - 冲突/例外：LaTeX residue、实际分页、栏平衡、清晰度和其他现有 `quality_flags` 仍是非阻断人工复核风险；旧 IR 无 inventory 时只跳过 source 对账，不能跳过 IR→layout/DOCX 对账。
 - 禁止：把全部 quality flags 升级为 fatal；先写入/上传最终 DOCX 再检查；吞掉完整性异常或返回伪成功。
 - 自动验证：`tests.test_document_ir_word_renderer_layout.DocumentIRWordRendererLayoutTests.test_renderer_evidence_blocks_missing_layout_drawing_and_table`；`tests.test_conversion_sandbox_dev_tools.LocalMinerUConversionCliTests.test_formal_adapter_does_not_publish_docx_when_renderer_integrity_blocks`；`tests.test_fastapi_jobs_backend.FastAPIJobsBackendTests.test_document_job_integrity_gates_fail_before_ir_or_word_publication`。
@@ -724,7 +724,7 @@ RND-502 补充：`formula_text_fallback` 是内容完整、可见、可审计的
 |---|---|---|---|
 | 同方向自然流 vs 章节/表格组起页 | FLOW-001 | FLOW-002 只对非首页页顶 heading、captioned table、table context 的真实段落设置 `pageBreakBefore` | SC2167 无 blank body pages；CM4112“工作原理”和独立表格组起页；整本文档页数变化须解释 |
 | 自然流 vs 长表跨页 | FLOW-001 | FLOW-003 的 `tblHeader`/`cantSplit` 与 Word 自然分页；不得恢复逐源页硬分页 | CM4112 第 3/4 页、SC2167 长表不挤压且无空白页 |
-| 源页方向 vs 宽表 | PAGE-001 | 源 page 宽高方向优先；宽表本身不触发横向 | OPA228 P7 portrait wide table；真实 landscape page |
+| 源页方向 vs 宽表 | PAGE-001 | 源 page 方向事实优先，未声明时才比较宽高；宽表本身不触发横向 | OPA228 P7 portrait wide table；真实 landscape page |
 | 普通原生双栏 vs 成对图片 | COL-002 | COL-003 对严格图片组使用无边框布局表格 | 左→右阅读顺序、多 annotation 不错配、SC2167 图片网格 |
 | 双栏 vs wide/局部单栏 | COL-001 | wide block 与真实单栏 gap 留在单栏 region；仅实际 band 进入双栏 | OPA228/CM4112 首页内容顺序与表格宽度 |
 | 模板绝对样式 vs 源版式 | STYLE-001 | 模板决定纸张/边距/字体；源 IR 决定内容语义、相对布局和方向 | 模板版本测试 + PAGE/COL/FLOW 共同回归 |
@@ -797,13 +797,13 @@ RND-502 补充：`formula_text_fallback` 是内容完整、可见、可审计的
 - `FormalMinerUConversionRequest.use_mineru_header_footer` 当前未被 `_render_document` 消费。
 - footer 仅启用页码、没有左右文字时，当前输出静态“第  页”而不是 `PAGE` field。
 - 无效/缺失 table HTML 且 `block.text` 与 caption 相同时，当前会重复输出题注。
-- 多套 MinerU 结果共存时，content list 与 layout JSON 没有绑定同一结果根目录；basename 重名图片也可能选中错误资产。
+- 多套 MinerU 结果共存时，content list 与 layout JSON 没有绑定同一结果根目录；资产路径则按 `mineru_package.resolve_asset_path` 精确绑定，多义时以 `ambiguous_asset_reference` 拒绝，不按 basename 择首。
 - heading-like paragraph 的样式推断不会获得显式 heading 的 `keep_with_next` 和页顶语义分页。
 - 双栏页的语义分页目标在栏重排前选取；目标位于右栏时，`pageBreakBefore` 可能出现在已渲染的左栏内容之后。
 - v2 无显式 page size 时会使用 A4，可能覆盖 DOCX 模板自身的非 A4 页面尺寸。
 - TOC 只保留一个原生字段并按合同抑制后续静态目录项，但尚无 Word/WPS 更新后目录内容的当前验证；SEQ 未使用 `\\r` 保留源编号，Word 更新字段后跳号/非 1 起始题注可能被重新编号；源 `page_number` block 仍只是普通页脚文本。
 - RND-502 已支持简单 tag 可见编号；复杂或不完整 tag 必须整式受控降级，不能静默消费编号。
-- 可选翻译当前不处理 captions 和 footnotes，可能产生正文已翻译而题注/表注仍为原文的混合输出。
+- 新翻译入口以 `annotations-v1` 处理 captions 与 footnotes；无 scope 的历史源件继续按旧范围读取，可能保留原文注释。范围和回填要求见[翻译完整性合同](./translation-integrity-validator.md)。
 - `build_docx_quality_flags()` 只记录结构风险；线上任务当前不会仅因这些 flags 自动失败。
 - 没有当前版本的整文档页数、空白页、实际落页、表格挤压、栏平衡和图片清晰度自动门禁；CM4112 最新 external 结果已证明局部测试不足。
 

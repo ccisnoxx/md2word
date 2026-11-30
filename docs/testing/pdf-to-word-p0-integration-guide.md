@@ -10,7 +10,8 @@ doc_status: active
 last_verified_commit: null
 owner: null
 verification_scope: >-
-  全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  此前治理记录：全文用途、原字段与现有入口/命令参数声明的局部静态核对；原历史结果和执行条件保留，未运行命令或重新验收。输入身份及旧说明差异见 ../../.trellis/tasks/archive/2026-11/11-10-documentation-evidence-governance/research/b3-preparation.md。
+  2026-11-22 仅静态核对并修正 D44-10 所列章节/导航；逐条原文、源码入口及修改见 ../../.trellis/tasks/11-22-documentation-code-alignment/research/changes.md。未运行应用、示例命令或产品验收，未改变任务状态；其余历史结论保留原范围。
 ---
 
 # PDF 到 Word P0 内部联调说明
@@ -131,6 +132,7 @@ curl -L "${DOWNLOAD_URL}" -o result.docx
 当前 P0 阻塞验收使用 `tests/fixtures/golden_samples/pdfs/` 下 4 个 OPA228 canonical 样本：`gs-003`、`gs-004`、`gs-006`、`gs-008`。这 4 个样本已覆盖当前 P0 的 datasheet 版式、表格、符号和列表主风险，不以扩展到 10-20 份作为通过条件；样本来源、reviewer 和最终签字由 admin 负责。先做预检：
 
 ```bash
+GOLDEN_SAMPLE_BASE_URL="$API_BASE_URL" \
 GOLDEN_SAMPLE_USERNAME=admin \
 GOLDEN_SAMPLE_PASSWORD='<password>' \
 .venv/bin/python scripts/ops/run_golden_sample_regression.py \
@@ -141,6 +143,7 @@ GOLDEN_SAMPLE_PASSWORD='<password>' \
 `--preflight` 会检查 4 个 PDF 是否齐全、Golden Sample 登录凭据是否配置、`/health/ready` 是否可访问，以及运行时是否满足 MySQL metadata + Celery worker + `p0_document_jobs_ready=true`。预检通过后再执行真实回归：
 
 ```bash
+GOLDEN_SAMPLE_BASE_URL="$API_BASE_URL" \
 GOLDEN_SAMPLE_USERNAME=admin \
 GOLDEN_SAMPLE_PASSWORD='<password>' \
 .venv/bin/python scripts/ops/run_golden_sample_regression.py

@@ -181,7 +181,7 @@ Never express binary certainty when evidence is incomplete. Use "most likely", "
    - If it's a code reuse issue → update `code-reuse-thinking-guide.md`
    - If it's domain-specific → update `backend/*.md` or `frontend/*.md`
 
-2. **Sync templates** - After updating `.trellis/spec/`, sync to `src/templates/markdown/spec/`
+2. **Template scope** — Update the project's `.trellis/spec/`. Sync upstream templates only in an explicitly authorized Trellis source-repository task where those template paths exist; do not create `src/templates/markdown/spec/` in a user project.
 
 3. **Commit the spec updates** - This is the primary output, not just the analysis text
 
