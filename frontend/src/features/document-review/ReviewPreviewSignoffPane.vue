@@ -36,7 +36,14 @@
             <span class="pager-text">
               第 {{ (currentPreviewPage?.page_index ?? 0) + 1 }} / {{ previewResponse?.page_count ?? previewPages.length }} 页
             </span>
-            <el-button size="small" :disabled="!canStepNextPage" @click="$emit('step-preview-page', 1)">下一页</el-button>
+            <el-button
+              size="small"
+              :loading="previewLoadingMore"
+              :disabled="!canStepNextPage"
+              @click="$emit('step-preview-page', 1)"
+            >
+              下一页
+            </el-button>
           </div>
 
           <div class="preview-canvas app-scrollbar-transient">
@@ -86,6 +93,9 @@
           <div v-if="pagesResponse.report" class="page-report-summary">
             <div class="report-tags">
               <el-tag size="small" effect="plain">页数：{{ pagesResponse.report.page_count }}</el-tag>
+              <el-tag v-if="hasMorePages" size="small" type="info" effect="plain">
+                已加载 {{ pagesResponse.items.length }} 页
+              </el-tag>
               <el-tag
                 size="small"
                 :type="pagesResponse.report.evaluation_state === 'complete' ? 'success' : 'warning'"
@@ -97,6 +107,11 @@
             <p v-if="pagesResponse.report.manual_checks.length" class="manual-checks-note">
               需人工核验：{{ pagesResponse.report.manual_checks.join("；") }}
             </p>
+            <div v-if="hasMorePages" class="degraded-actions">
+              <el-button size="small" :loading="pagesLoadingMore" @click="$emit('load-more-pages')">
+                加载更多页级指标
+              </el-button>
+            </div>
           </div>
 
           <div v-if="activePageMetrics" class="page-metric-card">
@@ -139,7 +154,20 @@
               </div>
             </div>
           </div>
-          <p v-else class="degraded-reason">当前预览页暂无对应页级指标明细。</p>
+          <div v-else class="preview-degraded">
+            <p class="degraded-reason">
+              {{
+                hasMorePages && currentPreviewPage
+                  ? `当前 Word 第 ${currentPreviewPage.page_index + 1} 页的页级指标尚未加载。`
+                  : "当前预览页暂无对应页级指标明细。"
+              }}
+            </p>
+            <div v-if="hasMorePages" class="degraded-actions">
+              <el-button size="small" :loading="pagesLoadingMore" @click="$emit('load-more-pages')">
+                加载更多页级指标
+              </el-button>
+            </div>
+          </div>
         </template>
       </div>
     </div>
@@ -226,7 +254,12 @@
 
         <div v-if="mustTickTableSemanticsToApprove" class="semantics-ack-box">
           <el-checkbox v-if="tableSemanticsReportSha256" v-model="reviewForm.acknowledgeTableSemantics">
-            确认已核对表格语义归属报告（发现 {{ tableSemanticsFindingsCount }} 处，摘要 <span class="mono">{{ shortHash(tableSemanticsReportSha256, 12) }}</span>）
+            <template v-if="tableSemanticsFindingsCount > 0">
+              确认已核对表格语义归属报告（发现 {{ tableSemanticsFindingsCount }} 处，摘要 <span class="mono">{{ shortHash(tableSemanticsReportSha256, 12) }}</span>）
+            </template>
+            <template v-else>
+              确认已核对表格语义归属报告（摘要 <span class="mono">{{ shortHash(tableSemanticsReportSha256, 12) }}</span>）
+            </template>
           </el-checkbox>
           <p v-else class="semantics-ack-missing">
             当前存在表格语义归属冲突，但未获取到表格报告摘要（report_sha256），暂不能直接批准，请先刷新核对。
@@ -293,8 +326,12 @@ const props = defineProps<{
   currentPreviewImageError: string;
   previewError: ApiClientError | null;
   previewZoom: number;
+  hasMorePreviewPages?: boolean;
+  previewLoadingMore?: boolean;
   pagesResponse: DocumentQualityPagesResponse | null;
   pagesError: ApiClientError | null;
+  hasMorePages?: boolean;
+  pagesLoadingMore?: boolean;
   currentReview: DocumentReviewResponse | null;
   reviewForm: DocumentReviewSession["reviewForm"];
   mustTickTableSemanticsToApprove: boolean;
@@ -312,6 +349,7 @@ defineEmits<{
   "update:previewZoom": [value: number];
   "set-preview-page": [pageIndex: number];
   "step-preview-page": [delta: 1 | -1];
+  "load-more-pages": [];
   "select-block": [blockId: string];
   "submit-review": [];
   "open-history": [];
@@ -336,7 +374,9 @@ const currentPreviewPosition = computed(() =>
 );
 const canStepPrevPage = computed(() => currentPreviewPosition.value > 0);
 const canStepNextPage = computed(
-  () => currentPreviewPosition.value >= 0 && currentPreviewPosition.value < props.previewPages.length - 1,
+  () =>
+    currentPreviewPosition.value >= 0
+    && (currentPreviewPosition.value < props.previewPages.length - 1 || Boolean(props.hasMorePreviewPages)),
 );
 
 const activePageMetrics = computed(() => {
@@ -344,8 +384,10 @@ const activePageMetrics = computed(() => {
   if (!items.length) {
     return null;
   }
-  const targetIndex = props.currentPreviewPage?.page_index ?? 0;
-  return items.find((item) => item.preview_page_index === targetIndex) ?? items[0] ?? null;
+  if (!props.currentPreviewPage) {
+    return items[0] ?? null;
+  }
+  return items.find((item) => item.preview_page_index === props.currentPreviewPage!.page_index) ?? null;
 });
 </script>
 

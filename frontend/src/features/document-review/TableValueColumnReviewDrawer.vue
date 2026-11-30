@@ -76,7 +76,14 @@
             <div class="stage-toolbar">
               <div>
                 <strong>原始表格参考截图</strong>
-                <span class="mono stage-sub">{{ activeFragment.fragmentId }} · 源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页</span>
+                <span class="mono stage-sub">
+                  {{ activeFragment.fragmentId }}
+                  <template v-if="activeFragment.jsonPointer"> · {{ activeFragment.jsonPointer }}</template>
+                  · 源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页
+                </span>
+                <el-tag v-if="activeFragment.provenanceBound" size="small" type="success" effect="plain" class="stage-sub">
+                  已自动绑定当前报告
+                </el-tag>
               </div>
               <div class="stage-zoom-controls">
                 <el-button size="small" @click="adjustZoom(-25)">-</el-button>
@@ -146,15 +153,15 @@
                 <div class="correction-grid">
                   <label class="grid-field">
                     <span>源格序号 (source_cell_index)</span>
-                    <el-input-number v-model="item.sourceCellIndex" :min="0" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.sourceCellIndex" :min="0" :step="1" size="small" controls-position="right" :disabled="item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>原起始列 (含)</span>
-                    <el-input-number v-model="item.rangeStart" :min="0" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.rangeStart" :min="0" :step="1" size="small" controls-position="right" :disabled="item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>原结束列 (不含)</span>
-                    <el-input-number v-model="item.rangeEnd" :min="1" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.rangeEnd" :min="1" :step="1" size="small" controls-position="right" :disabled="item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>核定目标列 (target_column)</span>
@@ -168,7 +175,7 @@
                   </label>
                   <label class="grid-field grid-field--wide">
                     <span>单元格内容摘要 (content_sha256，64 位 hex)</span>
-                    <el-input v-model="item.contentSha256" size="small" placeholder="64 位小写十六进制 SHA256" />
+                    <el-input v-model="item.contentSha256" size="small" placeholder="64 位小写十六进制 SHA256" :disabled="item.provenanceBound" />
                   </label>
                 </div>
               </article>
@@ -180,7 +187,13 @@
             <div class="section-head">
               <h3>片段来源指纹绑定（table-value-column-review/v1）</h3>
               <span class="section-hint">
-                {{ controller.loadingSourceHash.value ? "正在读取源 PDF SHA256…" : "支持粘贴核定模板 JSON 一键回填，或逐项核对填写" }}
+                {{
+                  controller.loadingSourceHash.value
+                    ? "正在读取源 PDF SHA256…"
+                    : activeFragment.provenanceBound
+                      ? "已由当前报告自动绑定并锁定来源指纹，支持导入同源 JSON 回填目标列决策"
+                      : "未获取到服务端自动绑定，请提供带显式 fragment_id 的核定 JSON 或手工核对填写"
+                }}
               </span>
             </div>
 
@@ -189,10 +202,10 @@
                 v-model="controller.importJsonText.value"
                 type="textarea"
                 :rows="3"
-                placeholder='可选：粘贴 table-value-column-review/v1 JSON（单对象或数组）自动回填来源指纹与单元格 content_sha256'
+                placeholder='可选：粘贴 table-value-column-review/v1 JSON（按绑定 json_pointer 或显式 fragment_id 严格匹配，整批校验通过后回填）'
               />
               <div class="json-import-actions">
-                <el-button size="small" @click="controller.applyImportedJson()">导入并回填指纹</el-button>
+                <el-button size="small" @click="controller.applyImportedJson()">导入并校验回填</el-button>
                 <span v-if="controller.importError.value" class="import-error">{{ controller.importError.value }}</span>
               </div>
             </div>
@@ -200,19 +213,19 @@
             <div class="provenance-grid">
               <label class="grid-field">
                 <span>source_pdf_sha256</span>
-                <el-input v-model="activeFragment.sourcePdfSha256" size="small" placeholder="64 位小写 hex" />
+                <el-input v-model="activeFragment.sourcePdfSha256" size="small" placeholder="64 位小写 hex" :disabled="activeFragment.provenanceBound && Boolean(activeFragment.sourcePdfSha256)" />
               </label>
               <label class="grid-field">
                 <span>content_list_sha256</span>
-                <el-input v-model="activeFragment.contentListSha256" size="small" placeholder="64 位小写 hex" />
+                <el-input v-model="activeFragment.contentListSha256" size="small" placeholder="64 位小写 hex" :disabled="activeFragment.provenanceBound" />
               </label>
               <label class="grid-field">
                 <span>raw_html_sha256</span>
-                <el-input v-model="activeFragment.rawHtmlSha256" size="small" placeholder="64 位小写 hex" />
+                <el-input v-model="activeFragment.rawHtmlSha256" size="small" placeholder="64 位小写 hex" :disabled="activeFragment.provenanceBound" />
               </label>
               <label class="grid-field">
                 <span>json_pointer</span>
-                <el-input v-model="activeFragment.jsonPointer" size="small" placeholder="例如 /0/0 或 /content_list/0/2" />
+                <el-input v-model="activeFragment.jsonPointer" size="small" placeholder="例如 /0/0 或 /content_list/0/2" :disabled="activeFragment.provenanceBound" />
               </label>
             </div>
           </section>

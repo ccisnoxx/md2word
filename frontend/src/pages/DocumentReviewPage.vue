@@ -58,6 +58,7 @@
               size="small"
               type="primary"
               plain
+              :loading="tablesLoadingMore"
               :disabled="!canRequestNewGeneration || !expectedSource"
               @click="openTableValueReviewDrawer"
             >
@@ -147,8 +148,12 @@
             :current-preview-image-loading="currentPreviewImageLoading"
             :current-preview-image-error="currentPreviewImageError"
             :preview-error="previewError"
+            :has-more-preview-pages="hasMorePreviewPages"
+            :preview-loading-more="previewLoadingMore"
             :pages-response="pagesResponse"
             :pages-error="pagesError"
+            :has-more-pages="hasMorePages"
+            :pages-loading-more="pagesLoadingMore"
             :current-review="currentReview"
             :review-form="reviewForm"
             :must-tick-table-semantics-to-approve="mustTickTableSemanticsToApprove"
@@ -162,6 +167,7 @@
             :downloading-draft="downloadingDraft"
             @set-preview-page="setPreviewPageIndex"
             @step-preview-page="stepPreviewPage"
+            @load-more-pages="loadMoreQualityPages"
             @select-block="handleSelectBlock"
             @submit-review="submitReview"
             @open-history="openReviewHistory"
@@ -260,6 +266,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
+import { ElMessage } from "element-plus";
 import { ArrowLeft, Download, Menu, Refresh, TopRight } from "@element-plus/icons-vue";
 import { useRoute, useRouter } from "vue-router";
 
@@ -348,6 +355,9 @@ const {
   canRequestNewGeneration,
   newGenerationDisabledReason,
   previewPages,
+  hasMoreTables,
+  hasMorePages,
+  hasMorePreviewPages,
   currentPreviewPage,
   currentPreviewImageUrl,
   currentPreviewImageLoading,
@@ -363,6 +373,9 @@ const {
   loading,
   blocksLoading,
   blockDetailLoading,
+  tablesLoadingMore,
+  pagesLoadingMore,
+  previewLoadingMore,
   submittingReview,
   openingSourcePdf,
   downloadingDraft,
@@ -370,12 +383,15 @@ const {
   blocksError,
   blockDetailError,
   previewError,
+  tablesError,
   pagesError,
   reviewSubmitError,
   reviewConflictActive,
   loadAll,
   loadBlocks,
   loadBlockDetail,
+  ensureAllTablesLoaded,
+  loadMoreQualityPages,
   selectBlock,
   setPreviewPageIndex,
   stepPreviewPage,
@@ -490,11 +506,23 @@ function openNewGenerationDialog(): void {
   newGenerationAction.open(expectedSource.value);
 }
 
-function openTableValueReviewDrawer(): void {
+async function openTableValueReviewDrawer(): Promise<void> {
   if (!expectedSource.value) {
     return;
   }
-  tableValueReview.open(tablesResponse.value?.items ?? [], expectedSource.value);
+  if (hasMoreTables.value) {
+    const loadedAll = await ensureAllTablesLoaded();
+    if (!loadedAll) {
+      ElMessage.warning(
+        tablesError.value?.message || "表格质量列表未能完整加载，请先刷新工作台后再进入值列核定模式。",
+      );
+      return;
+    }
+  }
+  tableValueReview.open(tablesResponse.value?.items ?? [], expectedSource.value, {
+    reportSha256: tablesResponse.value?.report?.report_sha256 ?? tableSemanticsReportSha256.value,
+    generation: tablesResponse.value?.source?.generation ?? expectedSource.value.generation,
+  });
 }
 </script>
 

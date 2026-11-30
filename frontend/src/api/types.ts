@@ -1823,6 +1823,8 @@ export type DocumentQualityResponse = {
   producers: DocumentQualityProducersResponse;
   review: DocumentReviewResponse;
   available_actions: Record<DocumentJobActionId, DocumentJobAvailableAction>;
+  table_semantics_confirmation_required?: boolean;
+  required_table_semantics_report_sha256?: string | null;
 };
 
 export type DocumentCurrentReviewResponse = {
@@ -1956,6 +1958,30 @@ export type DocumentQualityUnresolvedValueColumnResponse = {
   manual_review_required: true;
 };
 
+export type DocumentQualityTableValueCellBindingResponse = {
+  finding_id: string;
+  cell_id: string;
+  source_row_index: number;
+  source_cell_index: number;
+  content_sha256: string;
+  original_column_range: [number, number];
+};
+
+export type DocumentQualityTableValueFragmentBindingResponse = {
+  schema_version: "table-value-column-review/v1";
+  report_sha256: string;
+  generation: number;
+  table_id: string;
+  fragment_id: string;
+  page_index: number;
+  json_pointer: string;
+  raw_html_sha256: string;
+  content_list_sha256: string;
+  source_pdf_sha256?: string | null;
+  normalizer_version: "table-html/v1";
+  cells: DocumentQualityTableValueCellBindingResponse[];
+};
+
 export type DocumentQualityTableItemResponse = {
   table_id: string;
   logical_group_id: string;
@@ -1972,6 +1998,7 @@ export type DocumentQualityTableItemResponse = {
   status: DocumentJobQualityStatus;
   value_column_findings?: DocumentQualityTableValueFindingResponse[] | null;
   unresolved_value_columns?: DocumentQualityUnresolvedValueColumnResponse[] | null;
+  value_column_review_bindings?: DocumentQualityTableValueFragmentBindingResponse[] | null;
 };
 
 export type DocumentQualityTableReportResponse = {
@@ -1981,6 +2008,8 @@ export type DocumentQualityTableReportResponse = {
   coverage: "complete" | "unavailable" | null;
   status: DocumentJobQualityStatus | null;
   counts: DocumentQualityCountsResponse;
+  table_semantics_confirmation_required?: boolean;
+  table_semantics_findings_count?: number;
 };
 
 export type DocumentQualityTablesResponse = {

@@ -8020,6 +8020,18 @@
           "producers": {
             "$ref": "#/components/schemas/DocumentQualityProducersResponse"
           },
+          "required_table_semantics_report_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Table Semantics Report Sha256"
+          },
           "review": {
             "$ref": "#/components/schemas/DocumentReviewResponse"
           },
@@ -8031,6 +8043,11 @@
           },
           "summary": {
             "$ref": "#/components/schemas/DocumentQualitySummaryResponse"
+          },
+          "table_semantics_confirmation_required": {
+            "default": false,
+            "title": "Table Semantics Confirmation Required",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8469,6 +8486,7 @@
               "native",
               "placeholder",
               "mixed",
+              "missing_notice",
               "excluded_margin_artifact"
             ],
             "title": "Render State",
@@ -8533,6 +8551,20 @@
               }
             ],
             "title": "Value Column Findings"
+          },
+          "value_column_review_bindings": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DocumentQualityTableValueFragmentBindingResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value Column Review Bindings"
           }
         },
         "required": [
@@ -8683,6 +8715,17 @@
               }
             ],
             "title": "Status"
+          },
+          "table_semantics_confirmation_required": {
+            "default": false,
+            "title": "Table Semantics Confirmation Required",
+            "type": "boolean"
+          },
+          "table_semantics_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Table Semantics Findings Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -8694,6 +8737,67 @@
           "counts"
         ],
         "title": "DocumentQualityTableReportResponse",
+        "type": "object"
+      },
+      "DocumentQualityTableValueCellBindingResponse": {
+        "additionalProperties": false,
+        "description": "当前报告中单个待核定数值单元格的权威来源定位与内容摘要。",
+        "properties": {
+          "cell_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.:\\-]+$",
+            "title": "Cell Id",
+            "type": "string"
+          },
+          "content_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "finding_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.:\\-]+$",
+            "title": "Finding Id",
+            "type": "string"
+          },
+          "original_column_range": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "title": "Original Column Range",
+            "type": "array"
+          },
+          "source_cell_index": {
+            "minimum": 0.0,
+            "title": "Source Cell Index",
+            "type": "integer"
+          },
+          "source_row_index": {
+            "minimum": 0.0,
+            "title": "Source Row Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "finding_id",
+          "cell_id",
+          "source_row_index",
+          "source_cell_index",
+          "content_sha256",
+          "original_column_range"
+        ],
+        "title": "DocumentQualityTableValueCellBindingResponse",
         "type": "object"
       },
       "DocumentQualityTableValueFindingResponse": {
@@ -8800,6 +8904,101 @@
           "unit"
         ],
         "title": "DocumentQualityTableValueFindingResponse",
+        "type": "object"
+      },
+      "DocumentQualityTableValueFragmentBindingResponse": {
+        "additionalProperties": false,
+        "description": "当前报告、代次与原生表片段的权威核定绑定，不含原始 HTML 或正文。",
+        "properties": {
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentQualityTableValueCellBindingResponse"
+            },
+            "minItems": 1,
+            "title": "Cells",
+            "type": "array"
+          },
+          "content_list_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content List Sha256",
+            "type": "string"
+          },
+          "fragment_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.:\\-]+$",
+            "title": "Fragment Id",
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "json_pointer": {
+            "pattern": "^/(?:content_list/)?(?:0|[1-9][0-9]*)(?:/(?:0|[1-9][0-9]*))?$",
+            "title": "Json Pointer",
+            "type": "string"
+          },
+          "normalizer_version": {
+            "const": "table-html/v1",
+            "default": "table-html/v1",
+            "title": "Normalizer Version",
+            "type": "string"
+          },
+          "page_index": {
+            "minimum": 0.0,
+            "title": "Page Index",
+            "type": "integer"
+          },
+          "raw_html_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Raw Html Sha256",
+            "type": "string"
+          },
+          "report_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Report Sha256",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": "table-value-column-review/v1",
+            "default": "table-value-column-review/v1",
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "source_pdf_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Pdf Sha256"
+          },
+          "table_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.:\\-]+$",
+            "title": "Table Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_sha256",
+          "generation",
+          "table_id",
+          "fragment_id",
+          "page_index",
+          "json_pointer",
+          "raw_html_sha256",
+          "content_list_sha256",
+          "cells"
+        ],
+        "title": "DocumentQualityTableValueFragmentBindingResponse",
         "type": "object"
       },
       "DocumentQualityTablesResponse": {
@@ -17405,7 +17604,8 @@
               "native",
               "reference_image",
               "pdf_crop",
-              "pdf_page"
+              "pdf_page",
+              "missing_notice"
             ],
             "title": "Preserved As",
             "type": "string"
@@ -17414,14 +17614,18 @@
             "enum": [
               "invalid_table_html",
               "invalid_table_merge",
-              "empty_table_html"
+              "empty_table_html",
+              "render_failed"
             ],
             "title": "Reason",
             "type": "string"
           },
           "severity": {
-            "const": "warning",
             "default": "warning",
+            "enum": [
+              "warning",
+              "blocker"
+            ],
             "title": "Severity",
             "type": "string"
           },

@@ -94,6 +94,8 @@ export function useTableValueColumnReview(options: {
   const lastResult = ref<DocumentJobNewGenerationResponse | null>(null);
   const fragments = ref<TableValueFragmentDraft[]>([]);
   const activeFragmentId = ref<string>("");
+  const boundReportSha256 = ref<string | null>(null);
+  const boundGeneration = ref<number | null>(null);
 
   const form = reactive({
     requestId: "",
@@ -103,7 +105,12 @@ export function useTableValueColumnReview(options: {
     notFoundOnReconcile: false,
   });
 
-  const validation = computed(() => validateAndBuildTableValueReviews(fragments.value));
+  const validation = computed(() =>
+    validateAndBuildTableValueReviews(fragments.value, {
+      reportSha256: boundReportSha256.value,
+      generation: boundGeneration.value,
+    }),
+  );
   const activeFragment = computed(
     () => fragments.value.find((item) => item.fragmentId === activeFragmentId.value) ?? fragments.value[0] ?? null,
   );
@@ -143,13 +150,27 @@ export function useTableValueColumnReview(options: {
     }
   }
 
-  function open(tables: DocumentQualityTableItemResponse[], expectedSource: ReviewExpectedSourceRequest): void {
+  function open(
+    tables: DocumentQualityTableItemResponse[],
+    expectedSource: ReviewExpectedSourceRequest,
+    context: { reportSha256?: string | null; generation?: number | null } = {},
+  ): void {
+    const contextGeneration = typeof context.generation === "number" ? context.generation : expectedSource.generation;
+    if (contextGeneration !== expectedSource.generation) {
+      ElMessage.warning("表格证据与当前主件代次不一致，请刷新工作台后重试。");
+      return;
+    }
     error.value = null;
     importError.value = "";
     lastResult.value = null;
     form.notFoundOnReconcile = false;
+    boundReportSha256.value = context.reportSha256 ? normalizeHexSha256(context.reportSha256) : null;
+    boundGeneration.value = contextGeneration;
 
-    fragments.value = buildInitialFragmentDrafts(tables);
+    fragments.value = buildInitialFragmentDrafts(tables, {
+      reportSha256: boundReportSha256.value,
+      generation: boundGeneration.value,
+    });
     activeFragmentId.value = fragments.value[0]?.fragmentId ?? "";
 
     const saved = loadPending(options.jobId.value);
@@ -166,7 +187,9 @@ export function useTableValueColumnReview(options: {
     }
 
     visible.value = true;
-    void hydrateSourcePdfSha256();
+    if (fragments.value.some((item) => !item.sourcePdfSha256)) {
+      void hydrateSourcePdfSha256();
+    }
   }
 
   function close(): void {
@@ -175,12 +198,15 @@ export function useTableValueColumnReview(options: {
 
   function applyImportedJson(): boolean {
     importError.value = "";
-    const result = applyProvenanceJsonToDrafts(importJsonText.value, fragments.value);
+    const result = applyProvenanceJsonToDrafts(importJsonText.value, fragments.value, {
+      reportSha256: boundReportSha256.value,
+      generation: boundGeneration.value,
+    });
     if (!result.ok) {
       importError.value = result.error || "导入失败。";
       return false;
     }
-    ElMessage.success(`已回填 ${result.appliedFragments} 个片段与 ${result.appliedCorrections} 条单元格核定指纹。`);
+    ElMessage.success(`已回填 ${result.appliedFragments} 个片段与 ${result.appliedCorrections} 条单元格核定记录。`);
     return true;
   }
 

@@ -173,6 +173,10 @@ class DocumentQualityResponse(QualityReviewModel):
     producers: DocumentQualityProducersResponse
     review: DocumentReviewResponse
     available_actions: dict[DocumentJobActionId, DocumentJobAvailableActionResponse]
+    table_semantics_confirmation_required: bool = False
+    required_table_semantics_report_sha256: QualityHash | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class DocumentQualitySourceSpanResponse(QualityReviewModel):
@@ -295,6 +299,34 @@ class DocumentQualityUnresolvedValueColumnResponse(QualityReviewModel):
     manual_review_required: Literal[True] = True
 
 
+class DocumentQualityTableValueCellBindingResponse(QualityReviewModel):
+    """当前报告中单个待核定数值单元格的权威来源定位与内容摘要。"""
+
+    finding_id: QualityId
+    cell_id: QualityId
+    source_row_index: QualityCount
+    source_cell_index: QualityCount
+    content_sha256: QualityHash
+    original_column_range: tuple[QualityCount, QualityCount]
+
+
+class DocumentQualityTableValueFragmentBindingResponse(QualityReviewModel):
+    """当前报告、代次与原生表片段的权威核定绑定，不含原始 HTML 或正文。"""
+
+    schema_version: Literal["table-value-column-review/v1"] = "table-value-column-review/v1"
+    report_sha256: QualityHash
+    generation: QualityCount
+    table_id: QualityId
+    fragment_id: QualityId
+    page_index: QualityCount
+    json_pointer: Annotated[str, Field(pattern=r"^/(?:content_list/)?(?:0|[1-9][0-9]*)(?:/(?:0|[1-9][0-9]*))?$")]
+    raw_html_sha256: QualityHash
+    content_list_sha256: QualityHash
+    source_pdf_sha256: QualityHash | None = None
+    normalizer_version: Literal["table-html/v1"] = "table-html/v1"
+    cells: list[DocumentQualityTableValueCellBindingResponse] = Field(min_length=1)
+
+
 class DocumentQualityTableItemResponse(QualityReviewModel):
     table_id: QualityId
     logical_group_id: QualityId
@@ -315,6 +347,9 @@ class DocumentQualityTableItemResponse(QualityReviewModel):
     unresolved_value_columns: list[DocumentQualityUnresolvedValueColumnResponse] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    value_column_review_bindings: list[DocumentQualityTableValueFragmentBindingResponse] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class DocumentQualityTableReportResponse(QualityReviewModel):
@@ -324,6 +359,8 @@ class DocumentQualityTableReportResponse(QualityReviewModel):
     coverage: Literal["complete", "unavailable"] | None
     status: DocumentJobQualityStatus | None
     counts: DocumentQualityCountsResponse
+    table_semantics_confirmation_required: bool = False
+    table_semantics_findings_count: QualityCount = 0
 
 
 class DocumentQualityTablesResponse(QualityReviewModel):
