@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "用户服务、仓储端口和adapter的现行所有权。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "三后端原子边界、局部session和真实引擎验证要求；本任务不新增DDL。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "ApplicationError类别映射及真实存储错误传播，不改变公开错误合同。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "选择直接保护用户不变量的最小检查，不机械运行全仓或发布流程。"}
+{"file": ".trellis/tasks/11-22-last-active-admin-concurrency/research/api-and-validation.md", "reason": "已有API/审计/版本行为及最小验证与替身证据边界。"}
+{"file": ".trellis/tasks/11-22-last-active-admin-concurrency/design.md", "reason": "主设计完整包含存储关键合同与恢复取舍；37KB存储研究超过单文件注入上限，保留原研究，按设计链接分章节补读，避免截断关键边界。"}
