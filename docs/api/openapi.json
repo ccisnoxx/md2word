@@ -9701,6 +9701,18 @@
             "title": "Order",
             "type": "integer"
           },
+          "render_degradation": {
+            "anyOf": [
+              {
+                "const": "missing_notice",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Render Degradation"
+          },
           "source_spans": {
             "items": {
               "$ref": "#/components/schemas/DocumentReviewSourceSpanResponse"
@@ -10045,6 +10057,20 @@
             ],
             "title": "Basis",
             "type": "string"
+          },
+          "degraded_target_source_ir_file_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:\\-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Target Source Ir File Id"
           },
           "final_ir_file_id": {
             "anyOf": [

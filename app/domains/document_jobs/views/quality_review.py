@@ -493,6 +493,9 @@ class DocumentReviewContentSnapshotResponse(QualityReviewModel):
     source_pdf_file_id: QualityId
     source_ir_file_id: QualityId | None
     final_ir_file_id: QualityId | None
+    degraded_target_source_ir_file_id: QualityId | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     preview_run_id: QualityId | None
     preview_revision: QualityCount | None
     preview_attempt: QualityCount | None
@@ -545,6 +548,9 @@ class DocumentReviewBlockItemResponse(QualityReviewModel):
     location: DocumentReviewLocationResponse
     flags: list[DocumentReviewBlockFlagResponse]
     table_ids: list[QualityId]
+    render_degradation: Literal["missing_notice"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class DocumentReviewBlocksResponse(QualityReviewModel):

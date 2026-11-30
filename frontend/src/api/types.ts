@@ -1593,6 +1593,7 @@ export type DocumentReviewContentSnapshotResponse = {
   source_pdf_file_id: string;
   source_ir_file_id: string | null;
   final_ir_file_id: string | null;
+  degraded_target_source_ir_file_id?: string | null;
   preview_run_id: string | null;
   preview_revision: number | null;
   preview_attempt: number | null;
@@ -1645,6 +1646,7 @@ export type DocumentReviewBlockItemResponse = {
   location: DocumentReviewLocationResponse;
   flags: DocumentReviewBlockFlagResponse[];
   table_ids: string[];
+  render_degradation?: "missing_notice" | null;
 };
 
 export type DocumentReviewBlocksResponse = {

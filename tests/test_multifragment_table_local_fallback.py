@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tempfile
@@ -238,10 +239,24 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 job_id = created.json()["job_id"]
                 job = client.get(f"/api/v1/document-jobs/{job_id}", headers=headers).json()
                 review = client.get(f"/api/v1/document-jobs/{job_id}/review", headers=headers).json()
-                review_blocks_status = client.get(
+                review_blocks_resp = client.get(
                     f"/api/v1/document-jobs/{job_id}/review/blocks",
                     headers=headers,
-                ).status_code
+                )
+                review_blocks_status = review_blocks_resp.status_code
+                review_blocks_body = review_blocks_resp.json() if review_blocks_status == 200 else None
+                block_details: dict[str, dict] = {}
+                if review_blocks_body and review_blocks_body.get("content_snapshot"):
+                    snapshot_id = review_blocks_body["content_snapshot"]["snapshot_id"]
+                    for item in review_blocks_body["items"]:
+                        if item["block_type"] == "table":
+                            detail_resp = client.get(
+                                f"/api/v1/document-jobs/{job_id}/review/blocks/{item['block_id']}",
+                                headers=headers,
+                                params={"snapshot_id": snapshot_id, "limit": 50},
+                            )
+                            self.assertEqual(detail_resp.status_code, 200, detail_resp.text)
+                            block_details[item["block_id"]] = detail_resp.json()
                 approve_status = None
                 if job["status"] == "succeeded" and review.get("source"):
                     expected = {
@@ -274,6 +289,8 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                     "job": job,
                     "approve_status": approve_status,
                     "review_blocks_status": review_blocks_status,
+                    "review_blocks_body": review_blocks_body,
+                    "block_details": block_details,
                     "docx": docx_bytes,
                     "result_metadata": result_file.metadata if result_file else None,
                     "ir_bytes": ir_bytes,
@@ -306,8 +323,36 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 job = outcome["job"]
                 self.assertEqual(job["status"], "succeeded", job.get("error_message"))
                 self.assertEqual((job["quality_status"], job["delivery_status"]), ("blocked", "internal_draft"))
-                if mode == "direct":
-                    self.assertEqual(outcome["review_blocks_status"], 200)
+                self.assertEqual(outcome["review_blocks_status"], 200)
+                blocks_body = outcome["review_blocks_body"]
+                table_blocks = [item for item in blocks_body["items"] if item["block_type"] == "table"]
+                self.assertEqual(len(table_blocks), 2)
+                # 仅第 2 片段被降级为 missing_notice，第 1 片段保持原生且不标记 render_degradation。
+                self.assertNotIn("render_degradation", table_blocks[0])
+                self.assertEqual(table_blocks[1].get("render_degradation"), "missing_notice")
+                if mode == "en2zh":
+                    self.assertEqual(blocks_body["content_snapshot"]["translation"]["availability"], "available")
+                    degrade_ev = next(
+                        ev for ev in outcome["events"]
+                        if ev.event_type == "file_registered" and ev.payload.get("missing_notice_block_ids")
+                    )
+                    self.assertEqual(
+                        blocks_body["content_snapshot"].get("degraded_target_source_ir_file_id"),
+                        degrade_ev.payload["degraded_from_document_ir_file_id"],
+                    )
+                    degraded_detail = outcome["block_details"][table_blocks[1]["block_id"]]
+                    target_table_texts = [
+                        part["text"]
+                        for part in degraded_detail["items"]
+                        if part["kind"] == "table_text" and part["side"] == "target"
+                    ]
+                    self.assertTrue(any("Bandwidth" in text for text in target_table_texts))
+                    self.assertTrue(any(text.startswith("译文：") for text in target_table_texts))
+                    batch_parts = [part for part in degraded_detail["items"] if part["kind"] == "batch"]
+                    self.assertTrue(batch_parts)
+                    self.assertTrue(all(part["batch"]["integrity_status"] == "passed" for part in batch_parts))
+                else:
+                    self.assertNotIn("degraded_target_source_ir_file_id", blocks_body["content_snapshot"])
                 self.assertGreaterEqual(outcome["approve_status"], 400)
                 self.assertFalse(any(f.metadata.get("origin") == "pdf_page_raster" for f in outcome["files"]))
 
@@ -366,8 +411,31 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 job = outcome["job"]
                 self.assertEqual(job["status"], "succeeded", job.get("error_message"))
                 self.assertEqual((job["quality_status"], job["delivery_status"]), ("blocked", "internal_draft"))
-                if mode == "direct":
-                    self.assertEqual(outcome["review_blocks_status"], 200)
+                self.assertEqual(outcome["review_blocks_status"], 200)
+                blocks_body = outcome["review_blocks_body"]
+                table_blocks = [item for item in blocks_body["items"] if item["block_type"] == "table"]
+                self.assertEqual(len(table_blocks), 2)
+                self.assertTrue(all(item.get("render_degradation") == "missing_notice" for item in table_blocks))
+                if mode == "en2zh":
+                    self.assertEqual(blocks_body["content_snapshot"]["translation"]["availability"], "available")
+                    degrade_ev = next(
+                        ev for ev in outcome["events"]
+                        if ev.event_type == "file_registered" and ev.payload.get("missing_notice_block_ids")
+                    )
+                    self.assertEqual(
+                        blocks_body["content_snapshot"].get("degraded_target_source_ir_file_id"),
+                        degrade_ev.payload["degraded_from_document_ir_file_id"],
+                    )
+                    for degraded_block in table_blocks:
+                        detail = outcome["block_details"][degraded_block["block_id"]]
+                        target_table_texts = [
+                            part["text"]
+                            for part in detail["items"]
+                            if part["kind"] == "table_text" and part["side"] == "target"
+                        ]
+                        self.assertTrue(any(text.startswith("译文：") for text in target_table_texts))
+                else:
+                    self.assertNotIn("degraded_target_source_ir_file_id", blocks_body["content_snapshot"])
                 self.assertGreaterEqual(outcome["approve_status"], 400)
                 self.assertFalse(any(f.metadata.get("origin") == "pdf_page_raster" for f in outcome["files"]))
 
@@ -520,6 +588,187 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                     job, ir_file, ir, integrity_error, trace_id=None,
                 )
                 self.assertIsNone(degraded_integrity)
+
+    def test_v8_translation_multihop_degradation_chain_and_tamper_guards(self) -> None:
+        """验证翻译模式多跳对象级降级链可追溯复核，且环链/跨代/跨任务/非降级内容篡改均失败关闭。"""
+        original_add_table = DocumentIRWordRenderer._add_configured_table
+        failure_count = {"count": 0}
+
+        def fail_first_two_tables(renderer_self, document, rows, cols, width, config, **kwargs):
+            if failure_count["count"] < 2:
+                failure_count["count"] += 1
+                raise RuntimeError(f"simulated table failure #{failure_count['count']}")
+            return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = fixtures.build_test_runtime(
+                Path(directory),
+                auth_jwt_secret_key="test-jwt-secret",
+                auth_internal_users_json=fixtures.build_auth_users_json(),
+                document_jobs_worker_backend="eager",
+            )
+            runtime.settings.default_render_layout_strategy = SINGLE_COLUMN_LAYOUT_STRATEGY
+            execution = runtime.document_job_execution_service
+            execution.fake_mineru_client.result_zip_bytes = _two_separate_tables_zip()
+            execution.settings.word_preview_backend = "sandboxed"
+            execution.rendering.results.word_preview_service.provider = RecordingPreviewProvider()
+            execution.translation_batches.deps.document_ir_translation_service = DocumentIRTranslationService(
+                _make_continuation_provider()
+            )
+            with TestClient(create_app(runtime)) as client:
+                headers = fixtures.build_auth_header(client)
+                source = fixtures.FastAPIJobsBackendTests._upload_source_pdf(
+                    self, client, headers, pdf_content=make_pdf_source(media="0 0 612 792").content,
+                )
+                with patch.object(DocumentIRWordRenderer, "_add_configured_table", fail_first_two_tables):
+                    created = client.post(
+                        "/api/v1/document-jobs",
+                        headers=headers,
+                        json={
+                            "source_file_id": source["id"],
+                            "translation_mode": "en2zh",
+                            "document_language": "en",
+                        },
+                    )
+                self.assertEqual(created.status_code, 201, created.text)
+                self.assertEqual(failure_count["count"], 2)
+                job_id = created.json()["job_id"]
+
+                # 确认形成两跳降级链：final(ir_v2) -> mid(ir_v1) -> root(ir_v0)。
+                record = runtime.document_job_repository.get_document_job(job_id)
+                final_file = runtime.document_file_repository.get_document_file(record.document_ir_file_id)
+                mid_id = final_file.metadata.get("degraded_from_document_ir_file_id")
+                self.assertIsInstance(mid_id, str)
+                mid_file = runtime.document_file_repository.get_document_file(mid_id)
+                root_id = mid_file.metadata.get("degraded_from_document_ir_file_id")
+                self.assertIsInstance(root_id, str)
+                root_file = runtime.document_file_repository.get_document_file(root_id)
+                self.assertNotIn("degraded_from_document_ir_file_id", root_file.metadata)
+
+                # 正例：两跳降级链下 /review/blocks 与两张降级表详情均返回 200，且可读取降级前译文。
+                listed = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                self.assertEqual(listed.status_code, 200, listed.text)
+                body = listed.json()
+                self.assertEqual(body["content_snapshot"]["degraded_target_source_ir_file_id"], root_id)
+                self.assertEqual(body["content_snapshot"]["translation"]["availability"], "available")
+                table_blocks = [item for item in body["items"] if item["block_type"] == "table"]
+                self.assertEqual(len(table_blocks), 2)
+                self.assertTrue(all(item.get("render_degradation") == "missing_notice" for item in table_blocks))
+                snapshot_id = body["content_snapshot"]["snapshot_id"]
+                for table_block in table_blocks:
+                    detail = client.get(
+                        f"/api/v1/document-jobs/{job_id}/review/blocks/{table_block['block_id']}",
+                        headers=headers,
+                        params={"snapshot_id": snapshot_id, "limit": 50},
+                    )
+                    self.assertEqual(detail.status_code, 200, detail.text)
+                    target_texts = [
+                        part["text"]
+                        for part in detail.json()["items"]
+                        if part["kind"] == "table_text" and part["side"] == "target"
+                    ]
+                    self.assertTrue(any(text.startswith("译文：") for text in target_texts))
+
+                # 负例 1：降级链成环必须返回 409。
+                original_root_meta = dict(root_file.metadata)
+                try:
+                    runtime.document_file_repository.update_document_file(
+                        root_file.id,
+                        metadata={**original_root_meta, "degraded_from_document_ir_file_id": final_file.id},
+                    )
+                    resp_cycle = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                    self.assertEqual(resp_cycle.status_code, 409, resp_cycle.text)
+                finally:
+                    runtime.document_file_repository.update_document_file(
+                        root_file.id,
+                        metadata=dict(original_root_meta),
+                    )
+
+                # 负例 2：父 IR 属于不同代次（retry_count 不匹配）必须返回 409。
+                try:
+                    runtime.document_file_repository.update_document_file(
+                        root_file.id,
+                        metadata={**original_root_meta, "retry_count": (original_root_meta.get("retry_count") or 0) + 1},
+                    )
+                    resp_gen = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                    self.assertEqual(resp_gen.status_code, 409, resp_gen.text)
+                finally:
+                    runtime.document_file_repository.update_document_file(
+                        root_file.id,
+                        metadata=dict(original_root_meta),
+                    )
+
+                # 负例 3：降级链指向跨任务文件必须返回 403。
+                other_file = runtime.file_upload_service.register_generated_content(
+                    tenant_id=record.tenant_id,
+                    company_id=record.company_id,
+                    job_id="other_job_id",
+                    created_by=record.created_by,
+                    file_type="document_ir",
+                    filename="other.json",
+                    mime_type="application/json",
+                    content=runtime.file_upload_service.read_file_content(root_file),
+                    metadata=dict(original_root_meta),
+                )
+                original_mid_meta = dict(mid_file.metadata)
+                try:
+                    runtime.document_file_repository.update_document_file(
+                        mid_file.id,
+                        metadata={**original_mid_meta, "degraded_from_document_ir_file_id": other_file.id},
+                    )
+                    resp_cross = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                    self.assertEqual(resp_cross.status_code, 403, resp_cross.text)
+                finally:
+                    runtime.document_file_repository.update_document_file(
+                        mid_file.id,
+                        metadata=dict(original_mid_meta),
+                    )
+
+                # 负例 4：最终 IR 篡改非降级正文块（即使同步伪造校验和与大小）仍必须被白名单核验拒绝返回 409。
+                final_path = runtime.file_upload_service.resolve_file_object_path(final_file)
+                original_final_bytes = final_path.read_bytes()
+                original_checksum = final_file.checksum_sha256
+                original_size = final_file.size_bytes
+                tampered_ir = DocumentIR.model_validate_json(original_final_bytes)
+                for block in tampered_ir.blocks:
+                    if block.type == "paragraph" and block.text:
+                        block.text = "篡改后的正文"
+                        break
+                tampered_bytes = tampered_ir.model_dump_json(indent=2).encode("utf-8")
+                try:
+                    final_path.write_bytes(tampered_bytes)
+                    runtime.document_file_repository.update_document_file(
+                        final_file.id,
+                        checksum_sha256=f"sha256:{hashlib.sha256(tampered_bytes).hexdigest()}",
+                        size_bytes=len(tampered_bytes),
+                    )
+                    resp_tamper = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                    self.assertEqual(resp_tamper.status_code, 409, resp_tamper.text)
+                finally:
+                    final_path.write_bytes(original_final_bytes)
+                    runtime.document_file_repository.update_document_file(
+                        final_file.id,
+                        checksum_sha256=original_checksum,
+                        size_bytes=original_size,
+                    )
+
+                # 负例 5：降级链指向不存在的父文件必须返回 409。
+                try:
+                    runtime.document_file_repository.update_document_file(
+                        mid_file.id,
+                        metadata={**original_mid_meta, "degraded_from_document_ir_file_id": "missing_parent_ir"},
+                    )
+                    resp_missing = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                    self.assertEqual(resp_missing.status_code, 409, resp_missing.text)
+                finally:
+                    runtime.document_file_repository.update_document_file(
+                        mid_file.id,
+                        metadata=dict(original_mid_meta),
+                    )
+
+                # 恢复后再次读取应回到 200。
+                restored = client.get(f"/api/v1/document-jobs/{job_id}/review/blocks", headers=headers)
+                self.assertEqual(restored.status_code, 200, restored.text)
 
 
 if __name__ == "__main__":
