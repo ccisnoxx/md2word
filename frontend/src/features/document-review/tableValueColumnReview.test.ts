@@ -674,4 +674,113 @@ describe("useTableValueColumnReview 幂等提交与对账", () => {
     expect(ctrl.form.needsReconcile).toBe(false);
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
+
+  it("跨页多片段逻辑表无服务端绑定时收敛为只读态，禁止编辑导入提交且不阻断同报告单片段表", () => {
+    const multiFragmentTable: DocumentQualityTableItemResponse = {
+      ...makeTableFixture({
+        tableId: "tbl_multi",
+        fragmentId: "frag_multi_p2",
+        findingId: "find_multi_1",
+        cellId: "cell_multi_1",
+        pageIndex: 1,
+        rowIndex: 1,
+        cellIndex: 1,
+        value: "15",
+        includeBinding: false,
+      }),
+      source_spans: [
+        { fragment_id: "frag_multi_p1", source_page_index: 0, bbox: [40, 650, 960, 960], html_state: "present" },
+        { fragment_id: "frag_multi_p2", source_page_index: 1, bbox: [40, 40, 960, 340], html_state: "present" },
+      ],
+    };
+
+    // 1. 纯跨页多片段文档：只读、默认不勾选、不可提交、给出明确只读说明且拒绝显式 fragment_id 导入。
+    const onlyMultiDrafts = buildInitialFragmentDrafts([multiFragmentTable], {
+      reportSha256: REPORT_SHA,
+      generation: 1,
+    });
+    expect(onlyMultiDrafts).toHaveLength(1);
+    expect(onlyMultiDrafts[0].readOnlyReason).toBe("multifragment_unsupported");
+    expect(onlyMultiDrafts[0].sourceSpanCount).toBe(2);
+    expect(onlyMultiDrafts[0].corrections[0].enabled).toBe(false);
+
+    const onlyMultiCheck = validateAndBuildTableValueReviews(onlyMultiDrafts, {
+      reportSha256: REPORT_SHA,
+      generation: 1,
+    });
+    expect(onlyMultiCheck.valid).toBe(false);
+    expect(onlyMultiCheck.reviews).toEqual([]);
+    expect(onlyMultiCheck.errors[0]).toContain("跨页多片段逻辑表");
+
+    const importIntoMulti = applyProvenanceJsonToDrafts(
+      JSON.stringify([
+        {
+          schema_version: "table-value-column-review/v1",
+          fragment_id: "frag_multi_p2",
+          source_pdf_sha256: HEX_1,
+          content_list_sha256: HEX_2,
+          page_index: 1,
+          json_pointer: "/1/0",
+          raw_html_sha256: HEX_3,
+          normalizer_version: "table-html/v1",
+          corrections: [
+            {
+              source_row_index: 1,
+              source_cell_index: 1,
+              content_sha256: HEX_4,
+              original_column_range: [1, 3],
+              target_column: 2,
+              target_header: "TYP",
+            },
+          ],
+        },
+      ]),
+      onlyMultiDrafts,
+      { reportSha256: REPORT_SHA, generation: 1 },
+    );
+    expect(importIntoMulti.ok).toBe(false);
+    expect(importIntoMulti.error).toContain("跨页多片段逻辑表");
+
+    // 即使以编程方式强行勾选只读片段，校验器也必须拦截而不产出提交项。
+    onlyMultiDrafts[0].corrections[0].enabled = true;
+    const forcedMultiCheck = validateAndBuildTableValueReviews(onlyMultiDrafts, {
+      reportSha256: REPORT_SHA,
+      generation: 1,
+    });
+    expect(forcedMultiCheck.valid).toBe(false);
+    expect(forcedMultiCheck.reviews).toEqual([]);
+
+    // 2. 混合文档（多片段只读表 + 单片段可核定表）：默认聚焦可编辑片段，仅单片段进入提交载荷。
+    const ctrl = useTableValueColumnReview({
+      jobId: ref("job_mixed_1"),
+      sourcePdfFileId: ref("file_pdf_1"),
+    });
+    ctrl.open([multiFragmentTable, tableFixture], expectedSource, {
+      reportSha256: REPORT_SHA,
+      generation: 1,
+    });
+    expect(ctrl.hasEditableFragments.value).toBe(true);
+    expect(ctrl.activeFragmentId.value).toBe("frag_1");
+    expect(filesApi.get).not.toHaveBeenCalled();
+
+    ctrl.form.note = "仅提交单片段表人工核定";
+    expect(ctrl.canSubmit.value).toBe(true);
+    expect(ctrl.validation.value.valid).toBe(true);
+    expect(ctrl.validation.value.reviews).toHaveLength(1);
+    expect(ctrl.validation.value.reviews[0].json_pointer).toBe("/2/0");
+
+    // 3. 控制器仅含多片段只读表时：hasEditableFragments=false、canSubmit=false、不请求 sourcePdfSha256。
+    const readOnlyCtrl = useTableValueColumnReview({
+      jobId: ref("job_multi_only"),
+      sourcePdfFileId: ref("file_pdf_1"),
+    });
+    readOnlyCtrl.open([multiFragmentTable], expectedSource, {
+      reportSha256: REPORT_SHA,
+      generation: 1,
+    });
+    readOnlyCtrl.form.note = "尝试填写原因";
+    expect(readOnlyCtrl.hasEditableFragments.value).toBe(false);
+    expect(readOnlyCtrl.canSubmit.value).toBe(false);
+    expect(filesApi.get).not.toHaveBeenCalled();
+  });
 });

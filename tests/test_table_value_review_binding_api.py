@@ -44,6 +44,54 @@ def _same_page_two_tables_package() -> bytes:
     return buf.getvalue()
 
 
+def _cross_page_multifragment_and_single_table_package() -> bytes:
+    """构造同时包含 1 张跨页 2 片段逻辑表（第 2 页存在数值跨列歧义）与 1 张单片段表的 MinerU v2 包。"""
+    page1_part = (
+        "<table><tr><th>Parameter</th><th>MIN</th><th>TYP</th><th>MAX</th><th>UNIT</th></tr>"
+        "<tr><td>Input Offset P1</td><td>1</td><td>2</td><td>3</td><td>uV</td></tr></table>"
+    )
+    page2_part = (
+        "<table><tr><th>Parameter</th><th>MIN</th><th>TYP</th><th>MAX</th><th>UNIT</th></tr>"
+        '<tr><td>Input Offset P2</td><td colspan="2">15</td><td>30</td><td>uV</td></tr></table>'
+    )
+    content_v2 = [
+        [
+            {
+                "type": "table",
+                "bbox": [40, 650, 960, 960],
+                "content": {
+                    "table_caption": [{"type": "text", "content": "Table 1. Electrical Characteristics"}],
+                    "html": page1_part,
+                },
+            },
+        ],
+        [
+            {
+                "type": "table",
+                "bbox": [40, 40, 960, 340],
+                "content": {
+                    "table_caption": [{"type": "text", "content": "Table 1. Electrical Characteristics (continued)"}],
+                    "html": page2_part,
+                },
+            },
+            {
+                "type": "table",
+                "bbox": [40, 500, 960, 760],
+                "content": {
+                    "table_caption": [{"type": "text", "content": "Table 2. Standalone Limits"}],
+                    "html": TABLE_B_HTML,
+                },
+            },
+        ],
+    ]
+    layout = {"pdf_info": [{"page_idx": idx, "page_size": [1000, 1000]} for idx in range(2)]}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("sample_content_list_v2.json", json.dumps(content_v2))
+        archive.writestr("layout.json", json.dumps(layout))
+    return buf.getvalue()
+
+
 class TableValueReviewBindingApiTests(V2PublicationFixture, unittest.TestCase):
     """核验同页多表核定绑定投影、字段完整性、无原文泄露以及全核定后自动省略。"""
 
@@ -120,6 +168,35 @@ class TableValueReviewBindingApiTests(V2PublicationFixture, unittest.TestCase):
             self.assertEqual(table["value_column_findings"], [])
             self.assertNotIn("unresolved_value_columns", table)
             self.assertNotIn("value_column_review_bindings", table)
+
+    def test_cross_page_multifragment_table_omits_bindings_while_single_fragment_keeps_binding(self) -> None:
+        package_bytes = _cross_page_multifragment_and_single_table_package()
+        with self.runtime(source_package=package_bytes) as (
+            _runtime, execution, _, job, _, client, headers,
+        ):
+            result = execution.execute_job(job.id)
+            self.assertEqual(result.status, "succeeded", result.error_message)
+            response = client.get(f"/api/v1/document-jobs/{job.id}/quality/tables", headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertTrue(body["report"]["table_semantics_confirmation_required"])
+            self.assertEqual(body["report"]["table_semantics_findings_count"], 2)
+            self.assertEqual(len(body["items"]), 2)
+
+            multifragment = next(item for item in body["items"] if len(item["source_spans"]) == 2)
+            singlefragment = next(item for item in body["items"] if len(item["source_spans"]) == 1)
+
+            # 跨页多片段表保留待确认发现与双片段 source_spans，但短期收敛不投影可操作 binding。
+            self.assertEqual(multifragment["render_state"], "native")
+            self.assertEqual(len(multifragment["value_column_findings"]), 1)
+            self.assertEqual(multifragment["value_column_findings"][0]["value"], "15")
+            self.assertNotIn("value_column_review_bindings", multifragment)
+
+            # 同报告内的单片段原生表仍正常返回完整 binding。
+            self.assertEqual(singlefragment["render_state"], "native")
+            self.assertEqual(len(singlefragment["value_column_findings"]), 1)
+            self.assertEqual(len(singlefragment["value_column_review_bindings"]), 1)
+            self.assertEqual(singlefragment["value_column_review_bindings"][0]["json_pointer"], "/1/1")
 
 
 if __name__ == "__main__":

@@ -244,6 +244,10 @@ def _project_value_column_review_bindings(
         else None
     )
     fragments = list(_field(validation, "fragments"))
+    # 跨页多片段逻辑表当前不支持自动重放人工核定（resolve_table_value_column_review 仅允许单片段组），
+    # 短期安全收敛为不投影可操作 binding，由前端展示只读提示并引导在生成的 Word 中人工修改。
+    if len(fragments) != 1:
+        return None
     fragments_by_id = {_field(fragment, "fragment_id"): fragment for fragment in fragments}
     cells = list(_field(validation, "cells"))
     cells_by_id = {_field(cell, "id"): cell for cell in cells}

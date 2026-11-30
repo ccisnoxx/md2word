@@ -65,7 +65,7 @@
               :key="frag.fragmentId"
               :value="frag.fragmentId"
             >
-              {{ frag.tableId }} · P{{ frag.pageIndex + 1 }} ({{ frag.corrections.length }})
+              {{ frag.tableId }} · P{{ frag.pageIndex + 1 }} ({{ frag.corrections.length }}){{ frag.readOnlyReason ? " · 只读" : "" }}
             </el-radio-button>
           </el-radio-group>
         </div>
@@ -83,6 +83,9 @@
                 </span>
                 <el-tag v-if="activeFragment.provenanceBound" size="small" type="success" effect="plain" class="stage-sub">
                   已自动绑定当前报告
+                </el-tag>
+                <el-tag v-else-if="activeFragment.readOnlyReason" size="small" type="warning" effect="plain" class="stage-sub">
+                  跨页只读
                 </el-tag>
               </div>
               <div class="stage-zoom-controls">
@@ -116,17 +119,32 @@
             </div>
           </section>
 
+          <el-alert
+            v-if="activeFragment.readOnlyReason === 'multifragment_unsupported'"
+            type="warning"
+            :closable="false"
+            show-icon
+            title="该问题位于跨页逻辑表，当前不支持自动重放核定，请在生成的 Word 中人工修改。"
+            :description="`当前逻辑表包含 ${activeFragment.sourceSpanCount} 个片段，下方问题明细与参考截图仅供对照复核，已禁止在线编辑、导入及重放提交。`"
+          />
+
           <!-- 中间：待核定跨列发现清单 -->
           <section class="findings-section" aria-label="待核定数值列清单">
             <div class="section-head">
               <h3>待核定单元格（{{ activeFragment.corrections.length }} 项）</h3>
-              <span class="section-hint">点击候选值列快捷指派，或手动调整左闭右开列区间 [起始列, 结束列)</span>
+              <span class="section-hint">
+                {{
+                  activeFragment.readOnlyReason
+                    ? "跨页多片段逻辑表仅支持只读对照，请在生成的 Word 文档中手动调整目标列"
+                    : "点击候选值列快捷指派，或手动调整左闭右开列区间 [起始列, 结束列)"
+                }}
+              </span>
             </div>
 
             <div class="correction-list">
               <article v-for="item in activeFragment.corrections" :key="item.key" class="correction-card">
                 <div class="correction-head">
-                  <el-checkbox v-model="item.enabled">
+                  <el-checkbox v-model="item.enabled" :disabled="Boolean(activeFragment.readOnlyReason)">
                     <strong>第 {{ item.sourceRowIndex + 1 }} 行</strong>
                     · 值 <span class="mono">{{ item.valueText }}</span>
                     <span v-if="item.unitText"> {{ item.unitText }}</span>
@@ -144,6 +162,7 @@
                     size="small"
                     :type="item.targetColumn === cand.column ? 'primary' : 'default'"
                     :plain="item.targetColumn !== cand.column"
+                    :disabled="Boolean(activeFragment.readOnlyReason)"
                     @click="selectCandidate(item, cand)"
                   >
                     列 {{ cand.column + 1 }} ({{ cand.label }})
@@ -153,37 +172,37 @@
                 <div class="correction-grid">
                   <label class="grid-field">
                     <span>源格序号 (source_cell_index)</span>
-                    <el-input-number v-model="item.sourceCellIndex" :min="0" :step="1" size="small" controls-position="right" :disabled="item.provenanceBound" />
+                    <el-input-number v-model="item.sourceCellIndex" :min="0" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>原起始列 (含)</span>
-                    <el-input-number v-model="item.rangeStart" :min="0" :step="1" size="small" controls-position="right" :disabled="item.provenanceBound" />
+                    <el-input-number v-model="item.rangeStart" :min="0" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>原结束列 (不含)</span>
-                    <el-input-number v-model="item.rangeEnd" :min="1" :step="1" size="small" controls-position="right" :disabled="item.provenanceBound" />
+                    <el-input-number v-model="item.rangeEnd" :min="1" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>核定目标列 (target_column)</span>
-                    <el-input-number v-model="item.targetColumn" :min="0" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.targetColumn" :min="0" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason)" />
                   </label>
                   <label class="grid-field">
                     <span>值列角色 (target_header)</span>
-                    <el-select v-model="item.targetHeader" size="small">
+                    <el-select v-model="item.targetHeader" size="small" :disabled="Boolean(activeFragment.readOnlyReason)">
                       <el-option v-for="hdr in TABLE_VALUE_TARGET_HEADERS" :key="hdr" :label="hdr" :value="hdr" />
                     </el-select>
                   </label>
                   <label class="grid-field grid-field--wide">
                     <span>单元格内容摘要 (content_sha256，64 位 hex)</span>
-                    <el-input v-model="item.contentSha256" size="small" placeholder="64 位小写十六进制 SHA256" :disabled="item.provenanceBound" />
+                    <el-input v-model="item.contentSha256" size="small" placeholder="64 位小写十六进制 SHA256" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                 </div>
               </article>
             </div>
           </section>
 
-          <!-- 片段来源指纹绑定与 JSON 快捷导入 -->
-          <section class="provenance-section" aria-label="片段来源指纹绑定">
+          <!-- 片段来源指纹绑定与 JSON 快捷导入（跨页只读片段隐藏编辑与导入表单） -->
+          <section v-if="!activeFragment.readOnlyReason" class="provenance-section" aria-label="片段来源指纹绑定">
             <div class="section-head">
               <h3>片段来源指纹绑定（table-value-column-review/v1）</h3>
               <span class="section-hint">
@@ -233,7 +252,14 @@
 
         <!-- 实时校验清单 -->
         <el-alert
-          v-if="!controller.validation.value.valid"
+          v-if="!controller.hasEditableFragments.value"
+          type="info"
+          :closable="false"
+          show-icon
+          title="当前全部待核定问题均位于跨页多片段逻辑表，暂不支持自动重放核定，请在生成的 Word 中人工修改。"
+        />
+        <el-alert
+          v-else-if="!controller.validation.value.valid"
           type="warning"
           :closable="false"
           show-icon
@@ -245,7 +271,7 @@
         </el-alert>
 
         <!-- 核定原因与幂等键 -->
-        <section class="submit-meta-section">
+        <section v-if="controller.hasEditableFragments.value" class="submit-meta-section">
           <div class="meta-row">
             <span>幂等请求 ID：<strong class="mono">{{ controller.form.requestId }}</strong></span>
             <span v-if="controller.form.expectedSource">
@@ -364,6 +390,9 @@ function endDrag(): void {
 }
 
 function selectCandidate(item: TableValueCorrectionDraft, candidate: DocumentQualityValueColumnResponse): void {
+  if (activeFragment.value?.readOnlyReason) {
+    return;
+  }
   item.targetColumn = candidate.column;
   item.targetHeader = mapValueColumnLabelToTargetHeader(candidate.label);
 }

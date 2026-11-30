@@ -52,10 +52,14 @@ export type TableValueCorrectionDraft = {
   candidateColumns: DocumentQualityValueColumnResponse[];
 };
 
+export type TableValueFragmentReadOnlyReason = "multifragment_unsupported";
+
 export type TableValueFragmentDraft = {
   fragmentId: string;
   tableId: string;
   pageIndex: number;
+  sourceSpanCount: number;
+  readOnlyReason: TableValueFragmentReadOnlyReason | null;
   provenanceBound: boolean;
   boundReportSha256: string | null;
   boundGeneration: number | null;
@@ -171,15 +175,22 @@ export function buildInitialFragmentDrafts(
       }
     }
 
+    const sourceSpanCount = table.source_spans?.length ?? 0;
+
     function ensureFragment(fragmentId: string, tableId: string, pageIndex: number | null): TableValueFragmentDraft {
       let existing = fragmentMap.get(fragmentId);
       if (!existing) {
         const binding = fragmentBindingMap.get(fragmentId);
         const boundPdf = binding ? normalizeHexSha256(binding.source_pdf_sha256) : "";
+        // 跨页多片段逻辑表未提供服务端核定绑定时显式收敛为只读态，避免开放手填/导入后提交必然撞后端 unsupported_shape。
+        const readOnlyReason: TableValueFragmentReadOnlyReason | null =
+          !binding && sourceSpanCount > 1 ? "multifragment_unsupported" : null;
         existing = {
           fragmentId,
           tableId,
           pageIndex: binding ? binding.page_index : (pageIndex ?? 0),
+          sourceSpanCount: Math.max(sourceSpanCount, 1),
+          readOnlyReason,
           provenanceBound: Boolean(binding),
           boundReportSha256: binding ? normalizeHexSha256(binding.report_sha256) : (expectedReportSha256 || null),
           boundGeneration: binding ? binding.generation : expectedGeneration,
@@ -212,7 +223,11 @@ export function buildInitialFragmentDrafts(
       const cellBinding = fragment.provenanceBound
         ? cellBindingMap.get(`${finding.fragment_id}:${finding.finding_id}`)
         : undefined;
-      fragment.corrections.push(createCorrectionFromFinding(table.table_id, finding, unresolved, firstCandidate, cellBinding));
+      const correction = createCorrectionFromFinding(table.table_id, finding, unresolved, firstCandidate, cellBinding);
+      if (fragment.readOnlyReason !== null) {
+        correction.enabled = false;
+      }
+      fragment.corrections.push(correction);
     }
 
     for (const unresolved of table.unresolved_value_columns ?? []) {
@@ -237,7 +252,7 @@ export function buildInitialFragmentDrafts(
         cellId: cellBinding?.cell_id ?? null,
         fragmentId: unresolved.fragment_id,
         tableId: table.table_id,
-        enabled: true,
+        enabled: fragment.readOnlyReason === null,
         provenanceBound: cellBound,
         sourceRowIndex: cellBound && cellBinding ? cellBinding.source_row_index : unresolved.source_row_index,
         sourceCellIndex: cellBound && cellBinding ? cellBinding.source_cell_index : unresolved.source_cell_index,
@@ -308,8 +323,22 @@ export function validateAndBuildTableValueReviews(
   const expectedReportSha256 = normalizeHexSha256(context.reportSha256);
   const expectedGeneration = isNonNegativeInt(context.generation) ? context.generation : null;
 
+  if (fragments.length > 0 && fragments.every((item) => item.readOnlyReason !== null)) {
+    return {
+      valid: false,
+      errors: ["当前待核定问题均位于跨页多片段逻辑表，暂不支持自动重放核定，请在生成的 Word 中人工修改。"],
+      reviews: [],
+    };
+  }
+
   for (const fragment of fragments) {
     const activeCorrections = fragment.corrections.filter((item) => item.enabled);
+    if (fragment.readOnlyReason !== null) {
+      if (activeCorrections.length) {
+        errors.push(`片段 ${fragment.fragmentId}：属于跨页多片段逻辑表，当前不支持自动重放核定，请在生成的 Word 中人工修改。`);
+      }
+      continue;
+    }
     if (!activeCorrections.length) {
       continue;
     }
@@ -632,6 +661,11 @@ export function applyProvenanceJsonToDrafts(
     if (!target) {
       return rejectImport(
         `${entryLabel}无法唯一匹配当前待核定表格（请确认当前表格已具备服务端来源绑定，或提供与当前报告一致的显式 fragment_id），已拒绝导入。`,
+      );
+    }
+    if (target.readOnlyReason !== null) {
+      return rejectImport(
+        `${entryLabel}指向跨页多片段逻辑表片段（${target.fragmentId}），当前不支持自动重放核定，请在生成的 Word 中人工修改，已拒绝导入。`,
       );
     }
     if (usedFragmentIds.has(target.fragmentId)) {

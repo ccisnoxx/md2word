@@ -114,9 +114,13 @@ export function useTableValueColumnReview(options: {
   const activeFragment = computed(
     () => fragments.value.find((item) => item.fragmentId === activeFragmentId.value) ?? fragments.value[0] ?? null,
   );
+  const hasEditableFragments = computed(() =>
+    fragments.value.some((item) => item.readOnlyReason === null),
+  );
   const canSubmit = computed(() =>
     Boolean(
-      form.expectedSource
+      hasEditableFragments.value
+      && form.expectedSource
       && form.requestId
       && form.note.trim().length >= 1
       && form.note.trim().length <= 1000
@@ -171,7 +175,8 @@ export function useTableValueColumnReview(options: {
       reportSha256: boundReportSha256.value,
       generation: boundGeneration.value,
     });
-    activeFragmentId.value = fragments.value[0]?.fragmentId ?? "";
+    const firstEditable = fragments.value.find((item) => item.readOnlyReason === null);
+    activeFragmentId.value = firstEditable?.fragmentId ?? fragments.value[0]?.fragmentId ?? "";
 
     const saved = loadPending(options.jobId.value);
     if (saved && saved.needsReconcile) {
@@ -187,7 +192,7 @@ export function useTableValueColumnReview(options: {
     }
 
     visible.value = true;
-    if (fragments.value.some((item) => !item.sourcePdfSha256)) {
+    if (fragments.value.some((item) => item.readOnlyReason === null && !item.sourcePdfSha256)) {
       void hydrateSourcePdfSha256();
     }
   }
@@ -334,6 +339,7 @@ export function useTableValueColumnReview(options: {
     fragments,
     activeFragmentId,
     activeFragment,
+    hasEditableFragments,
     form,
     validation,
     canSubmit,
