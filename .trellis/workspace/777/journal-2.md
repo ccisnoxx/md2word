@@ -178,3 +178,26 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 67: PR #93 收口修复：译后降级复核一致、跨页表核定只读收敛与巡检基线写保护
+
+**Date**: 2026-12-01
+**Task**: PR #93 收口修复：译后降级复核一致、跨页表核定只读收敛与巡检基线写保护
+**Branch**: `main`
+
+### Summary
+
+修复翻译表格对象级降级后 /review/blocks 返回 409（复核层多跳追溯降级前根译文 IR 并严格白名单核验差异，前端明示缺失提示与降级前译文）；跨页多片段逻辑表短期不投影 value_column_review_bindings 并在前端收敛为只读禁提交态；run_corpus_audit.py --write-baseline 隐式开启严格门禁、失败拒绝覆写基线并改为原子替换。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `17e8e1fa` | (see git log) |
+| `48ca2ab6` | (see git log) |
+| `8f63b02d` | (see git log) |
+
+### Status
+
+[OK] **Completed**
