@@ -179,15 +179,19 @@ class AuthService:
         return payload
 
     def bootstrap_repository_from_config_if_empty(self) -> None:
-        """仅在受管用户仓储为空时导入配置中的内部用户。"""
+        """锁内重新判空，并把首次配置作为一个完整批次提交。"""
 
         if self.user_repository.count_internal_users() > 0:
             return
         raw_users_json, source_label = self._read_users_config()
         if not raw_users_json.strip():
             return
-        for user in self._load_configured_users(raw_users_json, source_label):
-            self.user_repository.save_internal_user(user)
+        users = self._load_configured_users(raw_users_json, source_label)
+        with self.user_repository.write_session() as writer:
+            if writer.count_internal_users() > 0:
+                return
+            for user in users:
+                writer.save_internal_user(user)
 
     def _read_users_config(self) -> tuple[str, str]:
         """从 Settings 读取内部账号 JSON 文本，并把文件读取错误转成鉴权配置错误。"""
@@ -198,7 +202,7 @@ class AuthService:
             raise AuthConfigurationError(f"AUTH_INTERNAL_USERS_FILE 无法读取: {self.settings.auth_internal_users_file}") from exc
 
     def _load_configured_users(self, raw_users_json: str, source_label: str) -> list[InternalUserRecord]:
-        """Parse legacy configured users into managed repository records."""
+        """把旧配置解析成受管用户记录，保留原字段与校验规则。"""
 
         raw_text = raw_users_json.strip()
         if not raw_text:

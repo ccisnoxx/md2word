@@ -412,6 +412,12 @@ class _FakeMysqlCursor:
                 rows = rows[: int(params[-1])]
             self._rows = [{"payload": row["payload"]} for row in rows]
             return
+        if normalized == "select user_id, payload from internal_users force index (primary) order by user_id for update":
+            self._rows = [
+                {"user_id": key, "payload": self.database.internal_users[key]["payload"]}
+                for key in sorted(self.database.internal_users)
+            ]
+            return
         if normalized.startswith("select count(*) as count from internal_users"):
             self._rows = [{"count": len(self.database.internal_users)}]
             return

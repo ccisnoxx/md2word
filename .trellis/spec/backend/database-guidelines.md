@@ -83,7 +83,19 @@ Do not format user or request values directly into SQL strings.
 
 - `MysqlPersistenceBackend.connect()` 成功提交、异常回滚、退出关闭；与读取会话共用 `_transaction(connection)` 的原有规则。
 - `SqlitePersistenceBackend.connect()` 成功退出时提交，随后关闭连接。
-- 默认仍为每个仓储操作的短连接/短事务；异常列表只在下述局部读取会话中复用物理连接，不形成跨操作事务。没有通用查询构造器、ORM事务管理器或跨领域事务框架。
+- 默认仍为每个仓储操作的短连接/短事务；下述用户集合写会话构成同领域原子写边界，异常列表读取会话只复用物理连接而不合并事务。没有通用查询构造器、ORM事务管理器或跨领域事务框架。
+
+### 内部用户集合的原子写会话（D08-12）
+
+- `InternalUserRepositoryProtocol.write_session()` 产出局部 `InternalUserWriteSessionProtocol`。创建、字段更新、管理员重置密码、自改密码、首次配置导入这五处生产写者必须先进入会话，再从绑定 writer 读取最新账号/管理员集合、执行业务判断和保存。最后有效管理员规则归 users service；登录、JWT 签发和 Bearer 验证保持只读。
+- 集合沿用全局 `role=admin && status=active` 定义。已有有效管理员不能因合法账号变更耗尽；两个已鉴权的竞争请求串行判断，后继按原合同返回 `409 last_admin_conflict`。密码或资料更新也须锁内读改写，不能用旧整记录撤销已提交的角色、组织或 token_version 变化。
+- file 在稳定 `internal_users.lock` 上复用跨进程锁，取得后才读 JSON；绑定 writer 只改局部集合，成功退出且有保存时一次 replace。不得锁被替换的 JSON inode或在线删除锁文件。SQLite 在首次账号读取前 `BEGIN IMMEDIATE`，同连接读取/保存。MySQL 同一短事务的首条账号查询完整锁定当前 PRIMARY 用户集合并消费结果，随后才进行同连接读取/保存；具体 SQL 以 `mysql/internal_users.py` 为准，不先建立旧 RR 一致读快照。
+- 所有账号写入串行；MySQL 每次写锁定现存用户集合，代价随用户数增长。绑定 writer 不重入公共 save、不开第二写连接，不替换共享 service/backend 属性。字段 provided、逐字段版本递增、无变化不保存和提交后审计保持原合同；存储/提交失败显式传播，不转换成最后管理员冲突或自动重试。
+- 主仓储的 `save_internal_user(record)` 保留原签名、返回及独立调用条件，内部进入一次写会话。它仍是低级整记录保存，不新增领域检查或自动合并锁外旧模型；领域安全依赖五处生产写者使用锁内最新值，不可只锁 save。
+- 首次配置导入保留锁外配置 IO，锁内再次判空：非空跳过，仍空才整批保存并统一提交。提交前失败时 DB 回滚整批、file 不留下半批；不增加配置必须含管理员的要求。MySQL 空库并发启动仍可能显式死锁失败，不承诺全部成功。
+- 不新增 DDL、payload 字段、依赖或运行配置。file replace 不扩张为掉电/任意共享文件系统保证；旧写者不遵守新边界，实际启用须排空旧请求并统一切换全部账号写实例，回退旧写者会重开竞争窗口。
+
+必要验证覆盖真实 file 双进程、SQLite 独立连接、原两管理员三种竞争、旧快照写者、失败释放、bootstrap 整批回滚和低级 save 兼容。fake MySQL 仅验证 SQL/事务形状；真实 MySQL 8.4 的独立连接、RR 等待/当前读与失败释放证据另行取得。实际执行范围和结果见[任务验证记录](../../tasks/11-22-last-active-admin-concurrency/research/implementation-validation.md)，不以默认 skip 代替真实引擎证据。
 
 ### 异常列表的局部读取会话
 
