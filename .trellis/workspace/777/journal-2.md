@@ -222,3 +222,38 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 69: 第二批 Word 原生排版增强实施完成并归档
+
+**Date**: 2026-12-02
+**Task**: 第二批 Word 原生排版增强实施完成并归档
+**Branch**: `main`
+
+### Summary
+
+完成 P2-01~P2-05 与 B2-06（宽表横向单栏节、TableLayoutPolicy 冻结与三方验真、列宽/字号驱动行高分页、组图长图注分页解耦、图片双层资源预算、失败表可编辑逐格转录回退）及 OpenAPI/前端/文档/Spec 同步。
+
+### Main Changes
+
+- P2-01/P2-02/P2-03：strict_single_column/v1 宽表横向单栏节、TableLayoutPolicy 冻结与三方 XML 验真、列宽与字号驱动行高 cantSplit
+- P2-04/P2-05：single_column_readable/v2 长图注组图解耦与单图 keepNext 释放、ImageResourceBudget 入库缩放与渲染期组级/流式/DOCX 媒体总量双层守卫
+- B2-06：失败表 editable_transcript 可编辑逐格转录回退、blocker 门禁、译后 /review/blocks 追溯及前端/OpenAPI/Spec 同步
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `92cca2a` | (see git log) |
+
+### Testing
+
+- [OK] compileall、export_openapi --check、test_openapi_export(10)、第二批后端11模块回归(120)、frontend format.test.ts(18) 与 vite build 全部通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 规划第三批（P1-05/P1-06/P2-06/P2-07/P2-08）并输出可审阅的 prd.md/design.md/implement.md
