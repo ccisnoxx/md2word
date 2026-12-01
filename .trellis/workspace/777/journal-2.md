@@ -257,3 +257,40 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 规划第三批（P1-05/P1-06/P2-06/P2-07/P2-08）并输出可审阅的 prd.md/design.md/implement.md
+
+
+## Session 70: 第三批实施：翻译超长单元安全拆分、表格上下文逐表回退与大文档复核直达
+
+**Date**: 2026-12-02
+**Task**: 第三批实施：翻译超长单元安全拆分、表格上下文逐表回退与大文档复核直达
+**Branch**: `main`
+
+### Summary
+
+完成 P1-05、P2-06、P1-06、P2-07、P2-08 前后端全链路实施、OpenAPI 快照刷新、定向单测与文档 Spec 同步，并归档任务 12-02-batch3-translation-and-large-doc-review。
+
+### Main Changes
+
+- P1-05：新增 app/domains/translation/item_splitter.py，支持保护跨度与数学公式零劈裂拆分、整项二次复核、单 item 截断自适应缩片重试、split_or_preserve 原文保留及分片审计聚合。
+- P2-06：表格翻译上下文升级为 off / best_effort（默认）/ strict 三态与文档级逐表回退，记录脱敏覆盖率摘要与非阻断告警 table_context_unavailable。
+- P1-06：新增 ReviewManifestCache 强身份有界缓存、预览读路径 verify_page_images=False 降载、GET /review/blocks/locate 直达定位、超大表 >256 KiB 自动摘要折叠与 64 MiB 翻译日志局部降级。
+- P2-07/P2-08：GET /quality/tables 新增服务端过滤与单表发现分页，GET /quality 与 report 分离可操作/只读语义计数，前端工作台与值列核定抽屉同步升级。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `2ff11e9f` | (see git log) |
+
+### Testing
+
+- [OK] 后端定向测试：compileall 0 错误，Phase A 108/108、Phase B 31/31、Phase C 14/14、Phase D 8/8、OpenAPI 10/10 全部通过。
+- [OK] 前端定向测试与构建：Vitest 4 文件 36/36 通过，vue-tsc --noEmit && vite build 通过。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 规划第四批（P1-07/P1-08/P1-09/P2-10/P2-11/P2-12）：删除状态机、历史产物全覆盖、S3 物理删除闭环、孤儿产物对账、外部取消传播与启动恢复就绪态。
