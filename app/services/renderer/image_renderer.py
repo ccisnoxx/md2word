@@ -16,7 +16,9 @@ from docx.oxml.ns import qn
 from docx.shared import Twips
 
 from app.conversion.docx_rules.formula import sha256_text
+from app.services.document_ir.integrity import DocumentIntegrityError
 from app.services.document_ir.models import DocumentIRAsset, DocumentIRBlock
+from app.services.renderer.errors import ImageRenderError
 from app.services.renderer.image_evidence import (
     IMAGE_TABLE_PREFIX, SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU, SINGLE_COLUMN_SIZING_POLICY,
     expected_annotation, image_anchor, image_available_height, image_dimensions, image_missing_notice_text,
@@ -46,12 +48,19 @@ class WordImageRendererMixin:
             content = image_loader(asset) if asset is not None else None
             decoded = None
             if content:
+                if (
+                    asset is not None
+                    and asset.checksum_sha256
+                    and asset.checksum_sha256.removeprefix("sha256:") != hashlib.sha256(content).hexdigest()
+                ):
+                    raise DocumentIntegrityError(
+                        "DocumentIR→DOCX",
+                        {"blocking_quality_flags": ["ir_docx_integrity:image_checksum_mismatch"]},
+                    )
                 try:
                     decoded = Image.from_blob(content)
                 except _IMAGE_ERRORS:
                     pass
-                if decoded is not None and asset.checksum_sha256 and asset.checksum_sha256.removeprefix("sha256:") != hashlib.sha256(content).hexdigest():
-                    raise ValueError("图片字节与源资产 checksum 不一致")
             prepared.append((content, decoded))
         if mode == "group" and any(image is None for _, image in prepared):
             noticed = context.missing_notice_image_ids
@@ -148,7 +157,7 @@ class WordImageRendererMixin:
         if decoded is not None:
             width, height = image_dimensions(decoded.px_width, decoded.px_height, available_width, available_height)
             if min(width, height) <= 0:
-                raise ValueError("图片无法放入有效内容区域")
+                raise ImageRenderError("image_render_unfit")
             inline = paragraph.add_run().add_picture(io.BytesIO(content), width=width, height=height)
             # 客户端对省略距离可继承对象外距，必须显式清零以闭合 cell 内宽。
             for key in ("distT", "distB", "distL", "distR"):

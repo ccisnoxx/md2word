@@ -96,6 +96,15 @@ class DocumentJobResponse(BaseModel):
         default=None, json_schema_extra={"readOnly": True}, description="仅任务详情接口填充；列表等其他接口恒为 null。"
     )
     retry_count: int
+    failure_retry_count: int = Field(
+        default=0, json_schema_extra={"readOnly": True}, description="任务累计技术失败重试次数。",
+    )
+    current_generation_retry_count: int = Field(
+        default=0, json_schema_extra={"readOnly": True}, description="当前人工代次内的技术失败重试次数。",
+    )
+    manual_generation_count: int = Field(
+        default=0, json_schema_extra={"readOnly": True}, description="任务累计人工新代次数（含表格值列核定同包重放）。",
+    )
     timeout_at: datetime | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None

@@ -247,7 +247,7 @@ def derive_base_quality(job: Any) -> dict | None:
             complete = False
     mandatory = metadata.get("renderer_content_contract_version") == "renderer-content/v2"
     complete = complete and mandatory and metadata.get("render_trace_status") == "complete"
-    from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY
+    from app.services.renderer.layout_plan import is_single_column_strategy
     from app.services.renderer.render_plan import read_render_plan
     from app.services.renderer.block_evidence import read_block_render_evidence
     plan = None
@@ -349,7 +349,7 @@ def derive_base_quality(job: Any) -> dict | None:
                             compared_layout_hints.add(f"layout_wide_table:{fragment.block_id}")
             if table.validator_version == BINDING_VALIDATOR_VERSION and verified_value_table_blocks:
                 compared_layout_hints.update(_verified_layout_hints(plan, trace, verified_value_table_blocks))
-    if complete and plan is not None and getattr(plan, "layout_strategy", None) == SINGLE_COLUMN_LAYOUT_STRATEGY:
+    if complete and plan is not None and is_single_column_strategy(getattr(plan, "layout_strategy", None)):
         # 单栏重排策略不采纳源双栏，将源双栏候选提示按策略显式对账，避免正常单栏文档卡在 pending。
         compared_layout_hints.update(
             flag for flag in metadata.get("layout_quality_flags", [])

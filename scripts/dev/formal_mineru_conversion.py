@@ -32,8 +32,8 @@ from app.services.renderer import DocumentIRRenderOptions, DocumentIRWordRendere
 from app.services.renderer.block_evidence import WordRenderResult
 from app.services.renderer.layout_plan import (
     LEGACY_LAYOUT_STRATEGY,
-    SINGLE_COLUMN_LAYOUT_STRATEGY,
     LayoutStrategy,
+    is_single_column_strategy,
     normalize_layout_strategy,
 )
 from app.services.renderer.render_evidence import build_renderer_evidence
@@ -277,7 +277,7 @@ def convert_formal_mineru_package(request: FormalMinerUConversionRequest) -> For
         )
         enable_object_fallback = (
             bool(request.allow_missing_asset_notices)
-            and request.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+            and is_single_column_strategy(request.layout_strategy)
             and not request.table_value_column_reviews
         )
         result = converter.convert_zip(

@@ -1546,6 +1546,12 @@ export type DocumentJobResponse = {
   /** 仅任务详情接口填充；列表等接口为 null。 */
   failure_diagnostic?: DocumentJobFailureDiagnostic | null;
   retry_count: number;
+  /** 任务累计技术失败重试次数（滚动部署旧后端可缺省）。 */
+  failure_retry_count?: number;
+  /** 当前人工代次内的技术失败重试次数（滚动部署旧后端可缺省）。 */
+  current_generation_retry_count?: number;
+  /** 人工发起新代次数（滚动部署旧后端可缺省）。 */
+  manual_generation_count?: number;
   timeout_at: string | null;
   started_at: string | null;
   completed_at: string | null;

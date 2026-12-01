@@ -6,7 +6,11 @@ from typing import Any, Literal
 from app.domains.document_jobs.base_quality import current_base, derive_base_quality, fresh_quality_summary
 from app.domains.document_jobs.delivery_state import delivery_state_patch
 from app.domains.document_jobs.models import DocumentJobPreparedResult, DocumentJobRecord
-from app.domains.document_jobs.new_generation import NewGenerationConflict, read_table_value_column_replay
+from app.domains.document_jobs.new_generation import (
+    NewGenerationConflict,
+    derive_generation_counters,
+    read_table_value_column_replay,
+)
 from app.domains.files.models import DocumentFileRecord
 from app.domains.resources.models import utc_now
 from app.services.renderer.docx_quality import validate_formula_report
@@ -165,15 +169,37 @@ def patched_job(job: DocumentJobRecord, patch: dict[str, Any], *, preview_contri
     return updated
 
 
-def retry_job(job: DocumentJobRecord, *, expected_retry_count: int, max_retries: int,
-    generation_payload: dict[str, Any], **patch: Any,
+def retry_job(
+    job: DocumentJobRecord,
+    *,
+    expected_retry_count: int,
+    max_retries: int,
+    max_total_generations: int | None = None,
+    generation_payload: dict[str, Any],
+    **patch: Any,
 ) -> DocumentJobRecord | None:
-    if (job.status != "failed" or job.retry_count != expected_retry_count or job.retry_count >= max_retries
-            or job.archived_at is not None or job.deleted_at is not None):
+    counters = derive_generation_counters(job, generation_payload=generation_payload)
+    if (
+        job.status != "failed"
+        or job.retry_count != expected_retry_count
+        or counters.current_generation_retry_count >= max_retries
+        or (max_total_generations is not None and job.retry_count >= max_total_generations)
+        or job.archived_at is not None
+        or job.deleted_at is not None
+    ):
         return None
     if patch.get("retry_count") != expected_retry_count + 1 or patch.get("status") not in {"pending", "queued", "running"}:
         raise ValueError("重试必须原子进入下一代的可执行状态。")
-    updated = patched_job(job, {**patch, "prepared_result": None})
+    updated = patched_job(
+        job,
+        {
+            **patch,
+            "prepared_result": None,
+            "failure_retry_count": counters.failure_retry_count + 1,
+            "current_generation_retry_count": counters.current_generation_retry_count + 1,
+            "manual_generation_count": counters.manual_generation_count,
+        },
+    )
     try:
         read_table_value_column_replay(generation_payload, job=updated, generation=updated.retry_count)
     except NewGenerationConflict:

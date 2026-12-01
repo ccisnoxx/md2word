@@ -149,6 +149,9 @@ class DocumentJobSubmission:
             template_version_id=normalized_template_version_id,
             term_version_id=normalized_term_version_id,
             debug_full_text_enabled=debug_full_text_enabled,
+            failure_retry_count=0,
+            current_generation_retry_count=0,
+            manual_generation_count=0,
             timeout_at=now + timedelta(seconds=self.settings.p0_document_job_timeout_seconds),
             request_snapshot=request_snapshot,
             created_at=now,
@@ -224,8 +227,11 @@ class DocumentJobSubmission:
             translation_term_version=translation_term_version,
         )
         retried = self.job_repository.retry_document_job(
-            job.id, expected_retry_count=job.retry_count,
-            max_retries=self.settings.p0_document_job_max_retries, **patch,
+            job.id,
+            expected_retry_count=job.retry_count,
+            max_retries=self.settings.p0_document_job_max_retries,
+            max_total_generations=self.settings.document_job_max_total_generations,
+            **patch,
         )
         if retried is None:
             raise ApplicationError("conflict", "任务状态或重试代数已变化，无法重试。")
@@ -237,6 +243,9 @@ class DocumentJobSubmission:
             message="文档任务已请求重试。",
             payload={
                 "retry_count": retry_count,
+                "failure_retry_count": retried.failure_retry_count,
+                "current_generation_retry_count": retried.current_generation_retry_count,
+                "manual_generation_count": retried.manual_generation_count,
                 "reason": self.access.normalize_optional_text(reason),
                 "previous_error_code": job.error_code,
                 "previous_failed_stage": job.failed_stage,
@@ -371,6 +380,9 @@ class DocumentJobSubmission:
             template_version_id=clone_config["template_version_id"],
             term_version_id=clone_config["term_version_id"],
             debug_full_text_enabled=clone_config["debug_full_text_enabled"],
+            failure_retry_count=0,
+            current_generation_retry_count=0,
+            manual_generation_count=0,
             timeout_at=now + timedelta(seconds=self.settings.p0_document_job_timeout_seconds),
             request_snapshot=clone_config["request_snapshot"],
             created_at=now,

@@ -25,8 +25,8 @@ from app.services.document_ir.table_annotations import (
     annotation_items, preserves_annotation_positions, read_table_annotation_source,
 )
 from app.services.renderer.layout_plan import (
-    IMAGE_GROUP_THRESHOLDS, IMAGE_GROUP_VERSION, LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY,
-    build_image_plan, build_layout_plan, image_annotations,
+    IMAGE_GROUP_THRESHOLDS, IMAGE_GROUP_VERSION, LEGACY_LAYOUT_STRATEGY,
+    build_image_plan, build_layout_plan, image_annotations, is_single_column_strategy,
 )
 from app.services.renderer.template_config import TemplateConfigPackage, TemplateParagraphStyleConfig
 from app.services.renderer.formula_renderer import WordFormulaRendererMixin
@@ -268,7 +268,7 @@ def new_image_report(document_ir: DocumentIR, *, template_config: TemplateConfig
               "format_rules": {"kind": "file" if terminology is not None and terminology.content_sha256 else "builtin/format-rules/v1",
                   "content_sha256": terminology.content_sha256 if terminology is not None else None,
                   "rules": terminology.freeze_rules() if terminology is not None else []}, "spans": []}
-    if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+    if is_single_column_strategy(layout_strategy):
         inputs["sizing_policy"] = SINGLE_COLUMN_SIZING_POLICY
     return {"schema_version": IMAGE_REPORT_VERSION, "rule_version": IMAGE_GROUP_VERSION,
             "thresholds": dict(IMAGE_GROUP_THRESHOLDS), "source_ir_sha256": canonical_sha256(document_ir.model_dump(mode="json")),
@@ -347,12 +347,13 @@ def _verify_image_report(document_ir: DocumentIR, content: bytes, report: dict, 
     inputs = report["render_inputs"]
     base_input_keys = {"schema_version", "projection_version", "writer_version", "rule_version", "generation_policy",
                        "document_language", "template", "caption_style", "format_rules", "spans"}
+    single_column = is_single_column_strategy(layout_strategy)
     expected_input_keys = (
-        base_input_keys | {"sizing_policy"} if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY else base_input_keys
+        base_input_keys | {"sizing_policy"} if single_column else base_input_keys
     )
     _check(set(inputs) == expected_input_keys, "输入字段白名单")
     single_column_sizing = inputs.get("sizing_policy") == SINGLE_COLUMN_SIZING_POLICY
-    if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+    if single_column:
         _check(single_column_sizing, "单栏图片缩放策略")
     _check(inputs["schema_version"] == IMAGE_INPUTS_VERSION and inputs["projection_version"] == IMAGE_PROJECTION_VERSION
            and inputs["writer_version"] == IMAGE_WRITER_VERSION and inputs["rule_version"] == IMAGE_GROUP_VERSION, "输入或投影版本")

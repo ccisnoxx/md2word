@@ -91,9 +91,9 @@ def _ensure_toc_policies_inside_region(document_ir: DocumentIR, plan: RenderPlan
 
     只在生成期执行；持久化读取不重新判定历史产物。
     """
-    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY
+    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, is_single_column_strategy
     from app.services.renderer.render_plan import TOC_TEXT_MODES, toc_region_block_ids
-    single_column = getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY) == SINGLE_COLUMN_LAYOUT_STRATEGY
+    single_column = is_single_column_strategy(getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY))
     region = toc_region_block_ids(document_ir, plan.operations, single_column=single_column)
     if any(policy.mode in TOC_TEXT_MODES and decision.block_id not in region
            for decision in plan.decisions for policy in decision.text_policies):

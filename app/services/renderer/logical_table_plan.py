@@ -19,7 +19,7 @@ from app.services.document_ir.table_value_column_review import (
 from app.services.tables.quality import LEGACY_VALIDATOR_VERSION, LegacyValueColumnReplay, ValidatorVersion
 from app.services.tables.validator import document_table_validator_version
 from app.services.renderer.layout_plan import (
-    SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutPage, LayoutPlan, LayoutRegion, split_two_col_blocks,
+    LayoutPage, LayoutPlan, LayoutRegion, is_single_column_strategy, split_two_col_blocks,
 )
 from app.services.renderer.table_renderer import (
     TableRenderError, cell_runs_plain_text, iter_grid_rows, repair_table_grid_geometry, weighted_text_length,
@@ -401,7 +401,7 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
     units: list[TableRenderUnit] = []
     consumed: set[str] = set()
     bookmark_index = 1_000_000
-    repair_merge_geometry = layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+    repair_merge_geometry = is_single_column_strategy(layout.layout_strategy)
     for group in document.metadata.logical_table_groups:
         present, value_column_finding_ids, repaired_fragment_ids = _build_group_current(
             group, indices, document, placeholder_ids, validator_version=validator_version,
@@ -454,7 +454,7 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
         for batch in batches:
             anchor_index = batch[0][1]
             first_grid = batch[0][2].grid
-            single_column = layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+            single_column = is_single_column_strategy(layout.layout_strategy)
             explicit_header_rows = _header_prefix(first_grid, block_index=anchor_index)
             render_header_rows = explicit_header_rows or (
                 _inferred_repeat_header_rows(first_grid, block_index=anchor_index) if single_column else 0
@@ -546,7 +546,7 @@ def build_content_table_plan(document: DocumentIR, layout: LayoutPlan, *,
         if block.type != "table" or block.id in covered or not is_visible_body_block(block) or not (block.html or "").strip():
             continue
         current, repaired = _build_current(
-            block, index, repair_merge_geometry=(layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY),
+            block, index, repair_merge_geometry=is_single_column_strategy(layout.layout_strategy),
         )
         source = current.grid.source_fragments[0]
         fragment = TableFragment(fragment_id=source.fragment_id, source_span=source.source_span,
@@ -554,7 +554,7 @@ def build_content_table_plan(document: DocumentIR, layout: LayoutPlan, *,
             raw_html_pointer="/html", html_state="present", raw_html_sha256=source.raw_html_sha256)
         bookmark = "_md2tf_" + canonical_sha256([TABLE_RENDERING_POLICY, fragment.fragment_id, current.input_sha256])[:30]
         plan_fragment = FragmentRenderPlan(fragment, index, current, 0, 0, current.grid.rows, bookmark, None)
-        single_column = layout.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        single_column = is_single_column_strategy(layout.layout_strategy)
         standalone_header_rows = _header_prefix(current.grid, block_index=index) or (
             _inferred_repeat_header_rows(current.grid, block_index=index) if single_column else 0
         )

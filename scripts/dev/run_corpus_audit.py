@@ -45,6 +45,8 @@ from app.services.document_ir.table_placeholder import (
 from app.services.renderer.layout_plan import (
     LEGACY_LAYOUT_STRATEGY,
     SINGLE_COLUMN_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+    is_single_column_strategy,
     normalize_layout_strategy,
 )
 from app.services.renderer.render_evidence import validate_persisted_renderer_content
@@ -454,7 +456,7 @@ def audit_single_sample(
     started = time.perf_counter()
     source_pdf = _load_source_pdf(sample)
     has_source_pdf = source_pdf is not None
-    allow_missing_notices = layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+    allow_missing_notices = is_single_column_strategy(layout_strategy)
     docx_dir = output_dir / "docx"
     docx_filename = _safe_docx_filename(sample.sample_id)
 
@@ -985,7 +987,7 @@ def run_corpus_audit(
     *,
     corpus_dir: Path,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
-    layout_strategy: str = SINGLE_COLUMN_LAYOUT_STRATEGY,
+    layout_strategy: str = STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
     baseline_path: Path | None = None,
     write_baseline_path: Path | None = None,
     filters: tuple[str, ...] = (),
@@ -1085,9 +1087,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--layout-strategy",
-        default=SINGLE_COLUMN_LAYOUT_STRATEGY,
-        choices=(SINGLE_COLUMN_LAYOUT_STRATEGY, LEGACY_LAYOUT_STRATEGY),
-        help="渲染布局策略（默认 single_column_flow/v1）",
+        default=STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+        choices=(
+            STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+            SINGLE_COLUMN_LAYOUT_STRATEGY,
+            LEGACY_LAYOUT_STRATEGY,
+        ),
+        help="渲染布局策略（默认 strict_single_column/v1）",
     )
     parser.add_argument("--baseline", default=None, help="历史基线 summary.json 路径，开启回归 Diff")
     parser.add_argument(

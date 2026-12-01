@@ -9,11 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from billiard.exceptions import SoftTimeLimitExceeded
-
-from app.clients.mineru_client import MinerUError
 from app.core.config import Settings
-from app.core.errors import ApplicationError
 from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.execution_support import DocumentJobLifecycle, document_ir_layout_metadata
 from app.domains.document_jobs.models import DocumentJobRecord
@@ -35,7 +31,7 @@ from app.domains.resources.models import utc_now
 from app.domains.templates.read_service import TemplateVersionSelection
 from app.domains.translation.modes import is_translation_document_job_mode
 from app.services.document_ir import MinerUToDocumentIRService
-from app.services.document_ir.integrity import DocumentIntegrityError
+from app.services.document_ir.integrity import is_visible_body_block
 from app.services.document_ir.models import DocumentIR, MissingAssetNotice, TableStructureReview
 from app.services.document_ir.page_degradation import (
     PAGE_RASTER_SOURCE_PATH,
@@ -46,12 +42,17 @@ from app.services.document_ir.page_degradation import (
 from app.services.document_ir.table_figure import TABLE_FIGURE_FIELD
 from app.services.document_ir.table_placeholder import TablePlaceholderError, checksum as placeholder_checksum
 from app.services.renderer import DocumentIRRenderOptions, DocumentIRWordRenderer, image_evidence
+from app.services.renderer.errors import (
+    RECOVERABLE_OBJECT_RENDER_ERRORS,
+    RECOVERABLE_PAGE_RENDER_ERRORS,
+)
 from app.services.renderer.layout_plan import (
-    SINGLE_COLUMN_LAYOUT_STRATEGY, build_layout_plan, normalize_layout_strategy,
+    build_layout_plan, is_single_column_strategy, normalize_layout_strategy,
 )
 from app.services.renderer.render_event_summary import build_renderer_event_summary
 from app.services.renderer.render_evidence import build_renderer_evidence
 from app.services.renderer.render_evidence_validation import ensure_renderer_integrity
+from app.services.renderer.render_preparation import preflight_single_column_render_objects
 from app.services.renderer.resource_identity import RenderResourceInputs
 
 
@@ -198,6 +199,44 @@ def _degrade_table_blocks_to_missing_notice(candidate: DocumentIR, target_block_
         }
         if dropped_assets:
             candidate.assets = [asset for asset in candidate.assets if asset.id not in dropped_assets]
+
+
+def _degrade_image_blocks_to_missing_notice(candidate: DocumentIR, target_block_ids: list[str]) -> None:
+    """将目标图片块统一转为可见缺失提示并去重登记，不修改同页正文。"""
+    blocks_by_id = {block.id: block for block in candidate.blocks}
+    existing_notice_ids = {notice.block_id for notice in candidate.metadata.missing_asset_notices}
+    for target_block_id in target_block_ids:
+        block = blocks_by_id[target_block_id]
+        source_pointer = (
+            block.metadata.get("mineru_source", {}).get("json_pointer")
+            if isinstance(block.metadata.get("mineru_source"), dict) else None
+        )
+        block.asset_ref = None
+        block.metadata["missing_asset_notice"] = True
+        if block.id not in existing_notice_ids:
+            candidate.metadata.missing_asset_notices.append(
+                MissingAssetNotice(
+                    block_id=block.id,
+                    object_kind="image",
+                    source_pointer=source_pointer,
+                    page_index=block.page_index,
+                    reason="render_failed",
+                )
+            )
+            existing_notice_ids.add(block.id)
+
+
+def _count_recoverable_render_objects(document_ir: DocumentIR) -> int:
+    """统计文档内尚未降级的可见正文表/图数量，用于动态计算写期对象降级轮数上限。"""
+    count = 0
+    for block in document_ir.blocks:
+        if not is_visible_body_block(block) or TABLE_FIGURE_FIELD in block.metadata:
+            continue
+        if block.type == "table" and not _is_table_block_already_missing_notice(block):
+            count += 1
+        elif block.type == "image" and block.metadata.get("missing_asset_notice") is not True:
+            count += 1
+    return count
 
 
 class WordRenderExecution:
@@ -376,20 +415,70 @@ class WordRenderExecution:
                     ),
                 )
 
-            degradation_attempts = 0
+            degradation_deadline = render_started_at + self.settings.render_degradation_time_budget_seconds
+            # 阶段一（单遍只读对象预检）：单栏策略开启降级时一次性收敛全部可预测坏表/坏图，单跳写 IR 并单次正式渲染。
+            if (
+                is_single_column_strategy(layout_strategy)
+                and self.settings.render_degradation_max_attempts > 0
+                and document_ir.metadata.legacy_value_column_replay is None
+            ):
+                preflight = preflight_single_column_render_objects(
+                    document_ir,
+                    layout_strategy=layout_strategy,
+                    image_loader=self.placeholders.build_image_loader(rendering, document_ir),
+                    deadline_monotonic=degradation_deadline,
+                )
+                if preflight.has_degradations and not preflight.budget_exceeded:
+                    all_preflight_ids = [*preflight.table_block_ids, *preflight.image_block_ids]
+                    preflight_context = {
+                        "operation_kind": "table_plan" if preflight.table_block_ids else "block",
+                        "reason_code": "table_render_failed" if preflight.table_block_ids else "image_decode_failed",
+                        "block_ids": all_preflight_ids[:20],
+                    }
+                    degraded = self._commit_object_degradation(
+                        rendering,
+                        ir_file,
+                        document_ir,
+                        table_block_ids=list(preflight.table_block_ids),
+                        image_block_ids=list(preflight.image_block_ids),
+                        failure_context=preflight_context,
+                        trace_id=trace_id,
+                        preflight_batch=True,
+                    )
+                    if isinstance(degraded, DocumentJobRecord):
+                        return self.results.finish_selected_or_current(degraded, trace_id=trace_id)
+                    if degraded is not None:
+                        rendering, ir_file, ir_bytes, document_ir = degraded
+                        attempt = rendering
+
+            # 阶段二（正式写入 + 动态有界写期兜底）：对象级上限按剩余候选对象数动态放大并受硬上限与耗时预算约束。
+            recoverable_object_count = _count_recoverable_render_objects(document_ir)
+            object_max_rounds = (
+                0
+                if self.settings.render_degradation_max_attempts == 0
+                else min(
+                    max(self.settings.render_degradation_max_attempts, recoverable_object_count),
+                    self.settings.render_object_degradation_max_rounds,
+                )
+            )
+            page_max_rounds = self.settings.render_degradation_max_attempts
+            object_degradation_rounds = 0
+            page_degradation_rounds = 0
             while True:
                 try:
                     render_result = render(rendering, document_ir)
                     break
                 except Exception as exc:
-                    if degradation_attempts >= self.settings.render_degradation_max_attempts:
+                    if time.perf_counter() > degradation_deadline:
                         raise
                     degraded = None
-                    if layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+                    used_object_degradation = False
+                    if is_single_column_strategy(layout_strategy) and object_degradation_rounds < object_max_rounds:
                         degraded = self._degrade_render_failure_object(
                             rendering, ir_file, document_ir, exc, trace_id=trace_id,
                         )
-                    if degraded is None:
+                        used_object_degradation = degraded is not None
+                    if degraded is None and page_degradation_rounds < page_max_rounds:
                         degraded = self._degrade_render_failure_page(rendering, ir_file, document_ir, exc, trace_id=trace_id)
                     if degraded is None:
                         raise
@@ -398,7 +487,10 @@ class WordRenderExecution:
                     # 降级后的新 IR 已成为任务权威指针；后续失败基于它继续判断，不回到旧 IR。
                     rendering, ir_file, ir_bytes, document_ir = degraded
                     attempt = rendering
-                    degradation_attempts += 1
+                    if used_object_degradation:
+                        object_degradation_rounds += 1
+                    else:
+                        page_degradation_rounds += 1
             if verified_inputs is not None and (
                 render_result.resource_inputs is None
                 or replace(render_result.resource_inputs, logo=None) != verified_inputs
@@ -544,9 +636,8 @@ class WordRenderExecution:
         同时适用于直转与翻译模式，不拖垮同页正常正文，也不重调上游解析或翻译模型。
         """
         context = failure_policy.worker_failure_evidence(error).get("failure_context")
-        if (not isinstance(context, dict)
-                or isinstance(error, (ApplicationError, OSError, MinerUError, TablePlaceholderError, DocumentIntegrityError,
-                                      SoftTimeLimitExceeded))):
+        # 严格白名单：仅允许受控可恢复内容/排版异常进入对象级降级，内部程序缺陷一律失败关闭。
+        if not isinstance(context, dict) or not isinstance(error, RECOVERABLE_OBJECT_RENDER_ERRORS):
             return None
         raw_block_ids = context.get("block_ids") or []
         unique_block_ids = list(dict.fromkeys(
@@ -601,29 +692,39 @@ class WordRenderExecution:
                 return None
             target_kind = "table"
 
+        return self._commit_object_degradation(
+            job,
+            ir_file,
+            document_ir,
+            table_block_ids=degrade_block_ids if target_kind == "table" else [],
+            image_block_ids=degrade_block_ids if target_kind == "image" else [],
+            failure_context=context,
+            trace_id=trace_id,
+            preflight_batch=False,
+        )
+
+    def _commit_object_degradation(
+        self,
+        job: DocumentJobRecord,
+        ir_file: DocumentFileRecord,
+        document_ir: DocumentIR,
+        *,
+        table_block_ids: list[str],
+        image_block_ids: list[str],
+        failure_context: dict[str, Any],
+        trace_id: str | None,
+        preflight_batch: bool,
+    ) -> tuple[DocumentJobRecord, DocumentFileRecord, bytes, DocumentIR] | DocumentJobRecord | None:
+        """统一提交单对象或预检批量对象级降级：单次校验 IR、登记新文件并条件切换指针。"""
+        all_block_ids = [*table_block_ids, *image_block_ids]
+        if not all_block_ids:
+            return None
         try:
             candidate = document_ir.model_copy(deep=True)
-            if target_kind == "table":
-                _degrade_table_blocks_to_missing_notice(candidate, degrade_block_ids)
-            else:
-                target_block_id = degrade_block_ids[0]
-                block = next(item for item in candidate.blocks if item.id == target_block_id)
-                source_pointer = (
-                    block.metadata.get("mineru_source", {}).get("json_pointer")
-                    if isinstance(block.metadata.get("mineru_source"), dict) else None
-                )
-                block.asset_ref = None
-                block.metadata["missing_asset_notice"] = True
-                if not any(notice.block_id == block.id for notice in candidate.metadata.missing_asset_notices):
-                    candidate.metadata.missing_asset_notices.append(
-                        MissingAssetNotice(
-                            block_id=block.id,
-                            object_kind="image",
-                            source_pointer=source_pointer,
-                            page_index=block.page_index,
-                            reason="render_failed",
-                        )
-                    )
+            if table_block_ids:
+                _degrade_table_blocks_to_missing_notice(candidate, table_block_ids)
+            if image_block_ids:
+                _degrade_image_blocks_to_missing_notice(candidate, image_block_ids)
             candidate = DocumentIR.model_validate(candidate.model_dump(mode="python"))
         except (TablePlaceholderError, ValueError):
             return None
@@ -643,15 +744,20 @@ class WordRenderExecution:
         )
         if switched is None:
             return job
-        object_label = "跨页表格" if len(degrade_block_ids) > 1 else ("表格" if target_kind == "table" else "图片")
+        if preflight_batch:
+            message = f"渲染预检发现 {len(all_block_ids)} 个可恢复异常对象，已批量切换为可见缺失提示并开始正式渲染。"
+        else:
+            object_label = "跨页表格" if len(table_block_ids) > 1 else ("表格" if table_block_ids else "图片")
+            message = f"{object_label}块渲染失败，已切换为对象级缺失提示并重新渲染。"
         self.lifecycle.record_event(
             switched, event_type="file_registered", stage="rendering",
-            message=f"{object_label}块渲染失败，已切换为对象级缺失提示并重新渲染。",
+            message=message,
             payload={"file_id": new_ir_file.id, "file_type": "document_ir", "document_ir_file_id": new_ir_file.id,
                      "degraded_from_document_ir_file_id": ir_file.id,
-                     "missing_notice_block_id": degrade_block_ids[0],
-                     "missing_notice_block_ids": degrade_block_ids,
-                     "failure_context": context},
+                     "missing_notice_block_id": all_block_ids[0],
+                     "missing_notice_block_ids": all_block_ids,
+                     "preflight_degraded_count": len(all_block_ids) if preflight_batch else 0,
+                     "failure_context": failure_context},
             trace_id=trace_id,
         )
         return switched, new_ir_file, ir_content, candidate
@@ -666,10 +772,10 @@ class WordRenderExecution:
         """
         context = failure_policy.worker_failure_evidence(error).get("failure_context")
         rasterizer = getattr(self.document_ir_service, "page_rasterizer", None)
+        # 严格白名单：仅允许显式可恢复渲染异常触发页级降级，内部缺陷不得伪装为降级草稿。
         if (not isinstance(context, dict) or context.get("source_page_index") is None or rasterizer is None
                 or is_translation_document_job_mode(job.mode)
-                or isinstance(error, (ApplicationError, OSError, MinerUError, TablePlaceholderError, DocumentIntegrityError,
-                                      SoftTimeLimitExceeded))):
+                or not isinstance(error, RECOVERABLE_PAGE_RENDER_ERRORS)):
             return None
         page_index = context["source_page_index"]
         already = {record.get("page_index") for record in document_ir.metadata.degraded_pages}

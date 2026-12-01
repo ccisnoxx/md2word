@@ -388,6 +388,25 @@ describe("document job quality evidence", () => {
     expect(summary.flags).toEqual([]);
     expect(summary.title).toContain("人工复核");
   });
+
+  it("formats strict_single_column/v1 and legacy layout strategies in evidence items", () => {
+    const job = buildJob(defaultAvailableActions, { result_file_id: "file_word" });
+    const cases: Array<[string, string]> = [
+      ["strict_single_column/v1", "严格单栏（strict_single_column/v1）"],
+      ["single_column_flow/v1", "单栏重排（single_column_flow/v1）"],
+      ["legacy_source_layout/v1", "旧源版式（legacy_source_layout/v1）"],
+    ];
+    for (const [strategy, expectedLabel] of cases) {
+      const summary = buildDocumentJobQualityEvidence(job, [
+        buildFile({
+          id: "file_word",
+          file_type: "generated_word",
+          metadata: { renderer_mode: "layout_v2", layout_strategy: strategy },
+        }),
+      ]);
+      expect(summary.evidenceItems).toContainEqual({ label: "排版策略", value: expectedLabel, mono: false });
+    }
+  });
 });
 
 describe("document language and four-state presentation helpers", () => {

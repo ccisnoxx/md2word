@@ -21,6 +21,7 @@ from app.main import create_app
 from app.services.document_ir.integrity import DocumentIntegrityError
 from app.services.document_ir.models import DocumentIR
 from app.services.failure_context import attach_failure_context
+from app.services.renderer.errors import TableRenderError
 from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY
 from app.services.renderer.render_evidence import validate_persisted_renderer_content
 from app.services.renderer.word_renderer import DocumentIRWordRenderer
@@ -308,7 +309,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 def fail_fragment_two(renderer_self, table, fragment, width, config, context, **kwargs):
                     if not failed_once["done"] and fragment.source.source_span.page_index == 1:
                         failed_once["done"] = True
-                        raise RuntimeError("simulated fragment 2 writer error")
+                        raise TableRenderError("table_render_failed", block_index=fragment.block_index)
                     return original_append(renderer_self, table, fragment, width, config, context, **kwargs)
 
                 provider = _make_continuation_provider() if mode == "en2zh" else None
@@ -396,7 +397,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 def fail_table_setup(renderer_self, document, rows, cols, width, config, **kwargs):
                     if not failed_once["done"]:
                         failed_once["done"] = True
-                        raise RuntimeError("simulated whole logical table setup error")
+                        raise TableRenderError("table_render_failed")
                     return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
 
                 provider = _make_continuation_provider() if mode == "en2zh" else None
@@ -471,7 +472,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
         def fail_once(renderer_self, document, rows, cols, width, config, **kwargs):
             if not failed_once["done"]:
                 failed_once["done"] = True
-                raise RuntimeError("simulated premerged table setup failure")
+                raise TableRenderError("table_render_failed")
             return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
 
         with patch.object(DocumentIRWordRenderer, "_add_configured_table", fail_once):
@@ -509,7 +510,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
         def fail_once(renderer_self, document, rows, cols, width, config, **kwargs):
             if not failed_once["done"]:
                 failed_once["done"] = True
-                raise RuntimeError("simulated mixed table setup failure")
+                raise TableRenderError("table_render_failed")
             return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
 
         with patch.object(DocumentIRWordRenderer, "_add_configured_table", fail_once):
@@ -554,8 +555,8 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 self.assertEqual(len(table_ids), 2)
                 self.assertEqual(len(ir.metadata.logical_table_groups), 2)
 
-                # 1. 跨组多块异常绝不允许降级。
-                cross_group_error = RuntimeError("cross-group failure")
+                # 1. 跨组多块异常即使属于可恢复表错误也绝不允许降级。
+                cross_group_error = TableRenderError("table_render_failed")
                 attach_failure_context(
                     cross_group_error,
                     operation_index=0,
@@ -589,6 +590,32 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 )
                 self.assertIsNone(degraded_integrity)
 
+                # 3. 未知内部程序缺陷（AttributeError/TypeError/IndexError/AssertionError/裸 RuntimeError）绝不允许降级。
+                for internal_error in (
+                    AttributeError("simulated internal attr bug"),
+                    TypeError("simulated internal type bug"),
+                    IndexError("simulated internal index bug"),
+                    KeyError("simulated_missing_key"),
+                    AssertionError("simulated assertion bug"),
+                    RuntimeError("simulated unclassified runtime bug"),
+                    ValueError("simulated unclassified value bug"),
+                ):
+                    with self.subTest(error_type=type(internal_error).__name__):
+                        attach_failure_context(
+                            internal_error,
+                            operation_index=0,
+                            operation_kind="logical_table",
+                            section_id="section:0001",
+                            block_ids=[table_ids[0]],
+                            source_page_index=0,
+                            unit_id="unit:test",
+                        )
+                        self.assertIsNone(
+                            execution.rendering._degrade_render_failure_object(
+                                job, ir_file, ir, internal_error, trace_id=None,
+                            )
+                        )
+
     def test_v8_translation_multihop_degradation_chain_and_tamper_guards(self) -> None:
         """验证翻译模式多跳对象级降级链可追溯复核，且环链/跨代/跨任务/非降级内容篡改均失败关闭。"""
         original_add_table = DocumentIRWordRenderer._add_configured_table
@@ -597,7 +624,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
         def fail_first_two_tables(renderer_self, document, rows, cols, width, config, **kwargs):
             if failure_count["count"] < 2:
                 failure_count["count"] += 1
-                raise RuntimeError(f"simulated table failure #{failure_count['count']}")
+                raise TableRenderError("table_render_failed")
             return original_add_table(renderer_self, document, rows, cols, width, config, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory:

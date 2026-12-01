@@ -10,6 +10,7 @@ from typing import Any
 
 from app.domains.resources.integrity import RENDER_RESOURCE_ERROR_CODES
 from app.services.document_ir.source_item_ledger import ANNOTATION_LEDGER_MISMATCH, LEDGER_RECOVERED, LIST_ITEM_LEDGER_MISMATCH
+from app.services.renderer.layout_plan import SUPPORTED_LAYOUT_STRATEGIES
 from app.services.renderer.logical_table_plan import (
     TABLE_RENDERING_VERSION, QUALITY_BLOCKERS, QUALITY_WARNINGS, SAFE_COUNT_KEYS,
 )
@@ -34,6 +35,7 @@ FIXED_FLAGS = frozenset({"formula_text_fallback", "image_group_uncertain", "capt
     "ir_docx_integrity:table_geometry_mismatch", "ir_docx_integrity:table_fragment_anchor_mismatch",
     "ir_docx_integrity:table_fragment_map_mismatch", "table_placeholder_integrity_failed", "table_noneditable_placeholder",
     "table_missing_source_notice", "image_missing_source_notice",
+    "ir_docx_integrity:strict_single_column_violated", "ir_docx_integrity:image_checksum_mismatch",
 }) | RENDER_EVIDENCE_CODES | QUALITY_BLOCKERS | QUALITY_WARNINGS | RENDER_RESOURCE_ERROR_CODES | TEMPLATE_CONFORMANCE_FLAGS
 COUNT_FLAG_RE = re.compile(r"(?:docx_latex_residue|docx_manual_list_markers|docx_plain_toc_entries|docx_unstyled_heading_candidates|final_promotional_page_filtered):[0-9]+\Z")
 
@@ -82,7 +84,9 @@ FAILURE_REASON_CODES = frozenset({
     "table_html_unsupported_structure", "table_placeholder_crop_failed", "table_placeholder_geometry_invalid",
     "table_placeholder_integrity_failed", "table_placeholder_source_unavailable", "table_structure_recovery_unavailable",
     "table_structure_recovery_limit",
-    "ValueError", "KeyError", "TypeError", "IndexError", "AttributeError", "UnicodeError", "OSError",
+    "image_decode_failed", "image_render_unfit", "formula_render_failed", "block_render_failed",
+    "InvalidImageStreamError", "UnexpectedEndOfFileError", "UnrecognizedImageError",
+    "ValueError", "KeyError", "TypeError", "IndexError", "AttributeError", "AssertionError", "UnicodeError", "OSError",
     "ZeroDivisionError", "OverflowError", "RuntimeError",
 })
 FAILURE_ID_RE = re.compile(r"[A-Za-z0-9:_-]{1,120}")
@@ -120,7 +124,7 @@ def build_renderer_event_summary(evidence: dict[str, Any]) -> dict[str, Any]:
         summary["schema_version"] = evidence["schema_version"]
     if evidence.get("renderer_mode") in {"layout_v2", "legacy_v1_fallback"}:
         summary["renderer_mode"] = evidence["renderer_mode"]
-    if evidence.get("layout_strategy") in {"legacy_source_layout/v1", "single_column_flow/v1"}:
+    if evidence.get("layout_strategy") in SUPPORTED_LAYOUT_STRATEGIES:
         summary["layout_strategy"] = evidence["layout_strategy"]
     for key in ("quality_flags", "layout_quality_flags", "blocking_quality_flags"):
         if key in evidence:

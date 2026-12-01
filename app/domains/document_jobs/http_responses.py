@@ -11,6 +11,7 @@ from app.core.errors import ApiError, ApplicationError, http_status_for
 from app.core.runtime import AppRuntime
 from app.domains.audit.models import ActorContext
 from app.domains.document_jobs.delivery_state import translation_qa_projection
+from app.domains.document_jobs.new_generation import derive_generation_counters
 from app.domains.document_jobs.models import (
     DocumentJobEventRecord,
     DocumentJobRecord,
@@ -73,8 +74,15 @@ def build_document_job_response(
 ) -> DocumentJobResponse:
     if available_actions is None:
         job, available_actions = runtime.document_job_use_cases.read_model.build_job_read_view(job, user=user)
+    counters = derive_generation_counters(job)
     return DocumentJobResponse(
-        **{**job.model_dump(mode="python"), **translation_qa_projection(job)},
+        **{
+            **job.model_dump(mode="python"),
+            **translation_qa_projection(job),
+            "failure_retry_count": counters.failure_retry_count,
+            "current_generation_retry_count": counters.current_generation_retry_count,
+            "manual_generation_count": counters.manual_generation_count,
+        },
         translation_mode=translation_mode_for_document_job_mode(job.mode),
         available_actions=available_actions,
     )

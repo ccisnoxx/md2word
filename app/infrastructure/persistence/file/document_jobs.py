@@ -12,7 +12,7 @@ from app.domains.document_jobs.new_generation import (
     GENERATION_REQUESTS_ENVELOPE, NewGenerationAcceptance, NewGenerationSubmission, NewGenerationLedgerEntry,
     TableValueColumnReplay, new_generation_file_ids, read_table_value_column_replay,
     NewGenerationCommitUnknownError, accept_new_generation, decode_generation_requests,
-    ensure_generation_ledger_not_patched, read_generation_request, replay_generation_request,
+    ensure_generation_ledger_not_patched, hydrate_job_from_payload, read_generation_request, replay_generation_request,
 )
 from app.domains.document_jobs.publication import (
     PUBLICATION_ENVELOPE, PublicationRecord, PublicationSubmission, commit_publication, decode_file_publications, validate_publication_history,
@@ -106,14 +106,14 @@ class FileDocumentJobRepository:
     @contextmanager
     def _locked_job(self, job_id: str) -> Iterator[tuple[Any, DocumentJobRecord]]:
         with self._locked_payload(job_id) as (connection, payload):
-            yield connection, DocumentJobRecord.model_validate(payload)
+            yield connection, hydrate_job_from_payload(payload)
 
     def get_document_job(self, job_id: str) -> DocumentJobRecord | None:
         path = self.backend.document_jobs_dir / job_id / "job.json"
         if not path.exists():
             return None
         payload = self.backend.read_json(path, {})
-        job = DocumentJobRecord.model_validate(payload)
+        job = hydrate_job_from_payload(payload)
         validate_history(job, decode_file_history(payload))
         validate_publication_history(job, decode_file_publications(payload))
         return job
@@ -122,7 +122,7 @@ class FileDocumentJobRepository:
         records: list[DocumentJobRecord] = []
         for path in sorted(self.backend.document_jobs_dir.glob("*/job.json")):
             payload = self.backend.read_json(path, {})
-            job = DocumentJobRecord.model_validate(payload)
+            job = hydrate_job_from_payload(payload)
             validate_history(job, decode_file_history(payload))
             validate_publication_history(job, decode_file_publications(payload))
             records.append(job)
@@ -172,12 +172,24 @@ class FileDocumentJobRepository:
             return updated
 
     def retry_document_job(
-        self, job_id: str, *, expected_retry_count: int, max_retries: int, **patch: Any,
+        self,
+        job_id: str,
+        *,
+        expected_retry_count: int,
+        max_retries: int,
+        max_total_generations: int | None = None,
+        **patch: Any,
     ) -> DocumentJobRecord | None:
         ensure_generation_ledger_not_patched(patch)
         with self._locked_payload(job_id) as (connection, payload):
-            updated = retry_job(DocumentJobRecord.model_validate(payload), expected_retry_count=expected_retry_count,
-                                max_retries=max_retries, generation_payload=payload, **patch)
+            updated = retry_job(
+                hydrate_job_from_payload(payload),
+                expected_retry_count=expected_retry_count,
+                max_retries=max_retries,
+                max_total_generations=max_total_generations,
+                generation_payload=payload,
+                **patch,
+            )
             if updated is not None:
                 self._write_job(connection, updated)
             return updated
@@ -264,24 +276,29 @@ class FileDocumentJobRepository:
     ) -> tuple[NewGenerationAcceptance, DocumentJobRecord] | None:
         with self._locked_payload(job_id) as (_, payload):
             entry = read_generation_request(payload, request_id=request_id, actor_id=actor_id)
-            result = (entry.acceptance, DocumentJobRecord.model_validate(payload)) if entry is not None else None
+            result = (entry.acceptance, hydrate_job_from_payload(payload)) if entry is not None else None
         return result
 
     def get_document_job_table_value_column_replay(
         self, job_id: str, generation: int,
     ) -> TableValueColumnReplay | None:
         with self._locked_payload(job_id) as (_, payload):
-            return read_table_value_column_replay(payload, job=DocumentJobRecord.model_validate(payload),
+            return read_table_value_column_replay(payload, job=hydrate_job_from_payload(payload),
                                                   generation=generation)
 
     def accept_document_job_new_generation(
-        self, job_id: str, *, submission: NewGenerationSubmission, max_retries: int,
+        self,
+        job_id: str,
+        *,
+        submission: NewGenerationSubmission,
+        max_manual_generations: int,
+        max_total_generations: int | None = None,
     ) -> tuple[NewGenerationAcceptance, DocumentJobRecord, bool]:
         from app.infrastructure.persistence.file.files import FileDocumentFileRepository
 
         files = FileDocumentFileRepository(self.backend)
         with self.backend.publication_lifecycle_lock(), self._locked_payload(job_id) as (payload, _):
-            job = DocumentJobRecord.model_validate(payload)
+            job = hydrate_job_from_payload(payload)
             prior = replay_generation_request(payload, submission)
             if prior is not None:
                 return prior.acceptance, job, True
@@ -292,8 +309,15 @@ class FileDocumentJobRepository:
                     file = files.get_document_file(file_id)
                     if file is not None:
                         current_files[file_id] = file
-                updated, entry = accept_new_generation(job, submission, current_files=current_files,
-                    max_retries=max_retries, now=utc_now())
+                updated, entry = accept_new_generation(
+                    job,
+                    submission,
+                    current_files=current_files,
+                    max_manual_generations=max_manual_generations,
+                    max_total_generations=max_total_generations,
+                    generation_payload=payload,
+                    now=utc_now(),
+                )
                 self._write_job(payload, updated, generation_entry=entry)
             return entry.acceptance, updated, False
 

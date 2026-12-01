@@ -25,6 +25,8 @@ from app.services.document_ir.table_value_column_review import TableValueColumnR
 from app.services.renderer.layout_plan import (
     LEGACY_LAYOUT_STRATEGY,
     SINGLE_COLUMN_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+    is_single_column_strategy,
     normalize_layout_strategy,
 )
 from scripts.dev import formal_mineru_conversion
@@ -63,15 +65,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-template", action="store_true", help="Generate without a Word template.")
     parser.add_argument(
         "--layout-strategy",
-        choices=(SINGLE_COLUMN_LAYOUT_STRATEGY, LEGACY_LAYOUT_STRATEGY),
+        choices=(
+            STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+            SINGLE_COLUMN_LAYOUT_STRATEGY,
+            LEGACY_LAYOUT_STRATEGY,
+        ),
         default=Settings().default_render_layout_strategy,
-        help="Word 输出排版策略，默认跟随服务端配置（single_column_flow/v1），可切回 legacy_source_layout/v1 对照旧双栏。",
+        help="Word 输出排版策略，默认跟随服务端配置（strict_single_column/v1），可切回 single_column_flow/v1 或 legacy_source_layout/v1。",
     )
     parser.add_argument(
         "--allow-missing-asset-notices",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="无可用源图时是否允许对象级可见缺失提示（默认在 single_column_flow/v1 下开启，legacy 策略下关闭）。",
+        help="无可用源图时是否允许对象级可见缺失提示（默认在单栏策略族下开启，legacy 策略下关闭）。",
     )
     parser.add_argument(
         "--use-mineru-header-footer",
@@ -144,7 +150,7 @@ def build_conversion_kwargs(args: argparse.Namespace, *, environ: dict[str, str]
     layout_strategy = normalize_layout_strategy(getattr(args, "layout_strategy", None))
     allow_missing_asset_notices = getattr(args, "allow_missing_asset_notices", None)
     if allow_missing_asset_notices is None:
-        allow_missing_asset_notices = layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        allow_missing_asset_notices = is_single_column_strategy(layout_strategy)
     kwargs: dict[str, object] = {
         "input_path": resolve_input_path(args.input_path, environ=environ),
         "output_path": args.output,

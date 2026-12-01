@@ -72,12 +72,20 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
 
 只有 `FileNotFoundError` 表示配置中心尚未接管；其他读取或解析失败必须继续作为明确错误传播，禁止从运行时文件和环境变量拼接绑定。
 
-## Scenario: Poppler 门禁与页面降级策略
+## Scenario: Poppler 门禁、单栏渲染策略、降级预算与代次配额
 
 - 生产判断只有 `Settings.production_like` 一处：`APP_ENV` 不属于 `dev`、`local`、`test`，或 `PUBLIC_DEPLOYMENT_MODE=single_tenant_public`。
 - `pdf_crop.poppler_tools_available()` 是工具判断的唯一实现。生产环境缺失时 `/health/ready` 报阻断项 `pdf_crop_tools_missing`，`run_document_worker.main()` 在启动 Celery 前抛错；开发环境只告警。不得放进 `worker_ready` 信号：Celery 的 `Signal.send` 会捕获接收方异常，Worker 仍继续运行。
-- `PAGE_DEGRADATION_MAX_RATIO`（默认 0.5，范围 `(0, 1]`）、`PAGE_DEGRADATION_ALLOW_SINGLE_PAGE`（默认 false）由 `build_runtime` 经 `app/composition/document_pipeline.py` 构造为 `PageDegradationPolicy` 并注入 converter，Worker 读取同一实例。单页文档只看开关，不看比例。
-- `RENDER_DEGRADATION_MAX_ATTEMPTS`（默认 5，范围 `0..20`）限制渲染阶段降级轮数；非法值在 `Settings` 构造时被拒绝。
+- `DEFAULT_RENDER_LAYOUT_STRATEGY`（默认 `"strict_single_column/v1"`，可选 `"single_column_flow/v1"` / `"legacy_source_layout/v1"`）控制新任务默认冻结的 Word 输出排版策略；历史已冻结任务继续按其 `request_snapshot.layout_strategy`（缺失为 `legacy_source_layout/v1`）执行与验真。
+- `PAGE_DEGRADATION_MAX_RATIO`（默认 `0.5`，范围 `(0, 1]`）、`PAGE_DEGRADATION_ALLOW_SINGLE_PAGE`（默认 `false`）由 `build_runtime` 经 `app/composition/document_pipeline.py` 构造为 `PageDegradationPolicy` 并注入 converter，Worker 读取同一实例。单页文档只看开关，不看比例。
+- 渲染降级预算配置（均在 `Settings` 构造时强校验）：
+  - `RENDER_DEGRADATION_MAX_ATTEMPTS`（默认 `5`，范围 `0..20`）：设为 `0` 时关闭全部渲染阶段降级（含单栏对象预检与写期对象/页级降级）；非零时约束页级降级轮数上限。
+  - `RENDER_OBJECT_DEGRADATION_MAX_ROUNDS`（默认 `32`，范围 `1..32`）：约束单栏策略族写期对象级降级的动态轮数硬上限，与 `review_content.py::MAX_DEGRADATION_CHAIN_HOPS = 32` 对齐。
+  - `RENDER_DEGRADATION_TIME_BUDGET_SECONDS`（默认 `120.0`，范围 `1.0..600.0`）：约束单次任务渲染对象预检与写期降级重渲染的累计耗时预算；超预算时失败关闭，不输出未经验真的残缺 DOCX。
+- 任务失败重试与人工新代配额配置（零 DDL 迁移，新计数存入 `DocumentJobRecord` JSON `payload`，`retry_count` 保持单调总代次号）：
+  - `P0_DOCUMENT_JOB_MAX_RETRIES`（默认 `2`）：约束单个任务在**当前人工代次内**的技术失败重试上限（`current_generation_retry_count`）；人工新代接纳后归零，不因技术重试耗尽人工新代机会。
+  - `DOCUMENT_JOB_MAX_MANUAL_GENERATIONS`（默认 `5`，范围 `0..20`）：约束任务允许的人工新代上限（`manual_generation_count`，覆盖普通新代与 `replay_table_value_columns` 同包重放）。
+  - `DOCUMENT_JOB_MAX_TOTAL_GENERATIONS`（默认 `20`，范围 `1..50`）：约束任务 `retry_count` 单调总代次的安全硬上限，同时保护失败重试与人工新代。
 
 ## API 初始化和 Worker 装配
 

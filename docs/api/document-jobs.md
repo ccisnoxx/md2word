@@ -136,7 +136,7 @@ direct：uploaded → parsing → parsed → ir_converting
 - 使用已验证的降级前根译文 IR 核验 `source_units == target_units` 与 AI 调用日志 `restored_sha256` 并向详情接口提供 `target` 侧表格译文对照，同时仍以最终 IR 反映真实 Word 渲染态与阻塞标记；
 - 仅在发生此类降级时，响应输出两个向后兼容可选字段：`content_snapshot.degraded_target_source_ir_file_id`（降级前根译文 IR 文件 ID）与降级块上的 `render_degradation: "missing_notice"`（未降级块与正常任务均省略）。
 
-内部管理员可向 `POST /api/v1/document-jobs/{job_id}/new-generation` 提交 `action: "replay_table_value_columns"`、`table_value_column_reviews`、`request_id`、`note` 和当前 `expected_source`。同包核定要求当前任务在试点名单中，并且当前报告、主件、原 PDF 和 MinerU 存档通过身份核对。无效核定在新代接纳前拒绝，当前代 DOCX 继续可下载。首次接受返回 `202`。同一请求重放返回 `200`，可用 `GET /api/v1/document-jobs/{job_id}/generation-requests/{request_id}` 对账。新代需重新生成 Word 并经过实物认证及既有审批流程。普通新代沿用原解析路径。
+内部管理员可向 `POST /api/v1/document-jobs/{job_id}/new-generation` 提交 `action: "replay_table_value_columns"`、`table_value_column_reviews`、`request_id`、`note` 和当前 `expected_source`。同包核定要求当前任务在试点名单中，并且当前报告、主件、原 PDF 和 MinerU 存档通过身份核对。无效核定在新代接纳前拒绝，当前代 DOCX 继续可下载。首次接受返回 `202`。同一请求重放返回 `200`，可用 `GET /api/v1/document-jobs/{job_id}/generation-requests/{request_id}` 对账。新代需重新生成 Word 并经过实物认证及既有审批流程。普通新代沿用原解析路径。人工新代使用独立的 `document_job_max_manual_generations` 配额（默认 `5`）及总代次安全上限 `document_job_max_total_generations`（默认 `20`），接纳后 `manual_generation_count` 与 `retry_count` 各 `+1` 并将 `current_generation_retry_count` 归零，不受此前技术失败重试次数消耗影响；超限时返回 `409 / new_generation_budget_exhausted`。
 
 恢复保留最终IR和资源快照，不重复已完成的解析或翻译。`quality_checking` 或尚未选定结果的 `uploading` 在现有replay触发时，可条件回到 `rendering` 重建丢失的字节并重新检查；恢复事件记录来源阶段，进度不下降。质量通过后，每次尝试先登记内部pending候选，再写独立对象路径；仓储原子选定第一份有效结果凭据，所有恢复者只登记其同一个文件并完成任务。已有凭据时不再重渲染、换件或重写对象。此机制不增加持续扫描器、租约或公开状态字段。
 
@@ -274,7 +274,7 @@ direct：uploaded → parsing → parsed → ir_converting
 ### `GET /api/v1/document-jobs/{job_id}`
 
 - 用途：读取任务详情。
-- 响应：`DocumentJobResponse`，包括状态、阶段、进度、中间产物 file id、失败诊断字段、retry count、`source_job_id`、删除元数据 `deleted_at` / `deleted_by` / `delete_reason`、request snapshot 和 `available_actions`。
+- 响应：`DocumentJobResponse`，包括状态、阶段、进度、中间产物 file id、失败诊断字段、`retry_count`（全仓单调递增总代次号）、只读分账计数 `failure_retry_count`（累计技术失败重试次数）/`current_generation_retry_count`（当前人工代次内技术失败重试次数）/`manual_generation_count`（人工新代次数）、`source_job_id`、删除元数据 `deleted_at` / `deleted_by` / `delete_reason`、request snapshot 和 `available_actions`。
 - 已删除任务仍可通过详情读取 metadata、事件和审计证据，但所有任务动作都会被禁用；默认列表不会返回已删除任务。
 - `available_actions` 是服务端对当前用户和任务状态的操作可用性判断，键包括原有七项以及 additive 的 `publish`。每个 action 返回：
 
@@ -387,6 +387,7 @@ CON-104 为 `download`/`publish` 增加只读 `disabled_reason_code`；下载成
 - 权限：Operator 只能提交原因并沿用原配置；Admin 可选择使用最新默认术语资产或指定 published 术语资产。Retry 当前不重新绑定模板或翻译配置。
 - 边界：Retry 只用于失败任务原地重试，不创建新任务，不等同于 clone。
 - 翻译失败的用户 Retry 原子增加 retry_count/generation，从已验证的权威不可变 source IR 重建全部新代批次，默认沿用原配置快照；不会重新包装或复用旧代成功译文。同代自动恢复才只重试失败叶子。
+- 失败重试仅检查 `current_generation_retry_count < p0_document_job_max_retries` 与 `retry_count < document_job_max_total_generations`，成功时原子递增 `retry_count`、`failure_retry_count` 与 `current_generation_retry_count`，不消耗人工新代配额；人工新代接纳后会重置 `current_generation_retry_count` 为 `0`。
 - direct 只能重选符号与排版规则，显式选择翻译术语被拒绝；沿用历史快照时不重新加载惰性的翻译字段。
 
 ### `POST /api/v1/document-jobs/{job_id}/clone`

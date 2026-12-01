@@ -182,7 +182,12 @@ class DocumentJobRepositoryProtocol(Protocol):
     """主记录元数据合同；所有写方法共享同 job 的局部序列化点。"""
 
     def accept_document_job_new_generation(
-        self, job_id: str, *, submission: NewGenerationSubmission, max_retries: int,
+        self,
+        job_id: str,
+        *,
+        submission: NewGenerationSubmission,
+        max_manual_generations: int,
+        max_total_generations: int | None = None,
     ) -> tuple[NewGenerationAcceptance, DocumentJobRecord, bool]: ...
     def get_document_job_generation_request(
         self, job_id: str, *, request_id: str, actor_id: str,
@@ -225,7 +230,13 @@ class DocumentJobRepositoryProtocol(Protocol):
         expected_document_ir_file_id: str, candidate: DocumentFileRecord,
     ) -> DocumentJobRecord | None: ...
     def retry_document_job(
-        self, job_id: str, *, expected_retry_count: int, max_retries: int, **patch: Any,
+        self,
+        job_id: str,
+        *,
+        expected_retry_count: int,
+        max_retries: int,
+        max_total_generations: int | None = None,
+        **patch: Any,
     ) -> DocumentJobRecord | None: ...
 
     def claim_document_job_preview(

@@ -20,6 +20,7 @@ from app.conversion.runtime.table_html_parser import HtmlCell, HtmlTable, parse_
 from app.services.document_ir.models import DocumentIRBlock
 from app.services.document_ir.table_annotations import annotation_items, is_table_context_annotation
 from app.services.renderer.block_evidence import LocalTarget, paragraph_target
+from app.services.renderer.errors import TableRenderError
 from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutStrategy
 from app.services.renderer.template_config import TemplateConfigPackage, TemplateParagraphStyleConfig
 from app.services.tables.html_normalizer import MAX_GRID_SLOTS
@@ -189,17 +190,6 @@ def table_config_for_columns(
         return template_config
     table_content = template_config.table_content.model_copy(update=style_updates)
     return template_config.model_copy(update={"table_content": table_content})
-
-
-class TableRenderError(ValueError):
-    """仅投影固定原因和当前 IR 数组索引，不回显 HTML、任意 ID 或内部异常。"""
-
-    def __init__(self, code: Literal["table_render_input", "table_render_geometry", "table_render_failed",
-                                     "table_build_limit", "table_html_encoding", "table_html_unsupported_structure"],
-                 *, block_index: int) -> None:
-        self.code = code
-        self.block_index = block_index
-        super().__init__(f"表格渲染失败：{code}，块索引={block_index}。")
 
 
 def iter_grid_rows(grid: TableGrid, *, block_index: int) -> Iterator[tuple[int, list[TableCell]]]:

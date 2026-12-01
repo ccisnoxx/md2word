@@ -175,7 +175,11 @@ class DocumentJobPublication:
                     raise NewGenerationConflict("table_value_column_review_disabled")
                 if translation_mode_for_document_job_mode(job.mode) != "direct":
                     raise NewGenerationConflict("table_value_column_review_mode_unsupported")
-            reason = new_generation_eligibility_reason(job, max_retries=self.settings.p0_document_job_max_retries)
+            reason = new_generation_eligibility_reason(
+                job,
+                max_manual_generations=self.settings.document_job_max_manual_generations,
+                max_total_generations=self.settings.document_job_max_total_generations,
+            )
             if reason is not None:
                 raise NewGenerationConflict(reason)
             result_file = self.access.review_api_file(job, conflict_reason="new_generation_source_changed")
@@ -197,7 +201,8 @@ class DocumentJobPublication:
                     source_file=source, audit_id="audit_" + uuid4().hex, trace_id=trace_id,
                     table_value_column_replay=replay, table_value_column_request_sha256=review_sha256,
                     table_value_column_files=replay_files),
-                max_retries=self.settings.p0_document_job_max_retries)
+                max_manual_generations=self.settings.document_job_max_manual_generations,
+                max_total_generations=self.settings.document_job_max_total_generations)
         except NewGenerationConflict as error:
             message = (LEGACY_INTERNAL_ONLY_MESSAGE if error.reason_code == "legacy_internal_only"
                        else "新代请求条件已变化，请重新读取。")

@@ -67,13 +67,26 @@ class Settings(BaseSettings):
     oss_file_retention_days: int = 90
     pdf_upload_max_pages: int = 200
     p0_document_job_timeout_seconds: int = 1200
+    # 同一人工代次内的技术失败重试次数上限（与人工新代配额解耦）。
     p0_document_job_max_retries: int = 2
+    # 单任务人工新代（含表格值列核定同包重放）配额上限。
+    document_job_max_manual_generations: int = Field(default=5, ge=0, le=20)
+    # 单任务总代次（retry_count）绝对安全上限，防止重试与人工新代叠加失控。
+    document_job_max_total_generations: int = Field(default=20, ge=1, le=50)
     page_degradation_max_ratio: float = Field(default=0.5, gt=0, le=1)
     page_degradation_allow_single_page: bool = False
-    # 每轮都要完整重渲染，上限防止耗尽 Worker 时限；0 表示关闭渲染阶段降级。
+    # 每轮都要完整重渲染，上限防止耗尽 Worker 时限；0 表示关闭全部渲染阶段降级，同时限制页级降级轮数。
     render_degradation_max_attempts: int = Field(default=5, ge=0, le=20)
-    # 新任务默认采用纵向单栏自然重排；可通过环境变量切回 legacy_source_layout/v1。
-    default_render_layout_strategy: Literal["legacy_source_layout/v1", "single_column_flow/v1"] = "single_column_flow/v1"
+    # 单栏对象级写期兜底硬上限（与复核降级链跳数上限 32 对齐）；预检阶段可单跳批量收敛任意多坏对象。
+    render_object_degradation_max_rounds: int = Field(default=32, ge=1, le=32)
+    # 渲染阶段对象预检与降级重渲染总耗时预算（秒），避免异常大文档耗尽 Worker 时限。
+    render_degradation_time_budget_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
+    # 新任务默认采用严格纵向单栏流；可通过环境变量切回 single_column_flow/v1 或 legacy_source_layout/v1。
+    default_render_layout_strategy: Literal[
+        "legacy_source_layout/v1",
+        "single_column_flow/v1",
+        "strict_single_column/v1",
+    ] = "strict_single_column/v1"
     document_jobs_worker_backend: Literal["disabled", "celery", "eager"] = "disabled"
     document_table_value_pdf_binding_enabled: bool = False
     document_table_value_pdf_binding_company_allowlist: frozenset[

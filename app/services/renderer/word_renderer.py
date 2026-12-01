@@ -29,8 +29,8 @@ from app.services.renderer.native_table_renderer import WordNativeTableRendererM
 from app.services.renderer.page_layout_renderer import WordPageLayoutMixin
 from app.services.renderer.image_evidence import caption_bookmark_inventory, new_image_report, finish_image_report
 from app.services.renderer.layout_plan import (
-    LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY, TEXT_ANNOTATION_ROLES, LayoutStrategy,
-    build_image_plan, text_annotations,
+    LEGACY_LAYOUT_STRATEGY, TEXT_ANNOTATION_ROLES, LayoutStrategy,
+    build_image_plan, is_single_column_strategy, text_annotations,
 )
 from app.services.renderer.block_evidence import RenderCollector, WordRenderResult, ItemEvidence, paragraph_target
 from app.services.renderer.block_anchors import bookmark_inventory, materialize_block_anchors
@@ -178,7 +178,7 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
             document, preserve_header=not template_config.header.enabled, preserve_footer=not template_config.footer.enabled,
         )
         self._apply_page_setup(document, template_config)
-        if prepared.layout_plan.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY:
+        if is_single_column_strategy(prepared.layout_plan.layout_strategy):
             self._configure_document_styles(document.styles, template_config)
         self._apply_header_footer(document, template_config, logo_bytes=logo_content)
         self._apply_document_settings(document, document_ir)
@@ -216,7 +216,7 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
         assets_by_id, image_loader = render_context.assets, render_context.image_loader
         try:
             if operation.kind == "section":
-                single_column = prepared.layout_plan.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+                single_column = is_single_column_strategy(prepared.layout_plan.layout_strategy)
                 if operation.start_kind != "initial":
                     section = document.add_section(WD_SECTION_START.NEW_PAGE if operation.start_kind == "new_page" else WD_SECTION_START.CONTINUOUS)
                     if operation.start_kind == "continuous" or single_column:

@@ -26,10 +26,11 @@ from app.services.renderer.datasheet_semantics import (
     standalone_figure_caption_regex,
 )
 from app.services.renderer.layout_plan import (
-    LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY,
+    LEGACY_LAYOUT_STRATEGY,
     LayoutPage, LayoutPlan, LayoutRegion, LayoutStrategy,
     build_image_plan, complete_two_column_tails, image_annotations,
-    is_exclusive_degraded_block, is_exclusive_page, split_two_col_blocks, text_annotation_style, text_annotations,
+    is_exclusive_degraded_block, is_exclusive_page, is_single_column_strategy,
+    split_two_col_blocks, text_annotation_style, text_annotations,
 )
 from app.services.renderer.semantic_text import (
     infer_heading_level, is_list_item_text, is_toc_title_text, looks_like_heading_text, parse_toc_entry_text,
@@ -623,7 +624,7 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
     figure_section_ids = {block.id for headings in figure_sections.values() for block in headings}
     consumed_images = set()
     legacy = layout_plan.mode == "legacy_v1_fallback"
-    single_column = layout_plan.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+    single_column = is_single_column_strategy(layout_plan.layout_strategy)
 
     def section(page, *, columns=1, start="initial", landscape=False):
         section_id = f"section_{len(sections)}"

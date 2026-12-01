@@ -648,11 +648,13 @@ function buildDocumentJobQualityEvidenceItems(
   const layoutStrategy = readString(resultMetadata.layout_strategy);
   if (layoutStrategy) {
     const strategyLabel =
-      layoutStrategy === "single_column_flow/v1"
-        ? "单栏重排（single_column_flow/v1）"
-        : layoutStrategy === "legacy_source_layout/v1"
-          ? "旧源版式（legacy_source_layout/v1）"
-          : layoutStrategy;
+      layoutStrategy === "strict_single_column/v1"
+        ? "严格单栏（strict_single_column/v1）"
+        : layoutStrategy === "single_column_flow/v1"
+          ? "单栏重排（single_column_flow/v1）"
+          : layoutStrategy === "legacy_source_layout/v1"
+            ? "旧源版式（legacy_source_layout/v1）"
+            : layoutStrategy;
     addEvidenceItem(items, "排版策略", strategyLabel, false);
   }
   addEvidenceItem(items, "Layout pages", readDisplayValue(resultMetadata.layout_page_count ?? irMetadata.layout_page_count), true);

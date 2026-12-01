@@ -4329,6 +4329,13 @@
             "title": "Created By",
             "type": "string"
           },
+          "current_generation_retry_count": {
+            "default": 0,
+            "description": "当前人工代次内的技术失败重试次数。",
+            "readOnly": true,
+            "title": "Current Generation Retry Count",
+            "type": "integer"
+          },
           "debug_full_text_enabled": {
             "default": false,
             "title": "Debug Full Text Enabled",
@@ -4440,6 +4447,13 @@
             "description": "仅任务详情接口填充；列表等其他接口恒为 null。",
             "readOnly": true
           },
+          "failure_retry_count": {
+            "default": 0,
+            "description": "任务累计技术失败重试次数。",
+            "readOnly": true,
+            "title": "Failure Retry Count",
+            "type": "integer"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -4450,6 +4464,13 @@
             },
             "title": "Image Asset File Ids",
             "type": "array"
+          },
+          "manual_generation_count": {
+            "default": 0,
+            "description": "任务累计人工新代次数（含表格值列核定同包重放）。",
+            "readOnly": true,
+            "title": "Manual Generation Count",
+            "type": "integer"
           },
           "mineru_batch_id": {
             "anyOf": [

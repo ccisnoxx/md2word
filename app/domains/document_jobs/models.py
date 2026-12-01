@@ -163,6 +163,9 @@ class DocumentJobRecord(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     retry_count: int = 0
+    failure_retry_count: StrictInt | None = Field(default=None, ge=0)
+    current_generation_retry_count: StrictInt | None = Field(default=None, ge=0)
+    manual_generation_count: StrictInt | None = Field(default=None, ge=0)
     timeout_at: datetime | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None

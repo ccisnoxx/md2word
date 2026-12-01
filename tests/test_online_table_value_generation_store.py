@@ -78,7 +78,7 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
         for kind in ("file", "sqlite"):
             with self.subTest(kind=kind), self._verified_submission(kind) as (jobs, files, current, submission):
                 receipt, accepted, replayed = jobs.accept_document_job_new_generation(
-                    current.id, submission=submission, max_retries=3)
+                    current.id, submission=submission, max_manual_generations=3)
                 self.assertFalse(replayed)
                 self.assertEqual((accepted.status, accepted.stage, accepted.retry_count), ("running", "parsed", 1))
                 self.assertEqual(accepted.mineru_raw_result_file_id, current.mineru_raw_result_file_id)
@@ -92,13 +92,13 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
                 self.assertEqual(jobs.get_document_job_table_value_column_replay(current.id, 1),
                                  submission.table_value_column_replay)
                 same, _, replayed = jobs.accept_document_job_new_generation(
-                    current.id, submission=submission, max_retries=3)
+                    current.id, submission=submission, max_manual_generations=3)
                 self.assertTrue(replayed)
                 self.assertEqual(same, receipt)
                 with self.assertRaises(NewGenerationConflict) as reused:
                     jobs.accept_document_job_new_generation(current.id, submission=submission.model_copy(update={
                         "table_value_column_request_sha256": digest("另一批原格核定"),
-                    }), max_retries=3)
+                    }), max_manual_generations=3)
                 self.assertEqual(reused.exception.reason_code, "new_generation_request_conflict")
                 jobs.update_document_job(current.id, status="failed", stage="failed", failed_stage="ir_converting")
                 retried = jobs.retry_document_job(current.id, expected_retry_count=1, max_retries=3,
@@ -124,7 +124,7 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
                 json.dumps(original, ensure_ascii=False))
             submission = submission.model_copy(update={"table_value_column_replay": old_intent})
             receipt, accepted, _ = jobs.accept_document_job_new_generation(
-                current.id, submission=submission, max_retries=3)
+                current.id, submission=submission, max_manual_generations=3)
             reloaded = jobs.get_document_job_table_value_column_replay(current.id, accepted.retry_count)
             self.assertEqual(reloaded.model_dump(mode="json"), original)
             self.assertEqual(reloaded.value_column_replay_mode, "blocker")
@@ -138,7 +138,7 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
                 report = next(file for file in submission.table_value_column_files if file.file_type == "quality_report")
                 files.update_document_file(report.id, expires_at=utc_now() - timedelta(seconds=1))
                 with self.assertRaises(NewGenerationConflict) as expired:
-                    jobs.accept_document_job_new_generation(current.id, submission=submission, max_retries=3)
+                    jobs.accept_document_job_new_generation(current.id, submission=submission, max_manual_generations=3)
                 self.assertEqual(expired.exception.reason_code, "new_generation_source_changed")
                 self.assertEqual(jobs.get_document_job(current.id), current)
                 self.assertIsNone(jobs.get_document_job_generation_request(
@@ -152,7 +152,7 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
 
                 def accept(request):
                     try:
-                        return jobs.accept_document_job_new_generation(current.id, submission=request, max_retries=3)[0]
+                        return jobs.accept_document_job_new_generation(current.id, submission=request, max_manual_generations=3)[0]
                     except NewGenerationConflict:
                         return None
 
@@ -173,7 +173,7 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
             self.assertEqual(new_generation_request_sha256(job_id=current.id, actor_id=standard.actor_id,
                 expected_source=standard.expected_source, note=standard.note), v1)
             receipt, updated, _ = jobs.accept_document_job_new_generation(
-                current.id, submission=standard, max_retries=3)
+                current.id, submission=standard, max_manual_generations=3)
             self.assertEqual(receipt.submission_sha256, v1)
             self.assertEqual((updated.status, updated.stage), ("pending", "uploaded"))
             self.assertIsNone(updated.mineru_raw_result_file_id)
@@ -197,7 +197,7 @@ class OnlineTableValueGenerationStoreTests(V2PublicationFixture, TestCase):
                 host="unused", port=3306, user="unused", password="", database="unused"),
                 initialize=False, connect_factory=lambda: connection)
             jobs = MysqlDocumentJobRepository(backend)
-            receipt, updated, _ = jobs.accept_document_job_new_generation(current.id, submission=submission, max_retries=3)
+            receipt, updated, _ = jobs.accept_document_job_new_generation(current.id, submission=submission, max_manual_generations=3)
             locks = [(statement, args[0]) for statement, args in connection.sql if "FOR UPDATE" in statement]
             self.assertIn("FROM document_jobs", locks[0][0])
             self.assertEqual(locks[0][1], current.id)

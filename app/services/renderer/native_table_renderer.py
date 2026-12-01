@@ -14,7 +14,8 @@ from docx.table import _Cell
 
 from app.conversion.docx_rules.formula import MathSpan, content_math_spans, formula_block_span
 from app.services.renderer.block_evidence import LocalTarget, paragraph_target
-from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY
+from app.services.renderer.errors import RecoverableRenderError
+from app.services.renderer.layout_plan import is_single_column_strategy
 from app.services.renderer.table_renderer import (
     TableRenderError,
     content_driven_column_widths,
@@ -162,8 +163,10 @@ class WordNativeTableRendererMixin:
                     try:
                         self._fill_native_grid_runs(cell.paragraphs[0], owner.runs, config,
                             reference_bookmarks=context.caption_bookmarks)
+                    except RecoverableRenderError:
+                        raise
                     except ValueError as error:
-                        # OOXML 拒绝非法字符时仍失败关闭，公开错误不携带单元格原文。
+                        # OOXML 拒绝非法字符时转为受控表格渲染失败，公开错误不携带单元格原文。
                         raise TableRenderError("table_render_failed", block_index=fragment.block_index) from error
                 self._format_table_cell(cell, header, config)
                 cursor = owner.column + owner.colspan
@@ -214,7 +217,7 @@ class WordNativeTableRendererMixin:
             collector.add(contract.anchor_block_id, [paragraph_target(paragraph, "body")])
         width = self._available_table_width(document)
         table_config = table_config_for_columns(config, unit.columns)
-        single_column_flow = context.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        single_column_flow = is_single_column_strategy(context.layout_strategy)
         unit_grids = [fragment.render.grid for fragment in unit.fragments if fragment.render is not None]
         column_widths = (
             content_driven_column_widths(unit_grids, unit.columns, width)
