@@ -1652,7 +1652,7 @@ export type DocumentReviewBlockItemResponse = {
   location: DocumentReviewLocationResponse;
   flags: DocumentReviewBlockFlagResponse[];
   table_ids: string[];
-  render_degradation?: "missing_notice" | null;
+  render_degradation?: "missing_notice" | "editable_transcript" | null;
 };
 
 export type DocumentReviewBlocksResponse = {
@@ -1726,7 +1726,7 @@ export type TableStructureReviewSummaryResponse = {
   source_pointer: string;
   page_number: number | null;
   reason: string;
-  preserved_as: "native" | "reference_image" | "pdf_crop" | "pdf_page" | "missing_notice";
+  preserved_as: "native" | "reference_image" | "pdf_crop" | "pdf_page" | "editable_transcript" | "missing_notice";
   severity: "warning" | "blocker";
   manual_review_required: true;
 };
@@ -2000,7 +2000,7 @@ export type DocumentQualityTableItemResponse = {
   references: DocumentQualityTableReferenceResponse[];
   outputs: DocumentQualityNativeTableResponse[];
   placeholders: DocumentQualityPlaceholderResponse[];
-  render_state: "native" | "placeholder" | "mixed" | "missing_notice" | "excluded_margin_artifact";
+  render_state: "native" | "placeholder" | "mixed" | "editable_transcript" | "missing_notice" | "excluded_margin_artifact";
   flags: DocumentQualityTableFlagResponse[];
   unknown_flag_count: number;
   status: DocumentJobQualityStatus;

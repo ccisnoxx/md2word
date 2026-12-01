@@ -87,6 +87,15 @@ class Settings(BaseSettings):
         "single_column_flow/v1",
         "strict_single_column/v1",
     ] = "strict_single_column/v1"
+    # 仅在 strict_single_column/v1 下生效：超宽原生表超出纵向最小可读宽度时自动切入单表横向单栏节。
+    render_wide_table_landscape_enabled: bool = True
+    # 图片双层资源预算：入库受控缩放与渲染期组级/累计媒体守卫共用同一套阈值。
+    image_max_pixels: int = Field(default=25_000_000, ge=100_000, le=100_000_000)
+    image_max_width: int = Field(default=12_000, ge=256, le=32_768)
+    image_max_height: int = Field(default=12_000, ge=256, le=32_768)
+    image_max_decoded_bytes: int = Field(default=64 * 1024 * 1024, ge=1 * 1024 * 1024, le=512 * 1024 * 1024)
+    image_max_group_bytes: int = Field(default=32 * 1024 * 1024, ge=1 * 1024 * 1024, le=256 * 1024 * 1024)
+    docx_max_media_bytes: int = Field(default=128 * 1024 * 1024, ge=4 * 1024 * 1024, le=512 * 1024 * 1024)
     document_jobs_worker_backend: Literal["disabled", "celery", "eager"] = "disabled"
     document_table_value_pdf_binding_enabled: bool = False
     document_table_value_pdf_binding_company_allowlist: frozenset[
@@ -379,3 +388,16 @@ class Settings(BaseSettings):
             if host and host not in hosts:
                 hosts.append(host)
         return tuple(hosts)
+
+    def image_resource_budget(self):
+        """构造入库与渲染共用的不可变图片资源预算。"""
+        from app.services.document_ir.mineru_package import ImageResourceBudget
+
+        return ImageResourceBudget(
+            max_image_pixels=self.image_max_pixels,
+            max_image_width=self.image_max_width,
+            max_image_height=self.image_max_height,
+            max_image_decoded_bytes=self.image_max_decoded_bytes,
+            max_image_group_bytes=self.image_max_group_bytes,
+            max_docx_media_bytes=self.docx_max_media_bytes,
+        )

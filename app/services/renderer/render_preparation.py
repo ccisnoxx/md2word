@@ -17,6 +17,13 @@ from docx.image.exceptions import (
 from docx.image.image import Image as DocxImage
 
 from app.services.document_ir.integrity import DocumentIntegrityError, build_page_counts, is_visible_body_block
+from app.services.document_ir.mineru_package import (
+    DEFAULT_IMAGE_RESOURCE_BUDGET,
+    ImageDecompressionBombError,
+    ImageResourceBudget,
+    image_exceeds_single_budget,
+    inspect_image_header,
+)
 from app.services.document_ir.logical_table_group import validate_logical_table_groups
 from app.services.document_ir.models import DocumentIR, DocumentIRAsset, DocumentIRBlock
 from app.services.document_ir.source_item_ledger import validate_source_item_ledgers
@@ -98,6 +105,7 @@ def preflight_single_column_render_objects(
     layout_strategy: LayoutStrategy,
     image_loader: Callable[[DocumentIRAsset], bytes | None],
     deadline_monotonic: float | None = None,
+    image_budget: ImageResourceBudget = DEFAULT_IMAGE_RESOURCE_BUDGET,
 ) -> RenderObjectPreflightResult:
     """渲染前单遍只读预检：收集全部可恢复坏表/坏图，严守完整性与缺失字节（V7）红线。"""
     if not is_single_column_strategy(layout_strategy) or document_ir.metadata.legacy_value_column_replay is not None:
@@ -253,6 +261,17 @@ def preflight_single_column_render_objects(
                 {"blocking_quality_flags": ["ir_docx_integrity:image_checksum_mismatch"]},
             )
         try:
+            header = inspect_image_header(
+                content,
+                hard_max_pixels=image_budget.hard_decompression_bomb_pixels,
+            )
+        except ImageDecompressionBombError:
+            bad_image_ids.append(block.id)
+            continue
+        if header is None or image_exceeds_single_budget(header.width, header.height, header.mode, image_budget):
+            bad_image_ids.append(block.id)
+            continue
+        try:
             decoded = DocxImage.from_blob(content)
         except _PREFLIGHT_IMAGE_ERRORS:
             bad_image_ids.append(block.id)
@@ -306,6 +325,8 @@ def prepare_render(
     resources: ResourceIdentity,
     *,
     layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY,
+    wide_table_landscape_enabled: bool = False,
+    template_margins_emu: tuple[int, int, int, int] | None = None,
 ) -> PreparedRender:
     """依次构建布局计划、内容表格计划、表格输入和 RenderPlan；每一步失败都带计划阶段定位后原样抛出。"""
 
@@ -339,7 +360,9 @@ def prepare_render(
     try:
         plan = build_render_plan(document_ir, layout_plan=layout_plan, effective_config=template_config,
             resource_identity=resources, table_models={key: value[0] for key, value in tables.items()},
-            table_strategies={key: value[1] for key, value in tables.items()}, logical_table_plan=table_plan)
+            table_strategies={key: value[1] for key, value in tables.items()}, logical_table_plan=table_plan,
+            wide_table_landscape_enabled=wide_table_landscape_enabled,
+            template_margins_emu=template_margins_emu)
         collector = RenderCollector(document_ir, plan)
     except (ValueError, TypeError, UnicodeError) as error:
         failure = render_contract_failure(error)

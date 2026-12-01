@@ -92,11 +92,15 @@ def build_document_pipeline(
 
     file_upload_service = platform.file_upload_service
     audit_service = platform.audit_service
-    document_ir_service = MinerUToDocumentIRService(pdf_crop_provider=PopplerPdfTableCropProvider(),
-                                                    page_rasterizer=PopplerPdfPageRasterizer(),
-                                                    degradation_policy=PageDegradationPolicy(
-                                                        max_page_ratio=settings.page_degradation_max_ratio,
-                                                        allow_single_page=settings.page_degradation_allow_single_page))
+    document_ir_service = MinerUToDocumentIRService(
+        image_budget=settings.image_resource_budget(),
+        pdf_crop_provider=PopplerPdfTableCropProvider(),
+        page_rasterizer=PopplerPdfPageRasterizer(),
+        degradation_policy=PageDegradationPolicy(
+            max_page_ratio=settings.page_degradation_max_ratio,
+            allow_single_page=settings.page_degradation_allow_single_page,
+        ),
+    )
     ai_provider_config_service = AiProviderConfigService(settings)
     mineru_config_service = MinerUConfigService(settings)
     translation_provider = build_translation_provider(

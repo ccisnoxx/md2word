@@ -37,7 +37,10 @@ QUALITY_BLOCKERS = frozenset({
     "table_fragment_missing", "table_render_layout_incompatible",
 })
 QUALITY_WARNINGS = frozenset({
-    "table_render_header_not_removed", "table_render_continuation_uncertain", "table_merge_geometry_repaired",
+    "table_render_header_not_removed",
+    "table_render_continuation_uncertain",
+    "table_merge_geometry_repaired",
+    "table_wide_exceeds_landscape",
 })
 SAFE_COUNT_KEYS = (
     "source_table_block_count", "output_table_count", "consumed_block_count", "fragment_count",

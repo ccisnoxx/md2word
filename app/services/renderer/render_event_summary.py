@@ -34,8 +34,9 @@ FIXED_FLAGS = frozenset({"formula_text_fallback", "image_group_uncertain", "capt
     "ir_docx_integrity:table_anchor_mismatch", "ir_docx_integrity:table_row_count_mismatch", "ir_docx_integrity:table_header_mismatch",
     "ir_docx_integrity:table_geometry_mismatch", "ir_docx_integrity:table_fragment_anchor_mismatch",
     "ir_docx_integrity:table_fragment_map_mismatch", "table_placeholder_integrity_failed", "table_noneditable_placeholder",
-    "table_missing_source_notice", "image_missing_source_notice",
+    "table_missing_source_notice", "table_editable_transcript_fallback", "image_missing_source_notice",
     "ir_docx_integrity:strict_single_column_violated", "ir_docx_integrity:image_checksum_mismatch",
+    "ir_docx_integrity:docx_media_budget_exceeded", "image_asset_downscaled",
 }) | RENDER_EVIDENCE_CODES | QUALITY_BLOCKERS | QUALITY_WARNINGS | RENDER_RESOURCE_ERROR_CODES | TEMPLATE_CONFORMANCE_FLAGS
 COUNT_FLAG_RE = re.compile(r"(?:docx_latex_residue|docx_manual_list_markers|docx_plain_toc_entries|docx_unstyled_heading_candidates|final_promotional_page_filtered):[0-9]+\Z")
 
@@ -84,7 +85,7 @@ FAILURE_REASON_CODES = frozenset({
     "table_html_unsupported_structure", "table_placeholder_crop_failed", "table_placeholder_geometry_invalid",
     "table_placeholder_integrity_failed", "table_placeholder_source_unavailable", "table_structure_recovery_unavailable",
     "table_structure_recovery_limit",
-    "image_decode_failed", "image_render_unfit", "formula_render_failed", "block_render_failed",
+    "image_decode_failed", "image_render_unfit", "image_budget_exceeded", "formula_render_failed", "block_render_failed",
     "InvalidImageStreamError", "UnexpectedEndOfFileError", "UnrecognizedImageError",
     "ValueError", "KeyError", "TypeError", "IndexError", "AttributeError", "AssertionError", "UnicodeError", "OSError",
     "ZeroDivisionError", "OverflowError", "RuntimeError",
@@ -256,7 +257,7 @@ REPORT_CODES = frozenset({
     "legacy_page_index_coerced", "mineru_page_order_nonmonotonic", "mineru_bbox_missing", "mineru_bbox_invalid",
     "report_limit_exceeded", "mineru_margin_payload_empty", "mineru_merged_paragraph_empty", "missing_image_asset", "invalid_image_asset",
     "missing_table_reference", "invalid_table_reference", "empty_table_html", "invalid_table_html", "invalid_table_merge", "suspicious_table_html",
-    "image_asset_normalized", "image_asset_pdf_fallback", "render_failed",
+    "image_asset_normalized", "image_asset_downscaled", "image_asset_pdf_fallback", "render_failed",
 })
 REPORT_REASONS = frozenset({
     "absolute_or_traversal", "actual_expanded_bytes", "ambiguous_asset_reference", "conflicting_index",
@@ -272,6 +273,7 @@ REPORT_REASONS = frozenset({
     "type_too_long", "unaccounted_normalization", "unreadable_archive", "unreadable_json", "unreadable_or_unsupported_image",
     "unsupported_tag", "unsupported_top_level", "wrong_length_or_type", "final_promotional_page",
     "explicit_table_placeholder", "strict_empty_table_placeholder", "word_incompatible_raster", "merged_paragraph_residue",
+    "image_budget_exceeded", "image_decompression_bomb",
 })
 REPORT_DETAIL_VALUES = {
     "code": REPORT_CODES,

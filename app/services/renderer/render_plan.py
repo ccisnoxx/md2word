@@ -27,6 +27,7 @@ from app.services.renderer.datasheet_semantics import (
 )
 from app.services.renderer.layout_plan import (
     LEGACY_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
     LayoutPage, LayoutPlan, LayoutRegion, LayoutStrategy,
     build_image_plan, complete_two_column_tails, image_annotations,
     is_exclusive_degraded_block, is_exclusive_page, is_single_column_strategy,
@@ -443,6 +444,21 @@ class TableAnnotationPlan(RenderContract):
     reason: Literal["table_annotation_coalesced"] | None = None
 
 
+class TableLayoutPolicy(RenderContract):
+    """冻结最终原生表格排版策略；计划、writer 与实物校验三方共用同一数据。"""
+
+    policy_version: Literal["table-layout-policy/v1"] = "table-layout-policy/v1"
+    width_strategy: Literal["content_driven", "five_column_weighted", "equal_or_minimum"]
+    page_orientation: Literal["portrait", "landscape"]
+    usable_width_emu: int
+    column_widths_emu: list[int]
+    header_rows: int
+    row_cant_split: list[bool]
+    cell_margin_dxa: int | None = None
+    font_size_pt: float | None = None
+    wide_table_warning: bool = False
+
+
 class TableUnitPlan(RenderContract):
     unit_id: str
     logical_group_id: str
@@ -450,6 +466,7 @@ class TableUnitPlan(RenderContract):
     member_block_ids: list[str]
     fragments: list[TableFragmentPlan]
     annotations: list[TableAnnotationPlan]
+    layout_policy: TableLayoutPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RenderOperationV2(RenderOperation):
@@ -471,6 +488,10 @@ class RenderPlanV2(RenderPlan):
     layout_strategy: LayoutStrategy = Field(
         default=LEGACY_LAYOUT_STRATEGY,
         exclude_if=lambda value: value == LEGACY_LAYOUT_STRATEGY,
+    )
+    wide_table_landscape_enabled: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
     )
     decisions: list[RenderDecisionV2]
     operations: list[RenderOperationV2]
@@ -588,7 +609,8 @@ def semantic_page_break_block_id(page: LayoutPage, *, regions: list[LayoutRegion
 
 def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, effective_config: TemplateConfigPackage,
                       resource_identity: ResourceIdentity, table_strategies: dict[str, str] | None = None,
-                      table_models: dict[str, Any] | None = None) -> RenderPlan:
+                      table_models: dict[str, Any] | None = None,
+                      landscape_table_block_ids: frozenset[str] = frozenset()) -> RenderPlan:
     """在 Word 对象创建前冻结顺序、分节与策略；不修改源 IR。"""
     ids = [block.id for block in document_ir.blocks]
     if len(ids) != len(set(ids)) or any(not value for value in ids):
@@ -644,18 +666,61 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
     current = None
     previous_landscape = False
     previous_exclusive = False
+    current_landscape = False
+    section_has_body = False
+    use_per_table_landscape = bool(single_column and not legacy and landscape_table_block_ids)
+
+    def _switch_section_orientation(page: LayoutPage, target_landscape: bool) -> None:
+        nonlocal current, current_landscape, section_has_body
+        if target_landscape == current_landscape:
+            return
+        if not section_has_body and sections:
+            # 当前节尚未输出任何正文块时原地更新方向，避免产生前导空白页。
+            sections[-1].orientation = "landscape" if target_landscape else "portrait"
+            for op in reversed(operations):
+                if op.kind == "configure_page" and op.section_id == current:
+                    op.landscape = target_landscape
+                    break
+            else:
+                operations.append(RenderOperation(
+                    kind="configure_page", section_id=current, source_page_index=page.index, landscape=target_landscape,
+                ))
+        else:
+            current = section(page, columns=1, start="new_page", landscape=target_landscape)
+            operations.append(RenderOperation(
+                kind="configure_page", section_id=current, source_page_index=page.index, landscape=target_landscape,
+            ))
+            section_has_body = False
+        current_landscape = target_landscape
+
     for page_index, page in enumerate(layout_plan.pages):
         landscape = page.landscape
         # 独占页前后都开新页分节：分节继承前一节的单栏收尾，也不会在首页或末页多出空白页。
         exclusive = is_exclusive_page(page)
-        new_page = landscape != previous_landscape or exclusive or previous_exclusive
-        if current is None or not legacy and new_page:
-            current = section(page, start="initial" if current is None else "new_page", landscape=landscape)
-        elif page.index not in sections[-1].source_page_indices:
-            sections[-1].source_page_indices.append(page.index)
+        if use_per_table_landscape:
+            new_page = exclusive or previous_exclusive
+            if current is None or new_page:
+                current = section(page, start="initial" if current is None else "new_page", landscape=landscape)
+                current_landscape = landscape
+                section_has_body = False
+                operations.append(RenderOperation(kind="configure_page", section_id=current,
+                    source_page_index=page.index, landscape=landscape))
+            else:
+                if page.index not in sections[-1].source_page_indices:
+                    sections[-1].source_page_indices.append(page.index)
+                if not current_landscape:
+                    operations.append(RenderOperation(kind="configure_page", section_id=current,
+                        source_page_index=page.index, landscape=landscape))
+        else:
+            new_page = landscape != previous_landscape or exclusive or previous_exclusive
+            if current is None or not legacy and new_page:
+                current = section(page, start="initial" if current is None else "new_page", landscape=landscape)
+            elif page.index not in sections[-1].source_page_indices:
+                sections[-1].source_page_indices.append(page.index)
+            if not legacy:
+                operations.append(RenderOperation(kind="configure_page", section_id=current,
+                    source_page_index=page.index, landscape=landscape))
         if not legacy:
-            operations.append(RenderOperation(kind="configure_page", section_id=current,
-                source_page_index=page.index, landscape=landscape))
             for kind, blocks, enabled, custom in (
                 ("header", page.header_blocks, config.header.enabled, False),
                 ("footer", page.footer_blocks + page.page_number_blocks, config.footer.enabled,
@@ -777,6 +842,8 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
                 if block is not None and block.type == "image":
                     if block.id in consumed_images:
                         continue
+                    if use_per_table_landscape:
+                        _switch_section_orientation(page, False)
                     span = spans[block.id]
                     block_ids = list(span.block_ids) if span.mode == "group" and IMAGE_GENERATION_POLICY == "grouped/v1" else [block.id]
                     for block_id in block_ids:
@@ -784,7 +851,15 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
                         decision.section_id, decision.region_id = current, f"page_{page.index}_region_{region_index}"
                     consumed_images.update(block_ids)
                 else:
+                    if use_per_table_landscape and block is not None:
+                        _switch_section_orientation(page, block.id in landscape_table_block_ids)
                     block_ids = [] if block is None else [block.id]
+                    for block_id in block_ids:
+                        decisions[block_id].section_id = current
+                if block_ids:
+                    if page.index not in sections[-1].source_page_indices:
+                        sections[-1].source_page_indices.append(page.index)
+                    section_has_body = True
                 operations.append(RenderOperation(kind="column_break" if block is None else "block", section_id=current,
                     block_ids=block_ids, page_width=page.width))
             if region.kind == "two_col":
@@ -902,16 +977,60 @@ def _build_render_plan_v1(document_ir: DocumentIR, *, layout_plan: LayoutPlan, e
 
 def build_render_plan(document_ir: DocumentIR, *, layout_plan: LayoutPlan, effective_config: TemplateConfigPackage,
                       resource_identity: ResourceIdentity, table_strategies: dict[str, str] | None = None,
-                      table_models: dict[str, Any] | None = None, logical_table_plan=None) -> RenderPlanV2:
+                      table_models: dict[str, Any] | None = None, logical_table_plan=None,
+                      wide_table_landscape_enabled: bool = False,
+                      template_margins_emu: tuple[int, int, int, int] | None = None) -> RenderPlanV2:
     """保留原普通调度，以唯一 unit 替换表操作；全部源 decision 保持一条。"""
     from dataclasses import replace
     from app.services.renderer.logical_table_plan import build_content_table_plan, table_unit_contracts
+    from app.services.renderer.table_renderer import (
+        compute_table_layout_policy_dict,
+        section_usable_dimensions_emu,
+        table_config_for_columns,
+    )
     tables = logical_table_plan or build_content_table_plan(document_ir, layout_plan)
+    effective_wide_landscape = bool(
+        wide_table_landscape_enabled and layout_plan.layout_strategy == STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY
+    )
+    portrait_usable = section_usable_dimensions_emu(
+        effective_config.page_setup, landscape=False, template_margins_emu=template_margins_emu,
+    )
+    landscape_usable = section_usable_dimensions_emu(
+        effective_config.page_setup, landscape=True, template_margins_emu=template_margins_emu,
+    )
+    unit_policies: dict[str, TableLayoutPolicy] = {}
+    landscape_anchor_ids: set[str] = set()
+    for native in tables.units:
+        policy_dict = (
+            compute_table_layout_policy_dict(
+                native,
+                table_content_style=effective_config.table_content,
+                layout_strategy=layout_plan.layout_strategy,
+                portrait_usable=portrait_usable,
+                landscape_usable=landscape_usable,
+                wide_table_landscape_enabled=effective_wide_landscape,
+            )
+            if layout_plan.mode == "layout_v2"
+            else None
+        )
+        if policy_dict is not None:
+            policy = TableLayoutPolicy.model_validate(policy_dict)
+            unit_policies[native.key] = policy
+            if policy.page_orientation == "landscape":
+                landscape_anchor_ids.add(document_ir.blocks[native.anchor_block_index].id)
     output_layout = replace(layout_plan, pages=tables.output_pages(layout_plan))
-    original = _build_render_plan_v1(document_ir, layout_plan=output_layout, effective_config=effective_config,
-        resource_identity=resource_identity, table_strategies=table_strategies, table_models=table_models)
-    units = table_unit_contracts(document_ir, tables)
+    original = _build_render_plan_v1(
+        document_ir, layout_plan=output_layout, effective_config=effective_config,
+        resource_identity=resource_identity, table_strategies=table_strategies, table_models=table_models,
+        landscape_table_block_ids=frozenset(landscape_anchor_ids),
+    )
+    units = [
+        unit.model_copy(update={"layout_policy": unit_policies.get(unit.unit_id)})
+        if unit.unit_id in unit_policies else unit
+        for unit in table_unit_contracts(document_ir, tables)
+    ]
     anchors = {unit.anchor_block_id: unit for unit in units}
+    native_by_id = {native.key: native for native in tables.units}
     decisions = {decision.block_id: decision for decision in original.decisions}
     sections = {section.section_id: section for section in original.sections}
     source_rank = {page.index: rank for rank, page in enumerate(layout_plan.pages)}
@@ -922,12 +1041,34 @@ def build_render_plan(document_ir: DocumentIR, *, layout_plan: LayoutPlan, effec
         if unit is not None:
             value.update(kind="logical_table", unit_id=unit.unit_id, block_ids=unit.member_block_ids)
             first = decisions[unit.anchor_block_id]
+            native = native_by_id[unit.unit_id]
+            policy = unit.layout_policy
+            synced_policy: dict[str, Any] | None = None
+            if policy is not None:
+                resolved_content_style = table_config_for_columns(
+                    effective_config, native.columns,
+                ).table_content.model_copy(update={"font_size": policy.font_size_pt}).model_dump(mode="json")
+                synced_policy = {
+                    "row_count": native.rows,
+                    "column_count": native.columns,
+                    "content_style": resolved_content_style,
+                    "width_strategy": policy.width_strategy,
+                    "page_orientation": policy.page_orientation,
+                    "usable_width_emu": policy.usable_width_emu,
+                    "header_rows": policy.header_rows,
+                    "repeat_first_row": policy.header_rows > 0,
+                    "cant_split_rows": all(policy.row_cant_split) if policy.row_cant_split else True,
+                    "cell_margin_dxa": policy.cell_margin_dxa,
+                    "font_size_pt": policy.font_size_pt,
+                    "wide_table_warning": policy.wide_table_warning,
+                }
             for block_id in unit.member_block_ids:
                 decision = decisions[block_id]
                 decision.mode, decision.table_strategy = "native_table", "standard"
                 decision.section_id, decision.region_id = first.section_id, first.region_id
+                if synced_policy is not None:
+                    decision.table_policy = dict(synced_policy)
             section = sections[first.section_id]
-            native = next(value for value in tables.units if value.key == unit.unit_id)
             pages = {fragment.source.source_span.page_index for fragment in native.fragments
                      if fragment.source.source_span.page_index is not None}
             section.source_page_indices = sorted(set(section.source_page_indices) | pages,
@@ -944,6 +1085,8 @@ def build_render_plan(document_ir: DocumentIR, *, layout_plan: LayoutPlan, effec
         table_units=[unit.model_dump(mode="json") for unit in units])
     if layout_plan.layout_strategy != LEGACY_LAYOUT_STRATEGY:
         value["layout_strategy"] = layout_plan.layout_strategy
+    if effective_wide_landscape:
+        value["wide_table_landscape_enabled"] = True
     return RenderPlanV2.model_validate({**value, "plan_sha256": content_hash(value)})
 
 

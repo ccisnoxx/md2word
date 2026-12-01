@@ -78,7 +78,9 @@ def _find_single_logical_table_group(document_ir: DocumentIR, block_ids: list[st
 
 
 def _degrade_table_blocks_to_missing_notice(candidate: DocumentIR, target_block_ids: list[str]) -> None:
-    """将目标表格块（单块或同逻辑表整组）统一转为可见缺失提示，去重登记并清理失效上游覆盖。"""
+    """将目标表格块（单块或同逻辑表整组）统一降级：含可读文本优先落可编辑转录，空表落缺失提示，并清理失效上游覆盖。"""
+    from app.services.renderer.table_renderer import extract_editable_table_transcript
+
     blocks_by_id = {block.id: block for block in candidate.blocks}
     target_id_set = set(target_block_ids)
     reviews_by_pointer = {
@@ -87,11 +89,19 @@ def _degrade_table_blocks_to_missing_notice(candidate: DocumentIR, target_block_
     notices_by_block = {
         notice.block_id: notice for notice in candidate.metadata.missing_asset_notices
     }
+    transcript_block_ids: set[str] = set()
 
     for block_id in target_block_ids:
         block = blocks_by_id[block_id]
+        transcript_lines = extract_editable_table_transcript(block.html)
         block.html = None
         block.metadata["missing_asset_notice"] = True
+        if transcript_lines:
+            block.text = "\n".join(transcript_lines)
+            block.metadata["editable_table_transcript"] = True
+            transcript_block_ids.add(block_id)
+        else:
+            block.metadata.pop("editable_table_transcript", None)
 
     matched_fragments = []
     degraded_fids: set[str] = set()
@@ -141,12 +151,17 @@ def _degrade_table_blocks_to_missing_notice(candidate: DocumentIR, target_block_
             fragment.upstream_coverage = None
         fragment.structure_recovery = "render_failed"
         owner_block.metadata["missing_asset_notice"] = True
+        preserved_as = (
+            "editable_transcript"
+            if fragment.block_id is not None and fragment.block_id in transcript_block_ids
+            else "missing_notice"
+        )
         reviews_by_pointer[span.json_pointer] = TableStructureReview(
             source_pointer=span.json_pointer,
             page_index=span.page_index,
             block_id=owner_id,
             reason="render_failed",
-            preserved_as="missing_notice",
+            preserved_as=preserved_as,
         )
         if owner_id not in notices_by_block:
             notices_by_block[owner_id] = MissingAssetNotice(
@@ -394,6 +409,8 @@ class WordRenderExecution:
             )
 
             layout_strategy = normalize_layout_strategy(rendering.request_snapshot.get("layout_strategy"))
+            wide_table_landscape_enabled = bool(rendering.request_snapshot.get("wide_table_landscape_enabled", False))
+            image_budget = self.settings.image_resource_budget()
 
             def render(job: DocumentJobRecord, document: DocumentIR):
                 return self.word_renderer.render_to_result(
@@ -412,6 +429,8 @@ class WordRenderExecution:
                         layout_asset_dir=render_resources.layout_asset_dir if render_resources is not None else None,
                         expected_layout_config_sha256=job.request_snapshot.get("template_layout_config_sha256"),
                         layout_strategy=layout_strategy,
+                        wide_table_landscape_enabled=wide_table_landscape_enabled,
+                        image_budget=image_budget,
                     ),
                 )
 
@@ -427,6 +446,7 @@ class WordRenderExecution:
                     layout_strategy=layout_strategy,
                     image_loader=self.placeholders.build_image_loader(rendering, document_ir),
                     deadline_monotonic=degradation_deadline,
+                    image_budget=image_budget,
                 )
                 if preflight.has_degradations and not preflight.budget_exceeded:
                     all_preflight_ids = [*preflight.table_block_ids, *preflight.image_block_ids]

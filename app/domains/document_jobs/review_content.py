@@ -122,6 +122,7 @@ class _Read:
     degraded_target_source_ir_file_id: str | None = None
     degraded_target_block_ids: set = field(default_factory=set)
     missing_notice_block_ids: set = field(default_factory=set)
+    render_degradation_by_block: dict = field(default_factory=dict)
     basis: DocumentIR | None = None
     mapping: object | None = None
     tables: list = field(default_factory=list)
@@ -265,7 +266,9 @@ def _verify_object_degradation_diff(pre_ir: DocumentIR, final_ir: DocumentIR) ->
         raise _conflict()
 
     degraded_table_block_ids: set[str] = set()
+    transcript_table_block_ids: set[str] = set()
     degraded_image_block_ids: set[str] = set()
+    from app.services.renderer.table_renderer import extract_editable_table_transcript
     for pre_block, final_block in zip(pre_ir.blocks, final_ir.blocks, strict=True):
         if pre_block.id != final_block.id:
             raise _conflict()
@@ -275,13 +278,31 @@ def _verify_object_degradation_diff(pre_ir: DocumentIR, final_ir: DocumentIR) ->
             continue
         if (pre_block.type == "table" and pre_block.html is not None and final_block.html is None
                 and final_block.metadata.get("missing_asset_notice") is True):
-            expected = pre_block.model_copy(update={
-                "html": None,
-                "metadata": {**pre_block.metadata, "missing_asset_notice": True},
-            }).model_dump(mode="python")
-            if expected != final_dump:
-                raise _conflict()
-            degraded_table_block_ids.add(pre_block.id)
+            if final_block.metadata.get("editable_table_transcript") is True:
+                expected_lines = extract_editable_table_transcript(pre_block.html)
+                if not expected_lines:
+                    raise _conflict()
+                expected = pre_block.model_copy(update={
+                    "html": None,
+                    "text": "\n".join(expected_lines),
+                    "metadata": {
+                        **pre_block.metadata,
+                        "missing_asset_notice": True,
+                        "editable_table_transcript": True,
+                    },
+                }).model_dump(mode="python")
+                if expected != final_dump:
+                    raise _conflict()
+                degraded_table_block_ids.add(pre_block.id)
+                transcript_table_block_ids.add(pre_block.id)
+            else:
+                expected = pre_block.model_copy(update={
+                    "html": None,
+                    "metadata": {**pre_block.metadata, "missing_asset_notice": True},
+                }).model_dump(mode="python")
+                if expected != final_dump:
+                    raise _conflict()
+                degraded_table_block_ids.add(pre_block.id)
         elif (pre_block.type == "image" and pre_block.asset_ref is not None and final_block.asset_ref is None
               and final_block.metadata.get("missing_asset_notice") is True):
             expected = pre_block.model_copy(update={
@@ -393,7 +414,11 @@ def _verify_object_degradation_diff(pre_ir: DocumentIR, final_ir: DocumentIR) ->
                     page_index=pre_frag.source_span.page_index,
                     block_id=pre_frag.render_owner_block_id,
                     reason="render_failed",
-                    preserved_as="missing_notice",
+                    preserved_as=(
+                        "editable_transcript"
+                        if pre_frag.block_id is not None and pre_frag.block_id in transcript_table_block_ids
+                        else "missing_notice"
+                    ),
                 )
                 if final_reviews.get(pointer) != expected_review:
                     raise _conflict()
@@ -764,6 +789,7 @@ def _load(service, job_id, user):
         read.degraded_target_source_ir_file_id = None
         read.degraded_target_block_ids = set()
         read.missing_notice_block_ids = set()
+        read.render_degradation_by_block = {}
         read.terms, read.batch_evidence, read.tables, read.references = [], [], [], []
         read.components = {key: _component("unavailable", "review_content_limit_exceeded") for key in (
             "source_content", "target_content", "translation", "preview", "mapping", "tables")}
@@ -771,16 +797,20 @@ def _load(service, job_id, user):
             read.components["translation"] = _component("not_applicable")
     if read.basis is not None:
         notice_ids = {notice.block_id for notice in read.basis.metadata.missing_asset_notices}
-        read.missing_notice_block_ids = {
-            block.id
-            for block in read.basis.blocks
-            if block.id in notice_ids
-            and block.metadata.get("missing_asset_notice") is True
-            and (
-                (block.type == "table" and block.html is None)
-                or (block.type == "image" and block.asset_ref is None)
-            )
-        }
+        degradation_map: dict[str, str] = {}
+        for block in read.basis.blocks:
+            if block.id not in notice_ids or block.metadata.get("missing_asset_notice") is not True:
+                continue
+            if block.type == "table" and block.html is None:
+                degradation_map[block.id] = (
+                    "editable_transcript"
+                    if block.metadata.get("editable_table_transcript") is True
+                    else "missing_notice"
+                )
+            elif block.type == "image" and block.asset_ref is None:
+                degradation_map[block.id] = "missing_notice"
+        read.render_degradation_by_block = degradation_map
+        read.missing_notice_block_ids = set(degradation_map)
     state = job.word_preview_state
     run = state.current_run if state else None
     private_identity = {"job": _job_identity(job), "batch": read.batch_identity,
@@ -870,7 +900,7 @@ def _block(read, block):
     return Block(block_id=block.id, order=block.order, block_type=block.type,
         source_type=source_type if source_type in safe_types else None, excerpt=text[:240],
         source_spans=_spans(read, block, entry), location=location, flags=flags, table_ids=[table.table_id for table in tables],
-        render_degradation="missing_notice" if block.id in read.missing_notice_block_ids else None)
+        render_degradation=read.render_degradation_by_block.get(block.id))
 
 
 def _text_parts(kind, side, field_name, text, *, unit_id=None, index=None, fragment_id=None):

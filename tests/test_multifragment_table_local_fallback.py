@@ -328,9 +328,9 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 blocks_body = outcome["review_blocks_body"]
                 table_blocks = [item for item in blocks_body["items"] if item["block_type"] == "table"]
                 self.assertEqual(len(table_blocks), 2)
-                # 仅第 2 片段被降级为 missing_notice，第 1 片段保持原生且不标记 render_degradation。
+                # 仅第 2 片段被降级为 editable_transcript（保留可读单元格转录），第 1 片段保持原生且不标记 render_degradation。
                 self.assertNotIn("render_degradation", table_blocks[0])
-                self.assertEqual(table_blocks[1].get("render_degradation"), "missing_notice")
+                self.assertEqual(table_blocks[1].get("render_degradation"), "editable_transcript")
                 if mode == "en2zh":
                     self.assertEqual(blocks_body["content_snapshot"]["translation"]["availability"], "available")
                     degrade_ev = next(
@@ -369,7 +369,8 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 expected_outro = "译文：Outro after multipage table." if mode == "en2zh" else "Outro after multipage table."
                 self.assertIn(expected_intro, texts)
                 self.assertIn(expected_outro, texts)
-                self.assertTrue(any("第 2 页" in t and "表格结构异常且无可用源图" in t for t in texts))
+                self.assertTrue(any("第 2 页" in t and "已保留可编辑文本转录" in t for t in texts))
+                self.assertTrue(any("Bandwidth" in t and "|" in t for t in texts))
 
                 meta = outcome["result_metadata"]
                 self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "mixed")
@@ -416,7 +417,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 blocks_body = outcome["review_blocks_body"]
                 table_blocks = [item for item in blocks_body["items"] if item["block_type"] == "table"]
                 self.assertEqual(len(table_blocks), 2)
-                self.assertTrue(all(item.get("render_degradation") == "missing_notice" for item in table_blocks))
+                self.assertTrue(all(item.get("render_degradation") == "editable_transcript" for item in table_blocks))
                 if mode == "en2zh":
                     self.assertEqual(blocks_body["content_snapshot"]["translation"]["availability"], "available")
                     degrade_ev = next(
@@ -447,11 +448,11 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 expected_outro = "译文：Outro after multipage table." if mode == "en2zh" else "Outro after multipage table."
                 self.assertIn(expected_intro, texts)
                 self.assertIn(expected_outro, texts)
-                self.assertTrue(any("第 1 页" in t and "表格结构异常且无可用源图" in t for t in texts))
-                self.assertTrue(any("第 2 页" in t and "表格结构异常且无可用源图" in t for t in texts))
+                self.assertTrue(any("第 1 页" in t and "已保留可编辑文本转录" in t for t in texts))
+                self.assertTrue(any("第 2 页" in t and "已保留可编辑文本转录" in t for t in texts))
 
                 meta = outcome["result_metadata"]
-                self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "missing_notice")
+                self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "editable_transcript")
                 self.assertEqual(meta["table_evidence"]["tables"][0]["status"], "blocked")
 
                 degrade_events = [
@@ -488,7 +489,8 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
         self.assertTrue(all(fragment.upstream_coverage is None for fragment in group.fragments))
         self.assertEqual(len(ir.metadata.missing_asset_notices), 1)
         meta = outcome["result_metadata"]
-        self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "missing_notice")
+        # 主片保留可编辑文本转录、空续片无文本落缺失提示，逻辑表整体状态为 mixed。
+        self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "mixed")
         validate_persisted_renderer_content(ir, outcome["docx"], meta)
 
     def test_v6_mixed_empty_continuation_owner_still_degrades_without_duplicate_notice(self) -> None:
@@ -521,7 +523,8 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
         ir = DocumentIR.model_validate_json(outcome["ir_bytes"])
         self.assertEqual(len(ir.metadata.missing_asset_notices), 1)
         meta = outcome["result_metadata"]
-        self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "missing_notice")
+        # 主片保留可编辑文本转录、空续片无文本落缺失提示，逻辑表整体状态为 mixed。
+        self.assertEqual(meta["table_evidence"]["tables"][0]["render_state"], "mixed")
         validate_persisted_renderer_content(ir, outcome["docx"], meta)
 
     def test_v7_cross_group_block_ids_and_integrity_error_refuse_object_degradation(self) -> None:
@@ -680,7 +683,7 @@ class MultiFragmentTableLocalFallbackTests(unittest.TestCase):
                 self.assertEqual(body["content_snapshot"]["translation"]["availability"], "available")
                 table_blocks = [item for item in body["items"] if item["block_type"] == "table"]
                 self.assertEqual(len(table_blocks), 2)
-                self.assertTrue(all(item.get("render_degradation") == "missing_notice" for item in table_blocks))
+                self.assertTrue(all(item.get("render_degradation") == "editable_transcript" for item in table_blocks))
                 snapshot_id = body["content_snapshot"]["snapshot_id"]
                 for table_block in table_blocks:
                     detail = client.get(

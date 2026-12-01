@@ -76,9 +76,11 @@ class WordPageLayoutMixin:
         template_config: TemplateConfigPackage,
         *,
         logo_bytes: bytes | None,
-    ) -> None:
+        max_docx_media_bytes: int | None = None,
+    ) -> int:
         if not document.sections:
-            return
+            return 0
+        embedded_bytes = 0
         section = document.sections[0]
         if template_config.header.enabled:
             paragraph = section.header.paragraphs[0] if section.header.paragraphs else section.header.add_paragraph()
@@ -92,9 +94,16 @@ class WordPageLayoutMixin:
                 alignment="left",
             )
             if logo_bytes is not None:
+                if max_docx_media_bytes is not None and len(logo_bytes) > max_docx_media_bytes:
+                    from app.services.document_ir.integrity import DocumentIntegrityError
+                    raise DocumentIntegrityError(
+                        "DocumentIR→DOCX",
+                        {"blocking_quality_flags": ["ir_docx_integrity:docx_media_budget_exceeded"]},
+                    )
                 run = paragraph.add_run()
                 try:
                     run.add_picture(io.BytesIO(logo_bytes), height=Cm(template_config.header.logo_height_cm or 1.0))
+                    embedded_bytes += len(logo_bytes)
                     paragraph.add_run("  ")
                 except (InvalidImageStreamError, UnexpectedEndOfFileError, UnrecognizedImageError):
                     paragraph.text = ""
@@ -120,7 +129,7 @@ class WordPageLayoutMixin:
                     self._add_complex_field(paragraph, " PAGE ", "1", footer_style)
                 self._add_positional_tab(paragraph, "right")
                 self._add_text_run(paragraph, template_config.footer.right_text, footer_style)
-                return
+                return embedded_bytes
 
             paragraph = section.footer.paragraphs[0] if section.footer.paragraphs else section.footer.add_paragraph()
             if template_config.footer.show_page_number and not paragraph.text.strip() and not paragraph.runs:
@@ -129,6 +138,7 @@ class WordPageLayoutMixin:
                 footer_paragraph.alignment = self._parse_alignment(template_config.footer.alignment or "center")
                 for run in footer_paragraph.runs:
                     self._apply_run_style(run, footer_style)
+        return embedded_bytes
 
     def _add_positional_tab(self, paragraph: Any, alignment: str) -> None:
         run = paragraph.add_run()

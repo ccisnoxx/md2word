@@ -8507,6 +8507,7 @@
               "native",
               "placeholder",
               "mixed",
+              "editable_transcript",
               "missing_notice",
               "excluded_margin_artifact"
             ],
@@ -9725,7 +9726,10 @@
           "render_degradation": {
             "anyOf": [
               {
-                "const": "missing_notice",
+                "enum": [
+                  "missing_notice",
+                  "editable_transcript"
+                ],
                 "type": "string"
               },
               {
@@ -17652,6 +17656,7 @@
               "reference_image",
               "pdf_crop",
               "pdf_page",
+              "editable_transcript",
               "missing_notice"
             ],
             "title": "Preserved As",

@@ -51,7 +51,7 @@ class ImageRenderError(RecoverableRenderError):
 
     def __init__(
         self,
-        code: Literal["image_decode_failed", "image_render_unfit"],
+        code: Literal["image_decode_failed", "image_render_unfit", "image_budget_exceeded"],
         *,
         block_index: int | None = None,
     ) -> None:

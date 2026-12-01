@@ -249,7 +249,7 @@
                   </el-tag>
                   <el-tag
                     size="small"
-                    :type="tableItem.render_state === 'missing_notice' ? 'danger' : 'info'"
+                    :type="tableItem.render_state === 'missing_notice' || tableItem.render_state === 'editable_transcript' ? 'danger' : 'info'"
                     effect="plain"
                   >
                     {{ tableRenderStateText[tableItem.render_state] || tableItem.render_state }}
@@ -265,6 +265,9 @@
               </div>
               <p v-if="tableItem.render_state === 'missing_notice'" class="missing-notice-banner">
                 该表格结构异常且无可用源图，Word 草稿中已输出可见缺失提示并阻断正式发布，请对照源 PDF 手动补表。
+              </p>
+              <p v-else-if="tableItem.render_state === 'editable_transcript'" class="missing-notice-banner">
+                该表格结构异常，Word 草稿中已保留 | 分隔的可编辑逐行文本转录（可在 Word 中一键“文本转换成表格”）并阻断正式发布，请对照源 PDF 核对后再排版。
               </p>
               <p class="table-grid-stats">
                 表头行：{{ tableItem.source_grid.header_rows.length ? tableItem.source_grid.header_rows.map((r) => r + 1).join("、") : "无" }} ·
@@ -356,7 +359,10 @@ const emit = defineEmits<{
 
 const locationBadge = computed(() => formatReviewLocationBadge(props.selectedBlock?.location));
 
-const isSelectedBlockMissingNotice = computed(() => props.selectedBlock?.render_degradation === "missing_notice");
+const isSelectedBlockMissingNotice = computed(
+  () => props.selectedBlock?.render_degradation === "missing_notice"
+    || props.selectedBlock?.render_degradation === "editable_transcript",
+);
 
 const isDegradedTranslationTableBlock = computed(() =>
   Boolean(

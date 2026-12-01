@@ -114,6 +114,7 @@ export const tableRenderStateText: Record<string, string> = {
   native: "原生可编辑表格",
   placeholder: "不可编辑图片占位",
   mixed: "原生与占位混合",
+  editable_transcript: "可编辑文本转录（待复核）",
   missing_notice: "缺失提示（无源图，待补表）",
   excluded_margin_artifact: "已排除页边噪声",
 };
@@ -123,6 +124,7 @@ export const tableStructurePreservedAsText: Record<TableStructureReviewSummaryRe
   reference_image: "参考图占位保留",
   pdf_crop: "源 PDF 裁图保留",
   pdf_page: "整页图像保留",
+  editable_transcript: "可编辑文本转录（阻断发布）",
   missing_notice: "可见缺失提示（阻断发布）",
 };
 

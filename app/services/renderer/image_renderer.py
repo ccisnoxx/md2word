@@ -17,12 +17,21 @@ from docx.shared import Twips
 
 from app.conversion.docx_rules.formula import sha256_text
 from app.services.document_ir.integrity import DocumentIntegrityError
+from app.services.document_ir.mineru_package import (
+    DEFAULT_IMAGE_RESOURCE_BUDGET,
+    ImageDecompressionBombError,
+    ImageResourceBudget,
+    estimate_decoded_image_bytes,
+    image_exceeds_single_budget,
+    inspect_image_header,
+)
 from app.services.document_ir.models import DocumentIRAsset, DocumentIRBlock
 from app.services.renderer.errors import ImageRenderError
 from app.services.renderer.image_evidence import (
-    IMAGE_TABLE_PREFIX, SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU, SINGLE_COLUMN_SIZING_POLICY,
-    expected_annotation, image_anchor, image_available_height, image_dimensions, image_missing_notice_text,
-    image_slots, section_geometry, single_column_image_width, single_image_width, source_image_position,
+    IMAGE_TABLE_PREFIX, SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU, SINGLE_COLUMN_SIZING_POLICIES,
+    SINGLE_COLUMN_SIZING_POLICY_V2, expected_annotation, group_caption_height_unfit, image_anchor,
+    image_available_height, image_dimensions, image_missing_notice_text, image_slots, section_geometry,
+    should_release_caption_keep_next, single_column_image_width, single_image_width, source_image_position,
 )
 from app.services.renderer.layout_plan import ImageSpan, image_annotations
 from app.services.renderer.block_evidence import LocalTarget, paragraph_target
@@ -35,6 +44,59 @@ _IMAGE_ERRORS = (InvalidImageStreamError, UnexpectedEndOfFileError, Unrecognized
 class WordImageRendererMixin:
     """无边框组和顺序单图共享逐图写入职责，不在写入阶段重新归组。"""
 
+    @staticmethod
+    def _reserve_docx_media_bytes(context: Any, size_bytes: int) -> None:
+        """累计统计单份 DOCX 嵌入媒体字节；超限直接失败关闭，防止 Worker OOM 或静默丢图。"""
+        if size_bytes <= 0:
+            return
+        budget: ImageResourceBudget = getattr(context, "image_budget", None) or DEFAULT_IMAGE_RESOURCE_BUDGET
+        next_total = getattr(context, "embedded_media_bytes", 0) + size_bytes
+        if next_total > budget.max_docx_media_bytes:
+            raise DocumentIntegrityError(
+                "DocumentIR→DOCX",
+                {"blocking_quality_flags": ["ir_docx_integrity:docx_media_budget_exceeded"]},
+            )
+        context.embedded_media_bytes = next_total
+
+    @staticmethod
+    def _load_and_check_image(
+        block: DocumentIRBlock,
+        assets_by_id: dict,
+        image_loader: ImageContentLoader,
+        budget: ImageResourceBudget,
+    ) -> tuple[bytes | None, Any, int]:
+        """按需加载单图并执行校验和、头检硬红线与单图资源预算检查。"""
+        asset = assets_by_id.get(block.asset_ref or "")
+        content = image_loader(asset) if asset is not None else None
+        decoded = None
+        decoded_bytes = 0
+        if content:
+            if (
+                asset is not None
+                and asset.checksum_sha256
+                and asset.checksum_sha256.removeprefix("sha256:") != hashlib.sha256(content).hexdigest()
+            ):
+                raise DocumentIntegrityError(
+                    "DocumentIR→DOCX",
+                    {"blocking_quality_flags": ["ir_docx_integrity:image_checksum_mismatch"]},
+                )
+            try:
+                header = inspect_image_header(
+                    content,
+                    hard_max_pixels=budget.hard_decompression_bomb_pixels,
+                )
+            except ImageDecompressionBombError:
+                raise ImageRenderError("image_budget_exceeded") from None
+            if header is not None:
+                if image_exceeds_single_budget(header.width, header.height, header.mode, budget):
+                    raise ImageRenderError("image_budget_exceeded")
+                decoded_bytes = estimate_decoded_image_bytes(header.width, header.height, header.mode)
+            try:
+                decoded = Image.from_blob(content)
+            except _IMAGE_ERRORS:
+                pass
+        return content, decoded, decoded_bytes
+
     def _render_image_span(self, document: Any, span: ImageSpan, blocks: list[DocumentIRBlock],
                            assets_by_id: dict, template_config: TemplateConfigPackage,
                            image_loader: ImageContentLoader, context: Any, *, page_width: float | None) -> None:
@@ -42,38 +104,50 @@ class WordImageRendererMixin:
         inputs = context.image_report["render_inputs"]
         mode = "group" if span.mode == "group" and inputs["generation_policy"] == "grouped/v1" else "single_sequence"
         reasons = list(span.reasons)
-        prepared = []
-        for block in blocks:
-            asset = assets_by_id.get(block.asset_ref or "")
-            content = image_loader(asset) if asset is not None else None
-            decoded = None
-            if content:
-                if (
-                    asset is not None
-                    and asset.checksum_sha256
-                    and asset.checksum_sha256.removeprefix("sha256:") != hashlib.sha256(content).hexdigest()
-                ):
-                    raise DocumentIntegrityError(
-                        "DocumentIR→DOCX",
-                        {"blocking_quality_flags": ["ir_docx_integrity:image_checksum_mismatch"]},
-                    )
-                try:
-                    decoded = Image.from_blob(content)
-                except _IMAGE_ERRORS:
-                    pass
-            prepared.append((content, decoded))
-        if mode == "group" and any(image is None for _, image in prepared):
-            noticed = context.missing_notice_image_ids
-            all_noticed = all(block.id in noticed for block, (_, image) in zip(blocks, prepared, strict=True) if image is None)
-            mode, reasons = "single_sequence", ["missing_notice" if all_noticed else "asset_unavailable"]
-        single_column_sizing = inputs.get("sizing_policy") == SINGLE_COLUMN_SIZING_POLICY
+        sizing_policy = inputs.get("sizing_policy")
+        single_column_sizing = sizing_policy in SINGLE_COLUMN_SIZING_POLICIES
+        is_v2_sizing = sizing_policy == SINGLE_COLUMN_SIZING_POLICY_V2
+        budget: ImageResourceBudget = getattr(context, "image_budget", None) or DEFAULT_IMAGE_RESOURCE_BUDGET
         min_slot_width = SINGLE_COLUMN_GROUP_MIN_INNER_WIDTH_EMU if single_column_sizing else 1
+        prepared: list[tuple[bytes | None, Any]] | None = None
         slots = None
+        width = 0
         if mode == "group":
-            width, slots = image_slots(blocks, page_width, geometry, single_column_sizing=single_column_sizing)
-            if width <= 0 or any(slot["inner_width"] < min_slot_width or min(image_dimensions(decoded.px_width, decoded.px_height,
-                    slot["inner_width"], geometry["effective_height"])) <= 0 for slot, (_, decoded) in zip(slots, prepared, strict=True)):
-                mode, reasons, slots = "single_sequence", ["image_size_unfit"], None
+            prepared = []
+            group_raw_bytes = 0
+            group_decoded_bytes = 0
+            for block in blocks:
+                content, decoded, decoded_bytes = self._load_and_check_image(block, assets_by_id, image_loader, budget)
+                group_raw_bytes += len(content or b"")
+                group_decoded_bytes += decoded_bytes
+                if is_v2_sizing and (
+                    group_raw_bytes > budget.max_image_group_bytes
+                    or group_decoded_bytes > budget.max_image_decoded_bytes
+                ):
+                    # 组级原始字节或解码内存超预算时立刻退回流式顺序单图并释放已加载缓存。
+                    mode, reasons, slots = "single_sequence", ["image_group_budget_exceeded"], None
+                    prepared.clear()
+                    prepared = None
+                    break
+                prepared.append((content, decoded))
+            if mode == "group" and prepared is not None and any(image is None for _, image in prepared):
+                noticed = context.missing_notice_image_ids
+                all_noticed = all(block.id in noticed for block, (_, image) in zip(blocks, prepared, strict=True) if image is None)
+                mode, reasons = "single_sequence", ["missing_notice" if all_noticed else "asset_unavailable"]
+            if mode == "group" and prepared is not None:
+                width, slots = image_slots(blocks, page_width, geometry, single_column_sizing=single_column_sizing)
+                if width <= 0 or any(slot["inner_width"] < min_slot_width or min(image_dimensions(decoded.px_width, decoded.px_height,
+                        slot["inner_width"], geometry["effective_height"])) <= 0 for slot, (_, decoded) in zip(slots, prepared, strict=True)):
+                    mode, reasons, slots = "single_sequence", ["image_size_unfit"], None
+                elif is_v2_sizing and group_caption_height_unfit(
+                    blocks,
+                    slots,
+                    [(decoded.px_width, decoded.px_height) for _, decoded in prepared],
+                    geometry,
+                    inputs["caption_style"],
+                    preserve_positions=context.preserve_annotation_positions,
+                ):
+                    mode, reasons, slots = "single_sequence", ["caption_height_unfit"], None
         record = context.image_records.get(span.id)
         if record is None:
             frozen = {"span_id": span.id, "geometry": geometry}
@@ -91,19 +165,48 @@ class WordImageRendererMixin:
         cells = None
         if mode == "group":
             cells = self._image_layout_cells(document, width, slots, entry["marker"], centered=single_column_sizing)
-        for index, (block, (content, decoded)) in enumerate(zip(blocks, prepared, strict=True)):
+        for index, block in enumerate(blocks):
+            if prepared is not None:
+                content, decoded = prepared[index]
+                # 逐项取出后立即清空槽位引用，降低组降级后的内存驻留。
+                prepared[index] = (None, None)
+            else:
+                content, decoded, _decoded_bytes = self._load_and_check_image(block, assets_by_id, image_loader, budget)
             annotations = image_annotations(block, preserve_positions=context.preserve_annotation_positions)
             if slots:
                 available = slots[index]["inner_width"]
+                caption_width_emu = slots[index]["inner_width"]
             elif single_column_sizing and decoded is not None:
                 available = single_column_image_width(block, decoded.px_width, page_width, geometry)
+                caption_width_emu = geometry["effective_width"]
             else:
                 available = single_image_width(block, page_width, geometry)
+                caption_width_emu = geometry["effective_width"]
             available_height = image_available_height(
-                block, geometry, annotation_count=len(annotations), single_column_sizing=single_column_sizing,
+                block,
+                geometry,
+                annotation_count=len(annotations),
+                single_column_sizing=single_column_sizing,
+                annotations=annotations,
+                available_width_emu=caption_width_emu,
+                caption_style=inputs["caption_style"],
+                sizing_policy=sizing_policy,
             )
-            self._write_image(document, cells[index] if cells else document, block, content, decoded,
-                              available, available_height, template_config, context, entry)
+            release_caption_keep = should_release_caption_keep_next(
+                annotations,
+                available_width_emu=caption_width_emu,
+                geometry=geometry,
+                caption_style=inputs["caption_style"],
+                sizing_policy=sizing_policy,
+                mode=mode,
+            )
+            self._write_image(
+                document, cells[index] if cells else document, block, content, decoded,
+                available, available_height, template_config, context, entry,
+                release_caption_keep=release_caption_keep,
+            )
+            content = None
+            decoded = None
 
     def _image_layout_cells(self, document: Any, width: int, slots: list[dict], marker: str, *, centered: bool = False) -> list:
         table = document.add_table(rows=1, cols=len(slots))
@@ -143,7 +246,8 @@ class WordImageRendererMixin:
 
     def _write_image(self, root: Any, container: Any, block: DocumentIRBlock, content: bytes | None,
                      decoded: Any, available_width: int, available_height: int,
-                     config: TemplateConfigPackage, context: Any, entry: dict) -> None:
+                     config: TemplateConfigPackage, context: Any, entry: dict, *,
+                     release_caption_keep: bool = False) -> None:
         annotations = image_annotations(block, preserve_positions=context.preserve_annotation_positions)
         paragraph = container.add_paragraph() if container is root else container.paragraphs[0]
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -158,6 +262,7 @@ class WordImageRendererMixin:
             width, height = image_dimensions(decoded.px_width, decoded.px_height, available_width, available_height)
             if min(width, height) <= 0:
                 raise ImageRenderError("image_render_unfit")
+            self._reserve_docx_media_bytes(context, len(content or b""))
             inline = paragraph.add_run().add_picture(io.BytesIO(content), width=width, height=height)
             # 客户端对省略距离可继承对象外距，必须显式清零以闭合 cell 内宽。
             for key in ("distT", "distB", "distL", "distR"):
@@ -183,7 +288,7 @@ class WordImageRendererMixin:
             annotation_anchor = image_anchor(block.id, field)
             expected_hash = expected_annotation(text, context.image_report["render_inputs"], context.caption_bookmarks)
             caption = container.add_paragraph()
-            caption.paragraph_format.keep_with_next = index < len(annotations) - 1
+            caption.paragraph_format.keep_with_next = False if release_caption_keep else (index < len(annotations) - 1)
             self._image_bookmark(caption, annotation_anchor, context, start=True)
             self._set_formula_source(root, block.id, field)
             if not self._fill_caption_paragraph(caption, text, config.caption, terminology=config.terminology, caption_bookmarks=context.caption_bookmarks):

@@ -131,10 +131,11 @@ direct：uploaded → parsing → parsed → ir_converting
 
 #### 译后对象级降级与复核内容接口（`/review/blocks`）
 
-当翻译任务在单栏渲染阶段触发对象级局部降级（将出错表格块 `block.html` 清空并转为 Word 可见缺失提示 `missing_notice`）后，`GET /api/v1/document-jobs/{job_id}/review/blocks` 与 `GET /api/v1/document-jobs/{job_id}/review/blocks/{block_id}` 沿最终 IR 元数据中的 `degraded_from_document_ir_file_id` 链（支持多跳、有环与跳数上限保护）核验并读取降级前根译文 IR：
-- 严格核对同租户/公司/任务、同源 PDF、同代次、同翻译批次与 AI 调用日志元数据，且两份 IR 差异必须严格限定在已登记 `missing_asset_notices` 对应的对象级降级白名单字段内（任何未登记篡改或异常链继续返回 `409` / 越权 `403`）；
+当翻译任务在单栏渲染阶段触发对象级局部降级（将出错表格块 `block.html` 清空，若存在可读单元格文本则优先保留为 `|` 分隔的可编辑逐行文本转录 `editable_transcript`，空表或坏图则转为可见缺失提示 `missing_notice`）后，`GET /api/v1/document-jobs/{job_id}/review/blocks` 与 `GET /api/v1/document-jobs/{job_id}/review/blocks/{block_id}` 沿最终 IR 元数据中的 `degraded_from_document_ir_file_id` 链（支持多跳、有环与跳数上限保护）核验并读取降级前根译文 IR：
+- 严格核对同租户/公司/任务、同源 PDF、同代次、同翻译批次与 AI 调用日志元数据，且两份 IR 差异必须严格限定在已登记 `missing_asset_notices` 对应的对象级降级白名单字段内（含 `editable_table_transcript` 确定性转录正文核验；任何未登记篡改或异常链继续返回 `409` / 越权 `403`）；
 - 使用已验证的降级前根译文 IR 核验 `source_units == target_units` 与 AI 调用日志 `restored_sha256` 并向详情接口提供 `target` 侧表格译文对照，同时仍以最终 IR 反映真实 Word 渲染态与阻塞标记；
-- 仅在发生此类降级时，响应输出两个向后兼容可选字段：`content_snapshot.degraded_target_source_ir_file_id`（降级前根译文 IR 文件 ID）与降级块上的 `render_degradation: "missing_notice"`（未降级块与正常任务均省略）。
+- 仅在发生此类降级时，响应输出两个向后兼容可选字段：`content_snapshot.degraded_target_source_ir_file_id`（降级前根译文 IR 文件 ID）与降级块上的 `render_degradation: "missing_notice" | "editable_transcript"`（未降级块与正常任务均省略）；表格证据 `render_state` 与结构复核 `preserved_as` 同步扩展 `"editable_transcript"`，并强制记入阻断码 `table_editable_transcript_fallback`（`quality_status="blocked"`、`delivery_status="internal_draft"`）。
+- 同步新增非阻断质量警告码：`table_wide_exceeds_landscape`（极宽原生表切至横向单栏节后仍超推荐可读宽度，已启用最小字号与 `40 dxa` 窄边距）与 `image_asset_downscaled`（源图像素/解码内存超预算，已在入库阶段确定性等比缩放并保留原图 SHA-256 溯源）。
 
 内部管理员可向 `POST /api/v1/document-jobs/{job_id}/new-generation` 提交 `action: "replay_table_value_columns"`、`table_value_column_reviews`、`request_id`、`note` 和当前 `expected_source`。同包核定要求当前任务在试点名单中，并且当前报告、主件、原 PDF 和 MinerU 存档通过身份核对。无效核定在新代接纳前拒绝，当前代 DOCX 继续可下载。首次接受返回 `202`。同一请求重放返回 `200`，可用 `GET /api/v1/document-jobs/{job_id}/generation-requests/{request_id}` 对账。新代需重新生成 Word 并经过实物认证及既有审批流程。普通新代沿用原解析路径。人工新代使用独立的 `document_job_max_manual_generations` 配额（默认 `5`）及总代次安全上限 `document_job_max_total_generations`（默认 `20`），接纳后 `manual_generation_count` 与 `retry_count` 各 `+1` 并将 `current_generation_retry_count` 归零，不受此前技术失败重试次数消耗影响；超限时返回 `409 / new_generation_budget_exhausted`。
 

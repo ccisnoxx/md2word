@@ -595,7 +595,9 @@ class DocumentIRTranslationService:
                 # 整页降级的提示与页面图像不是源文本：提示保持中文，不送翻译、不进复核单元。
                 continue
             if not include_annotations or block.caption_text_alias_index is None:
-                cls._append_block_text(block, targets, items)
+                # 转换期已落为可编辑逐格转录的坏表不把 | 分隔原文送去翻译，避免破坏分隔结构；题注/附注仍正常翻译。
+                if not (block.type == "table" and block.metadata.get("editable_table_transcript") is True):
+                    cls._append_block_text(block, targets, items)
             cls._append_list_items(block, targets, items)
             cls._append_table_text_nodes(block, targets, items)
             if include_annotations and (

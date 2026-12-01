@@ -56,7 +56,7 @@ class TableStructureReviewSummary(BaseModel):
     source_pointer: Annotated[str, Field(max_length=160, pattern=r"^/(?:content_list/)?[0-9]+(?:/[0-9]+)?$")]
     page_number: Annotated[int, Field(ge=1)] | None
     reason: TableStructureReason
-    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page", "missing_notice"]
+    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page", "editable_transcript", "missing_notice"]
     severity: Literal["warning", "blocker"] = "warning"
     manual_review_required: Literal[True] = True
 
@@ -129,7 +129,11 @@ def project_base_quality(value: Any, *, generation: int | None = None) -> dict:
                 "evaluation_state": "incomplete"}
     public = contribution.model_dump(mode="json")
     recovery_codes = {review.reason for review in contribution.table_structure_reviews}
-    notice_codes = {"table_missing_source_notice", "image_missing_source_notice"}
+    notice_codes = {
+        "table_missing_source_notice",
+        "table_editable_transcript_fallback",
+        "image_missing_source_notice",
+    }
     public["warning_codes"] = [code for code in contribution.warning_codes
         if code in ISSUE_CODES or code in {"formula_text_fallback", LEDGER_RECOVERED}
         or code in recovery_codes or code in notice_codes]
@@ -190,10 +194,15 @@ def derive_base_quality(job: Any) -> dict | None:
         TableStructureReviewSummary(source_pointer=item["source_pointer"],
             page_number=item["page_index"] + 1 if item["page_index"] is not None else None,
             reason=item["reason"], preserved_as=item["preserved_as"],
-            severity="blocker" if item["preserved_as"] == "missing_notice" else "warning")
+            severity="blocker" if item["preserved_as"] in {"missing_notice", "editable_transcript"} else "warning")
         for item in source.get("table_structure_reviews", ())
     ]
     codes.update(review.reason for review in table_structure_reviews)
+    transcript_table_blocks = {
+        item["block_id"]
+        for item in source.get("table_structure_reviews", ())
+        if item.get("block_id") and item.get("preserved_as") == "editable_transcript"
+    }
     from app.services.document_ir.models import MissingAssetNotice
     missing_notices: list[MissingAssetNotice] = []
     try:
@@ -201,9 +210,16 @@ def derive_base_quality(job: Any) -> dict | None:
     except (ValidationError, TypeError):
         complete = False
     for notice in missing_notices:
-        # 存在无源图缺失提示时强制累加 blocker，确保内部草稿可下载但正式发布恒为阻断。
+        # 存在无源图缺失提示或可编辑转录回退时强制累加 blocker，确保内部草稿可下载但正式发布恒为阻断。
         blockers += 1
-        codes.add("table_missing_source_notice" if notice.object_kind == "table" else "image_missing_source_notice")
+        if notice.object_kind == "table":
+            codes.add(
+                "table_editable_transcript_fallback"
+                if notice.block_id in transcript_table_blocks
+                else "table_missing_source_notice"
+            )
+        else:
+            codes.add("image_missing_source_notice")
     source_count = source.get("expected_source_block_count")
     if (type(source_count) is not int or source_count < 0 or source_count != source.get("ir_main_block_count")
             or source.get("source_block_count_delta") != 0
@@ -295,7 +311,7 @@ def derive_base_quality(job: Any) -> dict | None:
                     continue
                 role = (
                     "table" if preservation == "native"
-                    else "body" if preservation == "missing_notice"
+                    else "body" if preservation in {"missing_notice", "editable_transcript"}
                     else "image_fallback"
                 )
                 if any(target.role == role and target.part == "word/document.xml" for target in record.targets):

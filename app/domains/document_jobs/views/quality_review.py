@@ -337,7 +337,7 @@ class DocumentQualityTableItemResponse(QualityReviewModel):
     references: list[DocumentQualityTableReferenceResponse]
     outputs: list[DocumentQualityNativeTableResponse]
     placeholders: list[DocumentQualityPlaceholderResponse]
-    render_state: Literal["native", "placeholder", "mixed", "missing_notice", "excluded_margin_artifact"]
+    render_state: Literal["native", "placeholder", "mixed", "editable_transcript", "missing_notice", "excluded_margin_artifact"]
     flags: list[DocumentQualityTableFlagResponse]
     unknown_flag_count: QualityCount
     status: DocumentJobQualityStatus
@@ -548,7 +548,7 @@ class DocumentReviewBlockItemResponse(QualityReviewModel):
     location: DocumentReviewLocationResponse
     flags: list[DocumentReviewBlockFlagResponse]
     table_ids: list[QualityId]
-    render_degradation: Literal["missing_notice"] | None = Field(
+    render_degradation: Literal["missing_notice", "editable_transcript"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
 

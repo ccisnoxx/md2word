@@ -167,7 +167,7 @@ def formula_sources(document, table_plan) -> list[FormulaSource]:
                         aliases[block.id, field] = (block.id, chosen, "annotation_duplicate")
                     add(block.id, field, text.strip())
         elif block.type == "table" and block.metadata.get("missing_asset_notice") is True:
-            # 无源图坏表正文已替换为确定性缺失提示，仅保留其题注与附注公式来源。
+            # 无源图坏表（含缺失提示与可编辑字面转录）正文不做公式解析，仅保留其题注与附注公式来源。
             pass
         elif not preserve_positions or block.caption_text_alias_index is None:
             add(block.id, "text", block.text or "")
@@ -507,17 +507,34 @@ def _verify_text_annotations(document, body, writer, config, replay_leaf) -> Non
 def build_v2_content_evidence(document, content, layout, *, coverage, formula_report, image_report,
                               table_validator_version, table_validation_policy=None, legacy_value_column_replay=None,
                               expected_template_version_id=None, expected_generation_policy=None,
-                              layout_strategy=None):
+                              layout_strategy=None, render_plan=None):
     """先认证全源覆盖，再进入原物理公式/图片门；不预先执行 legacy 表数或库存。"""
     from app.services.renderer.render_evidence import build_renderer_aggregate_evidence
     from app.services.renderer.logical_table_plan import build_content_table_plan
     from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, build_layout_plan, normalize_layout_strategy
+    from app.services.renderer.render_plan import RenderPlanV2, read_render_plan
     from app.services.renderer.table_content_evidence import _table_rendering_evidence, _build_table_evidence
     from app.services.renderer.table_placeholder_evidence import build_placeholder_evidence
     from app.services.document_ir.table_placeholder import decode_placeholders
     try:
         if not isinstance(image_report, dict) or not isinstance(formula_report, dict):
             raise content_failure()
+        parsed_plan = None
+        if render_plan is not None:
+            if isinstance(render_plan, RenderPlanV2):
+                parsed_plan = render_plan
+            elif isinstance(render_plan, dict):
+                try:
+                    candidate_plan = read_render_plan(render_plan)
+                except (ValueError, TypeError):
+                    candidate_plan = None
+                if isinstance(candidate_plan, RenderPlanV2):
+                    parsed_plan = candidate_plan
+        planned_unit_policies = (
+            {unit.unit_id: unit.layout_policy for unit in parsed_plan.table_units if unit.layout_policy is not None}
+            if parsed_plan is not None
+            else {}
+        )
         resolved_strategy = (
             layout.layout_strategy if layout is not None else normalize_layout_strategy(layout_strategy or LEGACY_LAYOUT_STRATEGY)
         )
@@ -539,7 +556,8 @@ def build_v2_content_evidence(document, content, layout, *, coverage, formula_re
                         table_placeholder_count=len(placeholders))
         table_report, flags = _table_rendering_evidence(document, content, tables,
             evidence["docx_quality"]["table_observations"], v2=True,
-            expected_table_order=physical_table_order(document, resolved, tables, image_report))
+            expected_table_order=physical_table_order(document, resolved, tables, image_report),
+            planned_unit_policies=planned_unit_policies, render_plan=parsed_plan)
         evidence["table_rendering"] = table_report
         if proof is not None:
             evidence["table_placeholder_rendering"] = proof
@@ -561,8 +579,12 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
                             legacy_value_column_replay=None):
     """纯计划确定期待的唯一表和行，真实 runtime 归属作为独立第二输入逐值对账。"""
     from app.services.renderer.block_evidence import TableRowsScope
-    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, build_layout_plan
+    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, build_layout_plan, is_single_column_strategy
     from app.services.renderer.logical_table_plan import build_content_table_plan, table_unit_contracts
+    from app.services.renderer.table_renderer import (
+        compute_table_layout_policy_dict,
+        section_usable_dimensions_from_sect_pr,
+    )
     from app.services.document_ir.table_placeholder import decode_placeholders
     from app.services.renderer.table_placeholder_evidence import marker
     strategy = getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY)
@@ -571,7 +593,10 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
         legacy_value_column_replay=legacy_value_column_replay,
     )
     contracts = table_unit_contracts(document, tables)
-    if plan.table_units != contracts or [unit.unit_id for unit in trace.table_units] != [unit.unit_id for unit in contracts]:
+    structural_plan_units = [unit.model_copy(update={"layout_policy": None}) for unit in plan.table_units]
+    if structural_plan_units != contracts or [unit.unit_id for unit in trace.table_units] != [unit.unit_id for unit in contracts]:
+        raise content_failure("ir_render_evidence:target_mismatch")
+    if not is_single_column_strategy(strategy) and any(unit.layout_policy is not None for unit in plan.table_units):
         raise content_failure("ir_render_evidence:target_mismatch")
     records = {record.block_id: record for record in trace.block_render_map}
     all_members = {block_id for contract in contracts for block_id in contract.member_block_ids}
@@ -579,7 +604,7 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
     children = list(body)
     expected_scopes = []
     expected_runtime = []
-    for unit, contract, proof in zip(tables.units, contracts, trace.table_units, strict=True):
+    for unit, contract, plan_unit, proof in zip(tables.units, contracts, plan.table_units, trace.table_units, strict=True):
         target = proof.table_target
         table = index.nodes.get((target.part, tuple(target.child_path)))
         if table is None or table.tag != qn("w:tbl") or table.getparent() is not body:
@@ -588,6 +613,32 @@ def validate_v2_table_trace(document, plan, trace, index, ownership, *, require_
         if (caption is None or caption.get(qn("w:val")) != unit.key
                 or index.project(target.part, tuple(target.child_path)) != (target.element_kind, target.actual, target.bookmark_names)):
             raise content_failure("ir_render_evidence:target_mismatch")
+        if plan_unit.layout_policy is not None:
+            table_pos = children.index(table)
+            sect_pr = None
+            for following in children[table_pos:]:
+                if following.tag == qn("w:sectPr"):
+                    sect_pr = following
+                    break
+                p_pr = following.find(qn("w:pPr"))
+                if p_pr is not None:
+                    candidate_sect = p_pr.find(qn("w:sectPr"))
+                    if candidate_sect is not None:
+                        sect_pr = candidate_sect
+                        break
+            if sect_pr is None or "table_content" not in plan.styles:
+                raise content_failure("ir_render_evidence:target_mismatch")
+            portrait_usable, landscape_usable = section_usable_dimensions_from_sect_pr(sect_pr)
+            expected_policy = compute_table_layout_policy_dict(
+                unit,
+                table_content_style=plan.styles["table_content"],
+                layout_strategy=strategy,
+                portrait_usable=portrait_usable,
+                landscape_usable=landscape_usable,
+                wide_table_landscape_enabled=getattr(plan, "wide_table_landscape_enabled", False),
+            )
+            if expected_policy != plan_unit.layout_policy.model_dump(mode="json"):
+                raise content_failure("ir_render_evidence:target_mismatch")
         expected = {block_id: [] for block_id in contract.member_block_ids}
         annotations = []
         prefix = [item for item in contract.annotations if item.disposition == "rendered" and item.role != "note"]

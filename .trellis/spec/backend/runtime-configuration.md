@@ -77,6 +77,13 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
 - 生产判断只有 `Settings.production_like` 一处：`APP_ENV` 不属于 `dev`、`local`、`test`，或 `PUBLIC_DEPLOYMENT_MODE=single_tenant_public`。
 - `pdf_crop.poppler_tools_available()` 是工具判断的唯一实现。生产环境缺失时 `/health/ready` 报阻断项 `pdf_crop_tools_missing`，`run_document_worker.main()` 在启动 Celery 前抛错；开发环境只告警。不得放进 `worker_ready` 信号：Celery 的 `Signal.send` 会捕获接收方异常，Worker 仍继续运行。
 - `DEFAULT_RENDER_LAYOUT_STRATEGY`（默认 `"strict_single_column/v1"`，可选 `"single_column_flow/v1"` / `"legacy_source_layout/v1"`）控制新任务默认冻结的 Word 输出排版策略；历史已冻结任务继续按其 `request_snapshot.layout_strategy`（缺失为 `legacy_source_layout/v1`）执行与验真。
+- `RENDER_WIDE_TABLE_LANDSCAPE_ENABLED`（默认 `true`）控制新建任务在 `strict_single_column/v1` 下是否冻结启用超宽表自动单表横向单栏节（`request_snapshot.wide_table_landscape_enabled`；历史无此键的任务默认 `false` 保持零漂移，且在 `single_column_flow/v1` / `legacy_source_layout/v1` 下不生效）。
+- 图片双层资源预算配置（全部在 `Settings` 构造时强校验，经 `Settings.image_resource_budget()` 封装为不可变 `ImageResourceBudget` 并同步注入入库 `MinerUToDocumentIRService` 与渲染 `DocumentIRRenderOptions`）：
+  - `IMAGE_MAX_PIXELS`（默认 `25_000_000`，范围 `100_000..100_000_000`）：单图像素软上限（入库超限触发确定性等比缩放；硬解压炸弹红线仍为 `89_478_485`，超红线在 `load()` 前直接拒收）。
+  - `IMAGE_MAX_WIDTH` / `IMAGE_MAX_HEIGHT`（默认各 `12_000`，范围 `256..32_768`）：单图单边像素上限。
+  - `IMAGE_MAX_DECODED_BYTES`（默认 `64 MiB`，范围 `1 MiB..512 MiB`）：单图及并排图片组估算解码内存上限。
+  - `IMAGE_MAX_GROUP_BYTES`（默认 `32 MiB`，范围 `1 MiB..256 MiB`）：并排图片组原始字节总上限，超限时在 `single_column_readable/v2` 下退回流式顺序单图（`image_group_budget_exceeded`）。
+  - `DOCX_MAX_MEDIA_BYTES`（默认 `128 MiB`，范围 `4 MiB..512 MiB`）：单份 DOCX 累计嵌入媒体字节硬上限（含正文图、占位图、页眉 Logo），超限以 `ir_docx_integrity:docx_media_budget_exceeded` 失败关闭。
 - `PAGE_DEGRADATION_MAX_RATIO`（默认 `0.5`，范围 `(0, 1]`）、`PAGE_DEGRADATION_ALLOW_SINGLE_PAGE`（默认 `false`）由 `build_runtime` 经 `app/composition/document_pipeline.py` 构造为 `PageDegradationPolicy` 并注入 converter，Worker 读取同一实例。单页文档只看开关，不看比例。
 - 渲染降级预算配置（均在 `Settings` 构造时强校验）：
   - `RENDER_DEGRADATION_MAX_ATTEMPTS`（默认 `5`，范围 `0..20`）：设为 `0` 时关闭全部渲染阶段降级（含单栏对象预检与写期对象/页级降级）；非零时约束页级降级轮数上限。

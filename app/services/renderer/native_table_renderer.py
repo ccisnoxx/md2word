@@ -215,19 +215,34 @@ class WordNativeTableRendererMixin:
             self._fill_paragraph(paragraph, "表格诊断：" + "；".join(reasons) + "。", config.table_note,
                 terminology=config.terminology)
             collector.add(contract.anchor_block_id, [paragraph_target(paragraph, "body")])
-        width = self._available_table_width(document)
         table_config = table_config_for_columns(config, unit.columns)
         single_column_flow = is_single_column_strategy(context.layout_strategy)
-        unit_grids = [fragment.render.grid for fragment in unit.fragments if fragment.render is not None]
-        column_widths = (
-            content_driven_column_widths(unit_grids, unit.columns, width)
-            if single_column_flow
-            else self._table_column_widths(unit.columns, width)
-        )
-        cell_margin_dxa = single_column_cell_margin_dxa(unit.columns) if single_column_flow else None
+        layout_policy = getattr(contract, "layout_policy", None)
+        if layout_policy is not None:
+            width = layout_policy.usable_width_emu
+            column_widths = list(layout_policy.column_widths_emu)
+            cell_margin_dxa = layout_policy.cell_margin_dxa
+            row_cant_split = tuple(layout_policy.row_cant_split)
+            header_rows = layout_policy.header_rows
+            if layout_policy.font_size_pt != table_config.table_content.font_size:
+                table_config = table_config.model_copy(
+                    update={"table_content": table_config.table_content.model_copy(update={"font_size": layout_policy.font_size_pt})}
+                )
+        else:
+            width = self._available_table_width(document)
+            unit_grids = [fragment.render.grid for fragment in unit.fragments if fragment.render is not None]
+            column_widths = (
+                content_driven_column_widths(unit_grids, unit.columns, width)
+                if single_column_flow
+                else self._table_column_widths(unit.columns, width)
+            )
+            cell_margin_dxa = single_column_cell_margin_dxa(unit.columns) if single_column_flow else None
+            row_cant_split = unit.row_cant_split
+            header_rows = unit.header_rows
         table = self._add_configured_table(
             document, 0, unit.columns, width, table_config,
             column_widths=column_widths, single_column_flow=single_column_flow,
+            cell_margin_dxa=cell_margin_dxa,
         )
         machine = OxmlElement("w:tblCaption")
         machine.set(qn("w:val"), unit.key)
@@ -239,7 +254,7 @@ class WordNativeTableRendererMixin:
             try:
                 rows = self._append_native_rows(
                     table, fragment, width, table_config, context,
-                    column_widths=column_widths, row_cant_split=unit.row_cant_split,
+                    column_widths=column_widths, row_cant_split=row_cant_split,
                     cell_margin_dxa=cell_margin_dxa,
                 )
             except Exception as error:
@@ -255,7 +270,7 @@ class WordNativeTableRendererMixin:
                         pass
                 raise
             for output_index, row in enumerate(rows, fragment.output_start):
-                if output_index < unit.header_rows:
+                if output_index < header_rows:
                     self._ensure_row_flag(row.get_or_add_trPr(), "w:tblHeader", value="true")
             first = next(rows[0].iter(qn("w:p")))
             scope = fragments[fragment.source.fragment_id]

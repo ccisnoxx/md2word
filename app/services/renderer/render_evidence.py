@@ -434,7 +434,8 @@ def build_renderer_evidence(document_ir: DocumentIR, word_content: bytes, layout
             table_validator_version=_table_validator_version or document_table_validator_version(document_ir),
             table_validation_policy=_table_validation_policy,
             legacy_value_column_replay=_legacy_value_column_replay,
-            layout_strategy=resolved_strategy)
+            layout_strategy=resolved_strategy,
+            render_plan=render_result.plan if render_result is not None else render_plan)
     else:
         if formula_source_coverage is not _UNSET or _has_value_column_reviews(document_ir):
             raise content_failure()

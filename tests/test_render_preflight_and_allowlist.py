@@ -127,7 +127,10 @@ class RenderPreflightAndAllowlistTests(unittest.TestCase):
                 first_degraded_detail = None
                 if review_blocks_body:
                     degraded_item = next(
-                        (item for item in review_blocks_body["items"] if item.get("render_degradation") == "missing_notice"),
+                        (
+                            item for item in review_blocks_body["items"]
+                            if item.get("render_degradation") in {"missing_notice", "editable_transcript"}
+                        ),
                         None,
                     )
                     if degraded_item is not None:

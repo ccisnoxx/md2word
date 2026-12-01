@@ -20,6 +20,7 @@ from app.conversion.docx_rules.terminology import TerminologyReplacer
 from app.domains.resources.integrity import content_sha256
 from app.services.failure_context import FAILURE_CONTEXT_ATTRIBUTE, attach_failure_context
 from app.services.document_ir.integrity import DocumentIntegrityError
+from app.services.document_ir.mineru_package import DEFAULT_IMAGE_RESOURCE_BUDGET, ImageResourceBudget
 from app.services.document_ir.models import DocumentIR, DocumentIRAsset, DocumentIRBlock
 from app.services.document_ir.table_annotations import preserves_annotation_positions, table_placeholder_text
 from app.services.renderer.formula_renderer import WordFormulaRendererMixin
@@ -29,12 +30,16 @@ from app.services.renderer.native_table_renderer import WordNativeTableRendererM
 from app.services.renderer.page_layout_renderer import WordPageLayoutMixin
 from app.services.renderer.image_evidence import caption_bookmark_inventory, new_image_report, finish_image_report
 from app.services.renderer.layout_plan import (
-    LEGACY_LAYOUT_STRATEGY, TEXT_ANNOTATION_ROLES, LayoutStrategy,
+    LEGACY_LAYOUT_STRATEGY, STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY, TEXT_ANNOTATION_ROLES, LayoutStrategy,
     build_image_plan, is_single_column_strategy, text_annotations,
 )
 from app.services.renderer.block_evidence import RenderCollector, WordRenderResult, ItemEvidence, paragraph_target
 from app.services.renderer.block_anchors import bookmark_inventory, materialize_block_anchors
-from app.services.renderer.table_renderer import TableRenderError, WordTableRendererMixin
+from app.services.renderer.table_renderer import (
+    TableRenderError,
+    WordTableRendererMixin,
+    template_section_margins_emu,
+)
 from app.services.renderer.template_config import TemplateConfigPackage
 from app.services.renderer.template_conformance import build_template_conformance_report
 from app.services.renderer.text_renderer import WordTextRendererMixin
@@ -61,6 +66,10 @@ class DocumentIRRenderOptions:
     layout_asset_dir: Path | None = None
     expected_layout_config_sha256: str | None = None
     layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY
+    # 仅 strict_single_column/v1 生效；None 表示按严格单栏默认开启，显式 False 可禁用单表横向节。
+    wide_table_landscape_enabled: bool | None = None
+    # 渲染期图片与整份 DOCX 累计媒体预算。
+    image_budget: ImageResourceBudget = DEFAULT_IMAGE_RESOURCE_BUDGET
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +107,8 @@ class _RenderContext:
     missing_notice_table_pointers: frozenset[str] = field(default_factory=frozenset)
     translated: bool = False
     layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY
+    image_budget: ImageResourceBudget = field(default_factory=lambda: DEFAULT_IMAGE_RESOURCE_BUDGET)
+    embedded_media_bytes: int = 0
 
 
 class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, WordListNumberingMixin, WordTableRendererMixin,
@@ -145,7 +156,18 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
         resources = normalized_resource_identity(template_content=template_content, config=template_config,
             logo_content=logo_content, document_language=options.document_language if options and options.document_language else document_ir.metadata.document_language)
         layout_strategy = options.layout_strategy if options is not None else LEGACY_LAYOUT_STRATEGY
-        prepared = prepare_render(document_ir, template_config, resources, layout_strategy=layout_strategy)
+        wide_table_landscape_enabled = (
+            layout_strategy == STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY
+            if options is None or options.wide_table_landscape_enabled is None
+            else bool(options.wide_table_landscape_enabled and layout_strategy == STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY)
+        )
+        template_margins = template_section_margins_emu(template_content)
+        prepared = prepare_render(
+            document_ir, template_config, resources,
+            layout_strategy=layout_strategy,
+            wide_table_landscape_enabled=wide_table_landscape_enabled,
+            template_margins_emu=template_margins,
+        )
         document, render_context, reserved_bookmarks = self._open_document(
             document_ir, prepared, template_config, template_content=template_content,
             config_content=config_content, logo_content=logo_content, image_loader=image_loader, options=options)
@@ -180,7 +202,10 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
         self._apply_page_setup(document, template_config)
         if is_single_column_strategy(prepared.layout_plan.layout_strategy):
             self._configure_document_styles(document.styles, template_config)
-        self._apply_header_footer(document, template_config, logo_bytes=logo_content)
+        image_budget = options.image_budget if options is not None else DEFAULT_IMAGE_RESOURCE_BUDGET
+        logo_embedded_bytes = self._apply_header_footer(
+            document, template_config, logo_bytes=logo_content, max_docx_media_bytes=image_budget.max_docx_media_bytes,
+        )
         self._apply_document_settings(document, document_ir)
 
         assets_by_id = {asset.id: asset for asset in document_ir.assets}
@@ -188,14 +213,21 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
         render_context.collector = collector
         render_context.assets, render_context.image_loader = assets_by_id, image_loader
         render_context.layout_strategy = prepared.layout_plan.layout_strategy
+        render_context.image_budget = image_budget
+        render_context.embedded_media_bytes = logo_embedded_bytes
         expected_formulas = len(render_context.formula_sources)
         if any(1_000_001 <= value <= 1_000_000 + expected_formulas for value in reserved_bookmarks[1]):
             raise content_failure("ir_render_evidence:target_mismatch")
-        render_context.image_report = new_image_report(document_ir, template_config=template_config,
-            template_content=template_content, config_content=config_content,
+        render_context.image_report = new_image_report(
+            document_ir,
+            template_config=template_config,
+            template_content=template_content,
+            config_content=config_content,
             template_version_id=options.template_version_id if options else None,
             language=(options.document_language if options and options.document_language else document_ir.metadata.document_language),
-            layout_strategy=prepared.layout_plan.layout_strategy)
+            layout_strategy=prepared.layout_plan.layout_strategy,
+            image_budget=image_budget,
+        )
         render_context.source_blocks = sorted(document_ir.blocks, key=lambda block: block.order)
         render_context.image_blocks = {block.id: block for block in document_ir.blocks if block.type == "image"}
         render_context.image_spans = {
@@ -219,6 +251,10 @@ class DocumentIRWordRenderer(WordTextRendererMixin, WordFormulaRendererMixin, Wo
                 single_column = is_single_column_strategy(prepared.layout_plan.layout_strategy)
                 if operation.start_kind != "initial":
                     section = document.add_section(WD_SECTION_START.NEW_PAGE if operation.start_kind == "new_page" else WD_SECTION_START.CONTINUOUS)
+                    if operation.start_kind == "new_page":
+                        # 新页分节（含单表横向单栏节与恢复纵向节）显式继承前一节页眉页脚。
+                        section.header.is_linked_to_previous = True
+                        section.footer.is_linked_to_previous = True
                     if operation.start_kind == "continuous" or single_column:
                         self._set_section_columns(section, operation.columns)
                 elif single_column and document.sections:

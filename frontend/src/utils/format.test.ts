@@ -370,7 +370,10 @@ describe("document job quality evidence", () => {
     expect(documentJobQualityFlagText("docx_unstyled_heading_candidates:1")).toBe("疑似标题未样式化 · docx_unstyled_heading_candidates:1");
     expect(documentJobQualityFlagText("docx_wide_table_without_landscape:1")).toBe("宽表未横版 · docx_wide_table_without_landscape:1");
     expect(documentJobQualityFlagText("table_missing_source_notice")).toBe("表格缺失提示（无源图） · table_missing_source_notice");
+    expect(documentJobQualityFlagText("table_editable_transcript_fallback")).toBe("表格可编辑文本转录（需复核） · table_editable_transcript_fallback");
+    expect(documentJobQualityFlagText("table_wide_exceeds_landscape")).toBe("超宽表超出横向页宽 · table_wide_exceeds_landscape");
     expect(documentJobQualityFlagText("image_missing_source_notice")).toBe("图片缺失提示（无源图） · image_missing_source_notice");
+    expect(documentJobQualityFlagText("image_asset_downscaled")).toBe("超限图片已等比缩放 · image_asset_downscaled");
     expect(documentJobQualityFlagText("invalid_table_merge")).toBe("表格合并结构异常 · invalid_table_merge");
   });
 

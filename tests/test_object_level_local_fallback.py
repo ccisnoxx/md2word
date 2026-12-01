@@ -471,7 +471,8 @@ class ObjectLevelLocalFallbackTests(unittest.TestCase):
         word2 = Document(io.BytesIO(outcome2["docx"]))
         texts2 = [p.text for p in word2.paragraphs if p.text.strip()]
         self.assertIn("译文：Translated body must survive.", texts2)
-        self.assertTrue(any("表内文字未自动翻译" in t for t in texts2))
+        self.assertTrue(any("已保留可编辑文本转录" in t and "译文未按原表结构完整回填" in t for t in texts2))
+        self.assertTrue(any("|" in t and "译文：" in t for t in texts2))
         self.assertFalse(any(f.metadata.get("origin") == "pdf_page_raster" for f in outcome2["files"]))
         ir2 = DocumentIR.model_validate_json(outcome2["ir_bytes"])
         validate_persisted_renderer_content(ir2, outcome2["docx"], outcome2["result_metadata"])
