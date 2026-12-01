@@ -109,17 +109,33 @@ class DocumentJobQualityReview:
 
     def get_document_quality(self, job_id, *, user):
         from app.domains.document_jobs.quality_review_projection import project_source, project_quality_summary, project_review
+        from app.domains.document_jobs.table_evidence import required_table_semantics_report_sha256
         from app.domains.document_jobs.views.quality_review import DocumentQualityResponse
+        from app.services.tables.evidence import TableEvidenceError
         job = self.review_api_job(job_id, user)
         file = self.access.review_api_file(job)
         view, actions = self.read_model.build_job_read_view(job, user=user, observed_result=file)
         summary, producers = project_quality_summary(job.quality_summary, generation=job.retry_count)
         review = project_review(self._current_review_record(job), effective_status=view.review_status,
             validity_reason=review_validity(job, file, now=utc_now()))
+        metadata = (
+            job.prepared_result.file.metadata
+            if job.prepared_result is not None
+            else (file.metadata if file is not None else {})
+        )
+        try:
+            required_semantics_sha256 = required_table_semantics_report_sha256(metadata)
+            semantics_confirmation_required = required_semantics_sha256 is not None
+        except TableEvidenceError:
+            # 证据摘要损坏时仍显式要求核对且置空摘要，与 review_writer 的证据冲突语义保持一致。
+            required_semantics_sha256 = None
+            semantics_confirmation_required = True
         response = DocumentQualityResponse(job_id=job.id, source=project_source(job, file),
             states={"execution_status": view.status, "quality_status": view.quality_status,
                 "review_status": view.review_status, "delivery_status": view.delivery_status},
-            summary=summary, producers=producers, review=review, available_actions=actions)
+            summary=summary, producers=producers, review=review, available_actions=actions,
+            table_semantics_confirmation_required=semantics_confirmation_required,
+            required_table_semantics_report_sha256=required_semantics_sha256)
         self.finish_review_read(job, file, user)
         return response
 
@@ -182,12 +198,27 @@ class DocumentJobQualityReview:
         start = parsed.next_index if parsed else 0
         if start > len(evidence.tables):
             raise ApplicationError("invalid_request", "表格分页游标无效。", reason_code="invalid_review_cursor")
+        source_file = self.file_repository.get_document_file(job.source_file_id) if job.source_file_id else None
+        raw_pdf_checksum = source_file.checksum_sha256 if source_file is not None else None
+        source_pdf_sha256 = (
+            raw_pdf_checksum.removeprefix("sha256:").lower()
+            if isinstance(raw_pdf_checksum, str) and raw_pdf_checksum.lower().startswith("sha256:")
+            else None
+        )
         end = start + limit
         response = DocumentQualityTablesResponse(job_id=job.id, source=project_source(job, file),
             availability=evidence.evidence_status, reason_code=None,
             report=project_table_report(evidence) if evidence.evidence_status == "available" else None,
-            items=[project_table_item(table, unresolved_value_columns=evidence.unresolved_value_columns)
-                   for table in evidence.tables[start:end]], next_cursor=encode_cursor(
+            items=[
+                project_table_item(
+                    table,
+                    unresolved_value_columns=evidence.unresolved_value_columns,
+                    report_sha256=evidence.report_sha256,
+                    generation=job.retry_count,
+                    source_pdf_sha256=source_pdf_sha256,
+                )
+                for table in evidence.tables[start:end]
+            ], next_cursor=encode_cursor(
                 TableCursor(job_id=job.id, **binding, next_index=end)) if end < len(evidence.tables) else None)
         self.finish_review_read(job, file, user)
         return response

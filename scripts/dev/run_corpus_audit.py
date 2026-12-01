@@ -693,6 +693,7 @@ def compute_baseline_diff(
 
     regressions: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
+    matched_samples = sorted(set(cur_by_id) & set(base_by_id))
     new_samples = sorted(set(cur_by_id) - set(base_by_id))
     missing_samples = sorted(set(base_by_id) - set(cur_by_id))
 
@@ -706,7 +707,7 @@ def compute_baseline_diff(
         ("uncaptioned_images", "quality"),
     )
 
-    for sample_id in sorted(set(cur_by_id) & set(base_by_id)):
+    for sample_id in matched_samples:
         cur = cur_by_id[sample_id]
         base = base_by_id[sample_id]
 
@@ -786,6 +787,7 @@ def compute_baseline_diff(
             })
 
     return {
+        "matched_samples": matched_samples,
         "regressions": regressions,
         "improvements": improvements,
         "new_samples": new_samples,
@@ -793,10 +795,99 @@ def compute_baseline_diff(
     }
 
 
+def evaluate_audit_gate(
+    summary: dict[str, Any],
+    diff: dict[str, Any] | None,
+    *,
+    strict: bool,
+    fail_on_regression: bool,
+    filtered: bool,
+) -> list[dict[str, Any]]:
+    """计算严格本地验收与回归门禁失败项，防止零样本、空交集、缺基线或新增失败样本误返回 0。"""
+    if not strict and not fail_on_regression:
+        return []
+    totals = summary.get("totals") or {}
+    sample_count = int(totals.get("sample_count") or 0)
+    persisted_failed = int(totals.get("persisted_failed") or 0)
+    failures: list[dict[str, Any]] = []
+
+    if sample_count == 0:
+        failures.append({
+            "code": "empty_sample_set",
+            "message": "巡检样本数为 0，无法证明验收通过。",
+            "samples": [],
+        })
+    if persisted_failed > 0:
+        failed_ids = [
+            str(item["sample_id"])
+            for item in (summary.get("samples") or [])
+            if not item.get("persisted_ok") and "sample_id" in item
+        ]
+        failures.append({
+            "code": "persisted_verification_failed",
+            "message": f"存在 {persisted_failed} 个持久化验真失败的样本。",
+            "samples": failed_ids,
+        })
+    if diff is not None:
+        matched_samples = list(diff.get("matched_samples") or [])
+        missing_samples = list(diff.get("missing_samples") or [])
+        regressions = list(diff.get("regressions") or [])
+        if len(matched_samples) == 0:
+            failures.append({
+                "code": "empty_baseline_overlap",
+                "message": "当前巡检样本与基线样本交集为空，基线对比无效。",
+                "samples": missing_samples,
+            })
+        if missing_samples and (strict or (fail_on_regression and not filtered)):
+            failures.append({
+                "code": "missing_baseline_samples",
+                "message": f"缺失 {len(missing_samples)} 个基线样本。",
+                "samples": missing_samples,
+            })
+        if regressions:
+            reg_ids = sorted({str(item["sample_id"]) for item in regressions if "sample_id" in item})
+            failures.append({
+                "code": "baseline_regression",
+                "message": f"发现 {len(regressions)} 项基线指标退化。",
+                "samples": reg_ids,
+            })
+    return failures
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """在同一目录下通过临时文件与 os.replace 原子落盘，避免中断写坏既有基线。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def render_markdown_report(
     summary: dict[str, Any],
     *,
     diff: dict[str, Any] | None = None,
+    gate_enabled: bool = False,
+    gate_failures: list[dict[str, Any]] | None = None,
+    baseline_write_status: str | None = None,
 ) -> str:
     """生成人类可读的 Markdown 巡检报告与基线回归 Diff 摘要。"""
     totals = summary["totals"]
@@ -847,6 +938,7 @@ def render_markdown_report(
 
     if diff is not None:
         lines.extend(["## 3. 基线回归 Diff", ""])
+        lines.append(f"- 基线匹配样本数：`{len(diff.get('matched_samples') or [])}`")
         lines.append(f"- 退化项：`{len(diff['regressions'])}`")
         lines.append(f"- 改善项：`{len(diff['improvements'])}`")
         lines.append(f"- 新增样本：`{len(diff['new_samples'])}`")
@@ -866,6 +958,26 @@ def render_markdown_report(
                     f"- `{imp['sample_id']}` `{imp['metric']}`: `{imp['baseline']}` -> `{imp['current']}`"
                 )
             lines.append("")
+
+    if gate_enabled:
+        lines.extend(["## 4. 严格验收门禁", ""])
+        if gate_failures:
+            lines.append(f"- 验收门禁：FAIL（共 `{len(gate_failures)}` 项失败原因）")
+            for failure in gate_failures:
+                affected = failure.get("samples") or []
+                suffix = f"（涉及：{', '.join(f'`{s}`' for s in affected)}）" if affected else ""
+                lines.append(f"- [`{failure['code']}`] {failure['message']}{suffix}")
+        else:
+            lines.append("- 验收门禁：PASS")
+        if baseline_write_status == "skipped_gate_failed":
+            lines.append(
+                "- 基线写入：已跳过（严格门禁未通过，原基线文件未修改；如确需保存失败基线请显式传入 `--force-write-failing-baseline`）"
+            )
+        elif baseline_write_status == "forced_on_gate_failure":
+            lines.append("- 基线写入：已按 `--force-write-failing-baseline` 强制覆写（注意：本次门禁未通过）")
+        elif baseline_write_status == "written":
+            lines.append("- 基线写入：已原子更新")
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -878,8 +990,11 @@ def run_corpus_audit(
     write_baseline_path: Path | None = None,
     filters: tuple[str, ...] = (),
     write_docx: bool = True,
+    strict: bool = False,
+    fail_on_regression: bool = False,
+    force_write_failing_baseline: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
-    """执行目录级巡检、写出 summary.json/report.md，并按需返回基线 Diff。"""
+    """执行目录级巡检、写出 summary.json/report.md，并在门禁通过时原子写出基线。"""
     resolved_strategy = normalize_layout_strategy(layout_strategy)
     resolved_corpus = corpus_dir.expanduser().resolve()
     resolved_output = output_dir.expanduser().resolve()
@@ -906,20 +1021,54 @@ def run_corpus_audit(
         baseline_payload = json.loads(baseline_path.expanduser().resolve().read_text(encoding="utf-8"))
         diff = compute_baseline_diff(summary, baseline_payload)
 
-    report_md = render_markdown_report(summary, diff=diff)
-    summary_payload = {**summary, **({"diff": diff} if diff is not None else {})}
+    # 写出基线默认隐式启用严格验收门禁，避免把零样本、验真失败或退化结果误覆写为新基线。
+    effective_strict = bool(strict or (write_baseline_path is not None))
+    gate_enabled = bool(effective_strict or fail_on_regression)
+    gate_failures = (
+        evaluate_audit_gate(
+            summary,
+            diff,
+            strict=effective_strict,
+            fail_on_regression=fail_on_regression,
+            filtered=bool(filters),
+        )
+        if gate_enabled
+        else None
+    )
+
+    baseline_write_status: str | None = None
+    if write_baseline_path is not None:
+        if not gate_failures:
+            baseline_write_status = "written"
+        elif force_write_failing_baseline:
+            baseline_write_status = "forced_on_gate_failure"
+        else:
+            baseline_write_status = "skipped_gate_failed"
+
+    report_md = render_markdown_report(
+        summary,
+        diff=diff,
+        gate_enabled=gate_enabled,
+        gate_failures=gate_failures,
+        baseline_write_status=baseline_write_status,
+    )
+    summary_payload = {
+        **summary,
+        **({"diff": diff} if diff is not None else {}),
+        **({"gate_failures": gate_failures} if gate_enabled else {}),
+        **({"baseline_write": {"status": baseline_write_status}} if baseline_write_status is not None else {}),
+    }
     (resolved_output / "summary.json").write_text(
         json.dumps(summary_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (resolved_output / "report.md").write_text(report_md, encoding="utf-8")
 
-    if write_baseline_path is not None:
+    if write_baseline_path is not None and baseline_write_status in {"written", "forced_on_gate_failure"}:
         target_baseline = write_baseline_path.expanduser().resolve()
-        target_baseline.parent.mkdir(parents=True, exist_ok=True)
-        target_baseline.write_text(
+        _atomic_write_text(
+            target_baseline,
             json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
     return summary, diff, report_md
 
@@ -941,11 +1090,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="渲染布局策略（默认 single_column_flow/v1）",
     )
     parser.add_argument("--baseline", default=None, help="历史基线 summary.json 路径，开启回归 Diff")
-    parser.add_argument("--write-baseline", default=None, help="将本次巡检汇总另存为基线 JSON 路径")
+    parser.add_argument(
+        "--write-baseline",
+        default=None,
+        help="将本次巡检汇总原子另存为基线 JSON 路径（默认隐式启用严格验收，门禁未通过时拒绝覆写）",
+    )
+    parser.add_argument(
+        "--force-write-failing-baseline",
+        action="store_true",
+        help="与 --write-baseline 配合使用，显式允许在严格门禁未通过时仍覆写基线文件（退出码仍返回 2）",
+    )
     parser.add_argument(
         "--fail-on-regression",
         action="store_true",
-        help="与 --baseline 配合使用，检出任意退化指标时返回非零退出码（2）",
+        help="与 --baseline 配合使用，出现零样本、空交集、未过滤缺基线样本、验真失败或退化时返回退出码 2",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="严格本地验收模式：要求样本非空且持久化验真全通过；配合 --baseline 时额外要求全量基线匹配且零退化",
     )
     parser.add_argument(
         "--filter",
@@ -966,21 +1129,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.fail_on_regression and not args.baseline:
         print("错误：--fail-on-regression 必须与 --baseline 配合使用。", file=sys.stderr)
         return 1
+    if args.force_write_failing_baseline and not args.write_baseline:
+        print("错误：--force-write-failing-baseline 必须与 --write-baseline 配合使用。", file=sys.stderr)
+        return 1
+    filters = tuple(args.filter or ())
+    write_baseline_path = Path(args.write_baseline) if args.write_baseline else None
+    effective_strict = bool(args.strict or (write_baseline_path is not None))
     summary, diff, report_md = run_corpus_audit(
         corpus_dir=Path(args.corpus_dir),
         output_dir=Path(args.output_dir),
         layout_strategy=args.layout_strategy,
         baseline_path=Path(args.baseline) if args.baseline else None,
-        write_baseline_path=Path(args.write_baseline) if args.write_baseline else None,
-        filters=tuple(args.filter or ()),
+        write_baseline_path=write_baseline_path,
+        filters=filters,
         write_docx=not args.no_write_docx,
+        strict=effective_strict,
+        fail_on_regression=bool(args.fail_on_regression),
+        force_write_failing_baseline=bool(args.force_write_failing_baseline),
     )
     print(report_md, end="")
-    if args.fail_on_regression and diff is not None and diff["regressions"]:
-        print(
-            f"\n基线回归检测失败：发现 {len(diff['regressions'])} 项退化指标。",
-            file=sys.stderr,
-        )
+    gate_failures = evaluate_audit_gate(
+        summary,
+        diff,
+        strict=effective_strict,
+        fail_on_regression=bool(args.fail_on_regression),
+        filtered=bool(filters),
+    )
+    if gate_failures:
+        print("\n严格验收/回归门禁未通过：", file=sys.stderr)
+        for failure in gate_failures:
+            print(f"- [{failure['code']}] {failure['message']}", file=sys.stderr)
+        if write_baseline_path is not None:
+            if args.force_write_failing_baseline:
+                print("提示：已按 --force-write-failing-baseline 强制覆写基线文件。", file=sys.stderr)
+            else:
+                print("提示：已跳过基线文件写入，既有基线保持不变。", file=sys.stderr)
         return 2
     if summary["totals"]["sample_count"] == 0:
         print("\n提示：指定目录下未发现包含 *content_list_v2*.json 的样本。", file=sys.stderr)

@@ -494,4 +494,368 @@ describe("useDocumentReviewSession", () => {
     expect(session.previewPages.value).toHaveLength(0);
     expect(session.pageError.value).toBeNull();
   });
+
+  it("前 100 张表无问题时仍消费整份报告级语义确认并支持抽屉多页续拉与 409 冲突阻断", async () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {}));
+    const qualityWithoutConflict = makeQuality();
+    qualityWithoutConflict.review.validity_reason = null;
+    qualityWithoutConflict.table_semantics_confirmation_required = true;
+    qualityWithoutConflict.required_table_semantics_report_sha256 = SHA_C;
+
+    const cleanTable = {
+      ...makeTables(true).items[0],
+      table_id: "tbl_01",
+      logical_group_id: "lg_01",
+      member_block_ids: ["blk_01"],
+      anchor_block_id: "blk_01",
+      value_column_findings: [],
+      unresolved_value_columns: [],
+    };
+    const tailTable = {
+      ...makeTables(true).items[0],
+      table_id: "tbl_105",
+      logical_group_id: "lg_105",
+      member_block_ids: ["blk_105"],
+      anchor_block_id: "blk_105",
+    };
+
+    const page1Tables: DocumentQualityTablesResponse = {
+      ...makeTables(false),
+      report: {
+        ...makeTables(false).report!,
+        table_semantics_confirmation_required: true,
+        table_semantics_findings_count: 1,
+      },
+      items: [cleanTable],
+      next_cursor: "cur_tables_2",
+    };
+    const page2Tables: DocumentQualityTablesResponse = {
+      ...page1Tables,
+      items: [tailTable],
+      next_cursor: null,
+    };
+
+    vi.mocked(documentJobsApi.getQuality).mockResolvedValue(qualityWithoutConflict);
+    vi.mocked(documentJobsApi.listQualityTables)
+      .mockResolvedValueOnce(page1Tables)
+      .mockResolvedValueOnce(page2Tables);
+
+    const route = reactive({ params: { jobId: "job_review_1" }, query: {}, fullPath: "/jobs/job_review_1/review" });
+    const router = { push: vi.fn(), replace: vi.fn() } as unknown as Router;
+
+    let session!: ReturnType<typeof useDocumentReviewSession>;
+    const app = renderer.createApp({
+      setup() {
+        session = useDocumentReviewSession(route, router);
+        return () => null;
+      },
+    });
+    app.mount({});
+    disposers.push(() => app.unmount());
+
+    await vi.waitFor(() => expect(session.blockDetail.value).not.toBeNull());
+
+    // 仅加载第 1 页干净表时，仍按整份报告级状态展示确认项并携带权威摘要，批准不再卡死。
+    expect(session.hasMoreTables.value).toBe(true);
+    expect(session.tableSemanticsFindingsCount.value).toBe(1);
+    expect(session.needsTableSemanticsConfirmation.value).toBe(true);
+    expect(session.tableSemanticsReportSha256.value).toBe(SHA_C);
+
+    session.reviewForm.status = "approved";
+    await nextTick();
+    expect(session.mustTickTableSemanticsToApprove.value).toBe(true);
+    expect(session.canSubmitReview.value).toBe(false);
+
+    session.reviewForm.acknowledgeTableSemantics = true;
+    await nextTick();
+    expect(session.canSubmitReview.value).toBe(true);
+
+    // 打开核定抽屉前续拉剩余游标，完整合并第 101+ 张表。
+    const loadedAll = await session.ensureAllTablesLoaded();
+    expect(loadedAll).toBe(true);
+    expect(session.hasMoreTables.value).toBe(false);
+    expect(session.tablesResponse.value?.items.map((item) => item.table_id)).toEqual(["tbl_01", "tbl_105"]);
+    expect(documentJobsApi.listQualityTables).toHaveBeenNthCalledWith(2, "job_review_1", {
+      limit: 100,
+      cursor: "cur_tables_2",
+    });
+
+    // 若续拉遭遇 409 quality_source_changed，返回 false 并暴露 tablesError。
+    session.tablesResponse.value = { ...page1Tables };
+    vi.mocked(documentJobsApi.listQualityTables).mockRejectedValueOnce({
+      status: 409,
+      code: "conflict",
+      reason_code: "quality_source_changed",
+      message: "质量分页来源已变化，请重新读取。",
+      raw: {},
+    });
+    const failedAll = await session.ensureAllTablesLoaded();
+    expect(failedAll).toBe(false);
+    expect(session.tablesError.value?.status).toBe(409);
+    expect(session.hasMoreTables.value).toBe(true);
+  });
+
+  it("跨第 100 页翻页与按块跳转时自动消费 preview 与 quality/pages 游标", async () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {}));
+    const blocks = makeBlocks();
+    blocks.items[0].location.preview_page_index = 99;
+    blocks.items.push({
+      ...blocks.items[0],
+      block_id: "blk_120",
+      order: 120,
+      location: {
+        ...blocks.items[0].location,
+        preview_page_index: 120,
+      },
+    });
+
+    const previewPage1: DocumentPreviewResponse = {
+      ...makePreview("succeeded"),
+      page_count: 125,
+      items: [
+        { file_id: "prev_p0", page_index: 0, width: 800, height: 1130 },
+        { file_id: "prev_p99", page_index: 99, width: 800, height: 1130 },
+      ],
+      next_cursor: "cur_preview_2",
+    };
+    const previewPage2: DocumentPreviewResponse = {
+      ...previewPage1,
+      items: [
+        { file_id: "prev_p100", page_index: 100, width: 800, height: 1130 },
+        { file_id: "prev_p120", page_index: 120, width: 800, height: 1130 },
+      ],
+      next_cursor: null,
+    };
+
+    const qualityPages1: DocumentQualityPagesResponse = {
+      ...makePages(),
+      items: [
+        {
+          preview_page_index: 0,
+          rules: {},
+          flags: [],
+          unknown_flag_count: 0,
+          manual_checks: [],
+          block_candidates: [],
+        },
+        {
+          preview_page_index: 99,
+          rules: {},
+          flags: [],
+          unknown_flag_count: 0,
+          manual_checks: [],
+          block_candidates: [],
+        },
+      ],
+      next_cursor: "cur_pages_2",
+    };
+    const qualityPages2: DocumentQualityPagesResponse = {
+      ...qualityPages1,
+      items: [
+        {
+          preview_page_index: 100,
+          rules: {},
+          flags: [],
+          unknown_flag_count: 0,
+          manual_checks: [],
+          block_candidates: [],
+        },
+        {
+          preview_page_index: 120,
+          rules: {},
+          flags: [],
+          unknown_flag_count: 0,
+          manual_checks: [],
+          block_candidates: [],
+        },
+      ],
+      next_cursor: null,
+    };
+
+    vi.mocked(documentJobsApi.listReviewBlocks).mockResolvedValue(blocks);
+    vi.mocked(documentJobsApi.getPreview)
+      .mockResolvedValueOnce(previewPage1)
+      .mockResolvedValueOnce(previewPage2);
+    vi.mocked(documentJobsApi.listQualityPages)
+      .mockResolvedValueOnce(qualityPages1)
+      .mockResolvedValueOnce(qualityPages2);
+
+    const route = reactive({ params: { jobId: "job_review_1" }, query: {}, fullPath: "/jobs/job_review_1/review" });
+    const router = { push: vi.fn(), replace: vi.fn() } as unknown as Router;
+
+    let session!: ReturnType<typeof useDocumentReviewSession>;
+    const app = renderer.createApp({
+      setup() {
+        session = useDocumentReviewSession(route, router);
+        return () => null;
+      },
+    });
+    app.mount({});
+    disposers.push(() => app.unmount());
+
+    await vi.waitFor(() => expect(session.blockDetail.value).not.toBeNull());
+    expect(session.activePreviewPageIndex.value).toBe(99);
+    expect(session.hasMorePreviewPages.value).toBe(true);
+    expect(session.hasMorePages.value).toBe(true);
+
+    // 在第 100 页（index=99）点下一页时，自动续拉 preview 第 2 页并同步续拉 quality/pages 第 2 页。
+    await session.stepPreviewPage(1);
+    expect(session.activePreviewPageIndex.value).toBe(100);
+    expect(session.hasMorePreviewPages.value).toBe(false);
+    expect(documentJobsApi.getPreview).toHaveBeenNthCalledWith(2, "job_review_1", {
+      limit: 100,
+      cursor: "cur_preview_2",
+    });
+    await vi.waitFor(() =>
+      expect(session.pagesResponse.value?.items.some((item) => item.preview_page_index === 100)).toBe(true),
+    );
+    expect(session.hasMorePages.value).toBe(false);
+
+    // 跳转到第 121 页（index=120）的块时直接定位并保持匹配。
+    await session.selectBlock("blk_120");
+    expect(session.activePreviewPageIndex.value).toBe(120);
+  });
+
+  it("直接跳转到第 101+ 页的块时自动按需续拉 preview 与 quality/pages", async () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {}));
+    const blocks = makeBlocks();
+    blocks.items[0].location.preview_page_index = 0;
+    blocks.items.push({
+      ...blocks.items[0],
+      block_id: "blk_120",
+      order: 120,
+      location: {
+        ...blocks.items[0].location,
+        preview_page_index: 120,
+      },
+    });
+    const previewPage1: DocumentPreviewResponse = {
+      ...makePreview("succeeded"),
+      page_count: 125,
+      items: [{ file_id: "prev_p0", page_index: 0, width: 800, height: 1130 }],
+      next_cursor: "cur_preview_2",
+    };
+    const previewPage2: DocumentPreviewResponse = {
+      ...previewPage1,
+      items: [{ file_id: "prev_p120", page_index: 120, width: 800, height: 1130 }],
+      next_cursor: null,
+    };
+    const qualityPages1: DocumentQualityPagesResponse = {
+      ...makePages(),
+      items: [
+        {
+          preview_page_index: 0,
+          rules: {},
+          flags: [],
+          unknown_flag_count: 0,
+          manual_checks: [],
+          block_candidates: [],
+        },
+      ],
+      next_cursor: "cur_pages_2",
+    };
+    const qualityPages2: DocumentQualityPagesResponse = {
+      ...qualityPages1,
+      items: [
+        {
+          preview_page_index: 120,
+          rules: {},
+          flags: [],
+          unknown_flag_count: 0,
+          manual_checks: [],
+          block_candidates: [],
+        },
+      ],
+      next_cursor: null,
+    };
+
+    vi.mocked(documentJobsApi.listReviewBlocks).mockResolvedValue(blocks);
+    vi.mocked(documentJobsApi.getPreview)
+      .mockResolvedValueOnce(previewPage1)
+      .mockResolvedValueOnce(previewPage2);
+    vi.mocked(documentJobsApi.listQualityPages)
+      .mockResolvedValueOnce(qualityPages1)
+      .mockResolvedValueOnce(qualityPages2);
+
+    const route = reactive({ params: { jobId: "job_review_1" }, query: {}, fullPath: "/jobs/job_review_1/review" });
+    const router = { push: vi.fn(), replace: vi.fn() } as unknown as Router;
+
+    let session!: ReturnType<typeof useDocumentReviewSession>;
+    const app = renderer.createApp({
+      setup() {
+        session = useDocumentReviewSession(route, router);
+        return () => null;
+      },
+    });
+    app.mount({});
+    disposers.push(() => app.unmount());
+
+    await vi.waitFor(() => expect(session.blockDetail.value).not.toBeNull());
+    expect(session.activePreviewPageIndex.value).toBe(0);
+
+    await session.selectBlock("blk_120");
+    expect(session.activePreviewPageIndex.value).toBe(120);
+    await vi.waitFor(() =>
+      expect(session.pagesResponse.value?.items.some((item) => item.preview_page_index === 120)).toBe(true),
+    );
+  });
+
+  it("表格摘要损坏导致后端要求确认但未给出摘要时禁止直接批准", async () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {}));
+    const corruptedQuality = makeQuality();
+    corruptedQuality.review.validity_reason = null;
+    corruptedQuality.table_semantics_confirmation_required = true;
+    corruptedQuality.required_table_semantics_report_sha256 = undefined;
+    corruptedQuality.producers = {
+      items: [
+        {
+          producer: "table_evidence",
+          schema_version: "table-evidence/v1",
+          quality_status: "warning",
+          evaluation_state: null,
+          availability: "available",
+          coverage: "complete",
+          report_sha256: SHA_C,
+          reason_code: null,
+          counts: {},
+          flags: [],
+          unknown_flag_count: 0,
+        },
+      ],
+      unknown_producer_count: 0,
+    };
+
+    const unavailableTables: DocumentQualityTablesResponse = {
+      ...makeTables(false),
+      availability: "unavailable",
+      reason_code: "table_evidence_integrity",
+      report: null,
+      items: [],
+    };
+
+    vi.mocked(documentJobsApi.getQuality).mockResolvedValue(corruptedQuality);
+    vi.mocked(documentJobsApi.listQualityTables).mockResolvedValue(unavailableTables);
+
+    const route = reactive({ params: { jobId: "job_review_1" }, query: {}, fullPath: "/jobs/job_review_1/review" });
+    const router = { push: vi.fn(), replace: vi.fn() } as unknown as Router;
+
+    let session!: ReturnType<typeof useDocumentReviewSession>;
+    const app = renderer.createApp({
+      setup() {
+        session = useDocumentReviewSession(route, router);
+        return () => null;
+      },
+    });
+    app.mount({});
+    disposers.push(() => app.unmount());
+
+    await vi.waitFor(() => expect(session.blockDetail.value).not.toBeNull());
+    session.reviewForm.status = "approved";
+    session.reviewForm.acknowledgeTableSemantics = true;
+    await nextTick();
+
+    expect(session.needsTableSemanticsConfirmation.value).toBe(true);
+    expect(session.tableSemanticsReportSha256.value).toBeNull();
+    expect(session.canSubmitReview.value).toBe(false);
+  });
 });

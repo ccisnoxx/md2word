@@ -42,6 +42,9 @@ export type ReviewOutlineFilter = {
   sourcePageIndex: number | null;
 };
 
+// 单次自动游标续拉的页数上限（每页 100 条，最多覆盖 2000 条），防止异常游标引发死循环。
+const MAX_AUTO_PAGINATION_ROUNDS = 20;
+
 export function useDocumentReviewSession(
   route: Pick<RouteLocationNormalizedLoaded, "params" | "query" | "fullPath">,
   router: Pick<Router, "push" | "replace">,
@@ -70,6 +73,9 @@ export function useDocumentReviewSession(
   const loading = ref(false);
   const blocksLoading = ref(false);
   const blockDetailLoading = ref(false);
+  const tablesLoadingMore = ref(false);
+  const pagesLoadingMore = ref(false);
+  const previewLoadingMore = ref(false);
   const submittingReview = ref(false);
   const openingSourcePdf = ref(false);
   const downloadingDraft = ref(false);
@@ -119,6 +125,9 @@ export function useDocumentReviewSession(
   let blocksSeq = 0;
   let detailSeq = 0;
   let historySeq = 0;
+  let tablesSeq = 0;
+  let pagesSeq = 0;
+  let previewSeq = 0;
 
   const isTranslationJob = computed(() => Boolean(job.value && documentJobModeSupportsTranslationQa(job.value.mode)));
   const languagePair = computed(() => languagePairFromJobMode(job.value?.mode));
@@ -165,6 +174,9 @@ export function useDocumentReviewSession(
   });
 
   const previewPages = computed(() => previewResponse.value?.items ?? []);
+  const hasMoreTables = computed(() => Boolean(tablesResponse.value?.next_cursor));
+  const hasMorePages = computed(() => Boolean(pagesResponse.value?.next_cursor));
+  const hasMorePreviewPages = computed(() => Boolean(previewResponse.value?.next_cursor));
   const currentPreviewPage = computed(() =>
     previewPages.value.find((item) => item.page_index === activePreviewPageIndex.value)
     ?? previewPages.value[0]
@@ -229,17 +241,45 @@ export function useDocumentReviewSession(
     return list;
   });
 
-  const tableSemanticsReportSha256 = computed<string | null>(
-    () => tablesResponse.value?.report?.report_sha256 ?? null,
-  );
+  const tableSemanticsReportSha256 = computed<string | null>(() => {
+    if (quality.value?.required_table_semantics_report_sha256) {
+      return quality.value.required_table_semantics_report_sha256;
+    }
+    if (tablesResponse.value?.report?.report_sha256) {
+      return tablesResponse.value.report.report_sha256;
+    }
+    // 后端主接口显式标记需要语义确认但未给出摘要（摘要损坏）时，不回退旧 producer 字段。
+    if (quality.value?.table_semantics_confirmation_required === true) {
+      return null;
+    }
+    const producer = quality.value?.producers?.items?.find((item) => item.producer === "table_evidence");
+    return producer?.report_sha256 ?? null;
+  });
 
   const tableSemanticsFindingsCount = computed<number>(() => {
-    let count = 0;
-    for (const item of tablesResponse.value?.items ?? []) {
-      count += item.value_column_findings?.length ?? 0;
-      count += item.unresolved_value_columns?.length ?? 0;
+    const reportCount = tablesResponse.value?.report?.table_semantics_findings_count;
+    if (typeof reportCount === "number" && Number.isInteger(reportCount) && reportCount >= 0) {
+      return reportCount;
     }
-    return count;
+    const seenIds = new Set<string>();
+    let fallbackCount = 0;
+    for (const item of tablesResponse.value?.items ?? []) {
+      for (const finding of item.value_column_findings ?? []) {
+        if (finding.finding_id) {
+          seenIds.add(finding.finding_id);
+        } else {
+          fallbackCount += 1;
+        }
+      }
+      for (const unresolved of item.unresolved_value_columns ?? []) {
+        if (unresolved.finding_id) {
+          seenIds.add(unresolved.finding_id);
+        } else {
+          fallbackCount += 1;
+        }
+      }
+    }
+    return seenIds.size + fallbackCount;
   });
 
   const currentReview = computed(() => quality.value?.review ?? null);
@@ -247,7 +287,10 @@ export function useDocumentReviewSession(
     isTableSemanticsConflictReason(currentReview.value?.validity_reason ?? null),
   );
   const needsTableSemanticsConfirmation = computed(() =>
-    tableSemanticsFindingsCount.value > 0 || hasTableSemanticsConflict.value,
+    Boolean(quality.value?.table_semantics_confirmation_required)
+    || Boolean(tablesResponse.value?.report?.table_semantics_confirmation_required)
+    || tableSemanticsFindingsCount.value > 0
+    || hasTableSemanticsConflict.value,
   );
   const mustTickTableSemanticsToApprove = computed(() =>
     reviewForm.status === "approved" && needsTableSemanticsConfirmation.value,
@@ -408,18 +451,193 @@ export function useDocumentReviewSession(
     }
   }
 
-  function syncPreviewToBlock(block: DocumentReviewBlockItemResponse | null): void {
+  async function loadMoreTables(): Promise<boolean> {
+    const targetJobId = jobId.value;
+    const cursor = tablesResponse.value?.next_cursor ?? null;
+    if (!targetJobId || !cursor || tablesLoadingMore.value) {
+      return false;
+    }
+    const seq = ++tablesSeq;
+    tablesLoadingMore.value = true;
+    tablesError.value = null;
+    try {
+      const response = await documentJobsApi.listQualityTables(targetJobId, {
+        limit: 100,
+        cursor,
+      });
+      if (disposed || seq !== tablesSeq || targetJobId !== jobId.value) {
+        return false;
+      }
+      const existing = tablesResponse.value?.items ?? [];
+      const seen = new Set(existing.map((item) => item.table_id));
+      tablesResponse.value = {
+        ...response,
+        items: [...existing, ...response.items.filter((item) => !seen.has(item.table_id))],
+      };
+      return true;
+    } catch (caught) {
+      if (!disposed && seq === tablesSeq && targetJobId === jobId.value) {
+        tablesError.value = normalizeApiError(caught);
+      }
+      return false;
+    } finally {
+      if (!disposed && seq === tablesSeq && targetJobId === jobId.value) {
+        tablesLoadingMore.value = false;
+      }
+    }
+  }
+
+  async function ensureAllTablesLoaded(): Promise<boolean> {
+    if (!tablesResponse.value) {
+      return false;
+    }
+    let rounds = 0;
+    while (tablesResponse.value.next_cursor && rounds < MAX_AUTO_PAGINATION_ROUNDS) {
+      const prevCursor: string | null = tablesResponse.value.next_cursor;
+      const ok = await loadMoreTables();
+      if (!ok) {
+        return false;
+      }
+      rounds += 1;
+      if (tablesResponse.value?.next_cursor === prevCursor) {
+        break;
+      }
+    }
+    return !tablesResponse.value?.next_cursor;
+  }
+
+  async function loadMoreQualityPages(): Promise<boolean> {
+    const targetJobId = jobId.value;
+    const cursor = pagesResponse.value?.next_cursor ?? null;
+    if (!targetJobId || !cursor || pagesLoadingMore.value) {
+      return false;
+    }
+    const seq = ++pagesSeq;
+    pagesLoadingMore.value = true;
+    pagesError.value = null;
+    try {
+      const response = await documentJobsApi.listQualityPages(targetJobId, {
+        limit: 100,
+        cursor,
+      });
+      if (disposed || seq !== pagesSeq || targetJobId !== jobId.value) {
+        return false;
+      }
+      const existing = pagesResponse.value?.items ?? [];
+      const seen = new Set(existing.map((item) => item.preview_page_index));
+      pagesResponse.value = {
+        ...response,
+        items: [...existing, ...response.items.filter((item) => !seen.has(item.preview_page_index))],
+      };
+      return true;
+    } catch (caught) {
+      if (!disposed && seq === pagesSeq && targetJobId === jobId.value) {
+        pagesError.value = normalizeApiError(caught);
+      }
+      return false;
+    } finally {
+      if (!disposed && seq === pagesSeq && targetJobId === jobId.value) {
+        pagesLoadingMore.value = false;
+      }
+    }
+  }
+
+  async function ensureQualityPageLoaded(targetPreviewPageIndex: number): Promise<boolean> {
+    if (!pagesResponse.value || pagesResponse.value.availability !== "available") {
+      return false;
+    }
+    if (pagesResponse.value.items.some((item) => item.preview_page_index === targetPreviewPageIndex)) {
+      return true;
+    }
+    let rounds = 0;
+    while (pagesResponse.value?.next_cursor && rounds < MAX_AUTO_PAGINATION_ROUNDS) {
+      const prevCursor: string | null = pagesResponse.value.next_cursor;
+      const ok = await loadMoreQualityPages();
+      if (!ok) {
+        return false;
+      }
+      rounds += 1;
+      if (pagesResponse.value?.items.some((item) => item.preview_page_index === targetPreviewPageIndex)) {
+        return true;
+      }
+      if (pagesResponse.value?.next_cursor === prevCursor) {
+        break;
+      }
+    }
+    return Boolean(
+      pagesResponse.value?.items.some((item) => item.preview_page_index === targetPreviewPageIndex),
+    );
+  }
+
+  async function loadMorePreviewPages(): Promise<boolean> {
+    const targetJobId = jobId.value;
+    const cursor = previewResponse.value?.next_cursor ?? null;
+    if (!targetJobId || !cursor || previewLoadingMore.value) {
+      return false;
+    }
+    const seq = ++previewSeq;
+    previewLoadingMore.value = true;
+    previewError.value = null;
+    try {
+      const response = await documentJobsApi.getPreview(targetJobId, {
+        limit: 100,
+        cursor,
+      });
+      if (disposed || seq !== previewSeq || targetJobId !== jobId.value) {
+        return false;
+      }
+      const existing = previewResponse.value?.items ?? [];
+      const seen = new Set(existing.map((item) => item.page_index));
+      previewResponse.value = {
+        ...response,
+        items: [...existing, ...response.items.filter((item) => !seen.has(item.page_index))],
+      };
+      return true;
+    } catch (caught) {
+      if (!disposed && seq === previewSeq && targetJobId === jobId.value) {
+        previewError.value = normalizeApiError(caught);
+      }
+      return false;
+    } finally {
+      if (!disposed && seq === previewSeq && targetJobId === jobId.value) {
+        previewLoadingMore.value = false;
+      }
+    }
+  }
+
+  async function ensurePreviewPageLoaded(targetPageIndex: number): Promise<boolean> {
+    if (!previewResponse.value || previewResponse.value.status !== "succeeded") {
+      return false;
+    }
+    if (previewPages.value.some((item) => item.page_index === targetPageIndex)) {
+      return true;
+    }
+    let rounds = 0;
+    while (previewResponse.value?.next_cursor && rounds < MAX_AUTO_PAGINATION_ROUNDS) {
+      const prevCursor: string | null = previewResponse.value.next_cursor;
+      const ok = await loadMorePreviewPages();
+      if (!ok) {
+        return false;
+      }
+      rounds += 1;
+      if (previewPages.value.some((item) => item.page_index === targetPageIndex)) {
+        return true;
+      }
+      if (previewResponse.value?.next_cursor === prevCursor) {
+        break;
+      }
+    }
+    return previewPages.value.some((item) => item.page_index === targetPageIndex);
+  }
+
+  async function syncPreviewToBlock(block: DocumentReviewBlockItemResponse | null): Promise<void> {
     if (!block || !previewPages.value.length) {
       return;
     }
     // 严格只使用后端返回的 preview_page_index，绝不把 source_page_index 当作 Word 预览页码。
     const targetPreviewIndex = block.location.preview_page_index;
     if (targetPreviewIndex !== null) {
-      const matched = previewPages.value.find((item) => item.page_index === targetPreviewIndex);
-      if (matched) {
-        activePreviewPageIndex.value = matched.page_index;
-        void ensurePreviewPageImage(matched.page_index);
-      }
+      await setPreviewPageIndex(targetPreviewIndex);
     }
   }
 
@@ -436,8 +654,7 @@ export function useDocumentReviewSession(
       });
     }
     const block = blocks.value.find((item) => item.block_id === blockId) ?? null;
-    syncPreviewToBlock(block);
-    await loadBlockDetail(blockId, false);
+    await Promise.all([syncPreviewToBlock(block), loadBlockDetail(blockId, false)]);
   }
 
   function stepBlock(delta: 1 | -1): void {
@@ -454,24 +671,36 @@ export function useDocumentReviewSession(
     }
   }
 
-  function setPreviewPageIndex(pageIndex: number): void {
-    const matched = previewPages.value.find((item) => item.page_index === pageIndex);
+  async function setPreviewPageIndex(pageIndex: number): Promise<void> {
+    let matched = previewPages.value.find((item) => item.page_index === pageIndex);
+    if (!matched && hasMorePreviewPages.value) {
+      await ensurePreviewPageLoaded(pageIndex);
+      matched = previewPages.value.find((item) => item.page_index === pageIndex);
+    }
     if (!matched) {
       return;
     }
     activePreviewPageIndex.value = matched.page_index;
     void ensurePreviewPageImage(matched.page_index);
+    void ensureQualityPageLoaded(matched.page_index);
   }
 
-  function stepPreviewPage(delta: 1 | -1): void {
+  async function stepPreviewPage(delta: 1 | -1): Promise<void> {
     if (!previewPages.value.length) {
       return;
     }
     const idx = previewPages.value.findIndex((item) => item.page_index === activePreviewPageIndex.value);
-    const nextIdx = idx === -1 ? 0 : Math.min(Math.max(idx + delta, 0), previewPages.value.length - 1);
+    if (delta === 1 && idx === previewPages.value.length - 1 && hasMorePreviewPages.value) {
+      const loaded = await loadMorePreviewPages();
+      if (!loaded) {
+        return;
+      }
+    }
+    const curIdx = previewPages.value.findIndex((item) => item.page_index === activePreviewPageIndex.value);
+    const nextIdx = curIdx === -1 ? 0 : Math.min(Math.max(curIdx + delta, 0), previewPages.value.length - 1);
     const nextPage = previewPages.value[nextIdx];
     if (nextPage) {
-      setPreviewPageIndex(nextPage.page_index);
+      await setPreviewPageIndex(nextPage.page_index);
     }
   }
 
@@ -534,6 +763,12 @@ export function useDocumentReviewSession(
       return;
     }
     const seq = ++sessionSeq;
+    tablesSeq += 1;
+    pagesSeq += 1;
+    previewSeq += 1;
+    tablesLoadingMore.value = false;
+    pagesLoadingMore.value = false;
+    previewLoadingMore.value = false;
     loading.value = true;
     pageError.value = null;
     blocksError.value = null;
@@ -869,6 +1104,9 @@ export function useDocumentReviewSession(
     canRequestNewGeneration,
     newGenerationDisabledReason,
     previewPages,
+    hasMoreTables,
+    hasMorePages,
+    hasMorePreviewPages,
     activePreviewPageIndex,
     currentPreviewPage,
     currentPreviewImageUrl,
@@ -885,6 +1123,9 @@ export function useDocumentReviewSession(
     loading,
     blocksLoading,
     blockDetailLoading,
+    tablesLoadingMore,
+    pagesLoadingMore,
+    previewLoadingMore,
     submittingReview,
     openingSourcePdf,
     downloadingDraft,
@@ -899,6 +1140,12 @@ export function useDocumentReviewSession(
     loadAll,
     loadBlocks,
     loadBlockDetail,
+    loadMoreTables,
+    ensureAllTablesLoaded,
+    loadMoreQualityPages,
+    ensureQualityPageLoaded,
+    loadMorePreviewPages,
+    ensurePreviewPageLoaded,
     selectBlock,
     stepBlock,
     setPreviewPageIndex,

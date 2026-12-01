@@ -93,7 +93,19 @@ def table_placeholder_text(block: DocumentIRBlock, *, preserve_positions: bool) 
 
 
 def _annotation_groups(document: DocumentIR) -> dict[str, tuple[DocumentIRBlock, DocumentIRBlock]]:
-    blocks = {block.id: block for block in document.blocks if block.type == "table" and (block.html or "").strip()}
+    # 渲染期对象级降级只清空出错表块 HTML 以改写缺失提示，保留源表冻结的续表注释代表绑定，
+    # 确保源/译文账本绑定一致性（validate_ledger_source_identity）与复核读取不失效。
+    render_failed_blocks = {
+        fragment.block_id
+        for group in document.metadata.logical_table_groups
+        for fragment in group.fragments
+        if fragment.block_id is not None and fragment.structure_recovery == "render_failed"
+    }
+    blocks = {
+        block.id: block
+        for block in document.blocks
+        if block.type == "table" and ((block.html or "").strip() or block.id in render_failed_blocks)
+    }
     groups = {}
     for group in document.metadata.logical_table_groups:
         members = [(fragment, block) for fragment in group.fragments if fragment.block_id is not None

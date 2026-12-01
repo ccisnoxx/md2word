@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 66
-- **Last Active**: 2026-11-17
+- **Total Sessions**: 67
+- **Last Active**: 2026-12-01
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~180 | Active |
+| `journal-2.md` | ~203 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 67 | 2026-12-01 | PR #93 收口修复：译后降级复核一致、跨页表核定只读收敛与巡检基线写保护 | `17e8e1fa`, `48ca2ab6`, `8f63b02d` | `main` |
 | 66 | 2026-11-17 | 提高参数值列的行取证覆盖率 | `0b1c688526e02e9d2647f396e15837d7577f4ca5` | `codex/table-value-row-evidence` |
 | 65 | 2026-11-17 | 坏表结构的可复核回退交付 | `e03815a3` | `main` |
 | 64 | 2026-11-17 | 参数表未决数值列以警告交付 | `6fa8664` | `main` |

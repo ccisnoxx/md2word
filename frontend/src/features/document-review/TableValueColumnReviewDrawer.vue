@@ -65,7 +65,7 @@
               :key="frag.fragmentId"
               :value="frag.fragmentId"
             >
-              {{ frag.tableId }} · P{{ frag.pageIndex + 1 }} ({{ frag.corrections.length }})
+              {{ frag.tableId }} · P{{ frag.pageIndex + 1 }} ({{ frag.corrections.length }}){{ frag.readOnlyReason ? " · 只读" : "" }}
             </el-radio-button>
           </el-radio-group>
         </div>
@@ -76,7 +76,17 @@
             <div class="stage-toolbar">
               <div>
                 <strong>原始表格参考截图</strong>
-                <span class="mono stage-sub">{{ activeFragment.fragmentId }} · 源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页</span>
+                <span class="mono stage-sub">
+                  {{ activeFragment.fragmentId }}
+                  <template v-if="activeFragment.jsonPointer"> · {{ activeFragment.jsonPointer }}</template>
+                  · 源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页
+                </span>
+                <el-tag v-if="activeFragment.provenanceBound" size="small" type="success" effect="plain" class="stage-sub">
+                  已自动绑定当前报告
+                </el-tag>
+                <el-tag v-else-if="activeFragment.readOnlyReason" size="small" type="warning" effect="plain" class="stage-sub">
+                  跨页只读
+                </el-tag>
               </div>
               <div class="stage-zoom-controls">
                 <el-button size="small" @click="adjustZoom(-25)">-</el-button>
@@ -109,17 +119,32 @@
             </div>
           </section>
 
+          <el-alert
+            v-if="activeFragment.readOnlyReason === 'multifragment_unsupported'"
+            type="warning"
+            :closable="false"
+            show-icon
+            title="该问题位于跨页逻辑表，当前不支持自动重放核定，请在生成的 Word 中人工修改。"
+            :description="`当前逻辑表包含 ${activeFragment.sourceSpanCount} 个片段，下方问题明细与参考截图仅供对照复核，已禁止在线编辑、导入及重放提交。`"
+          />
+
           <!-- 中间：待核定跨列发现清单 -->
           <section class="findings-section" aria-label="待核定数值列清单">
             <div class="section-head">
               <h3>待核定单元格（{{ activeFragment.corrections.length }} 项）</h3>
-              <span class="section-hint">点击候选值列快捷指派，或手动调整左闭右开列区间 [起始列, 结束列)</span>
+              <span class="section-hint">
+                {{
+                  activeFragment.readOnlyReason
+                    ? "跨页多片段逻辑表仅支持只读对照，请在生成的 Word 文档中手动调整目标列"
+                    : "点击候选值列快捷指派，或手动调整左闭右开列区间 [起始列, 结束列)"
+                }}
+              </span>
             </div>
 
             <div class="correction-list">
               <article v-for="item in activeFragment.corrections" :key="item.key" class="correction-card">
                 <div class="correction-head">
-                  <el-checkbox v-model="item.enabled">
+                  <el-checkbox v-model="item.enabled" :disabled="Boolean(activeFragment.readOnlyReason)">
                     <strong>第 {{ item.sourceRowIndex + 1 }} 行</strong>
                     · 值 <span class="mono">{{ item.valueText }}</span>
                     <span v-if="item.unitText"> {{ item.unitText }}</span>
@@ -137,6 +162,7 @@
                     size="small"
                     :type="item.targetColumn === cand.column ? 'primary' : 'default'"
                     :plain="item.targetColumn !== cand.column"
+                    :disabled="Boolean(activeFragment.readOnlyReason)"
                     @click="selectCandidate(item, cand)"
                   >
                     列 {{ cand.column + 1 }} ({{ cand.label }})
@@ -146,41 +172,47 @@
                 <div class="correction-grid">
                   <label class="grid-field">
                     <span>源格序号 (source_cell_index)</span>
-                    <el-input-number v-model="item.sourceCellIndex" :min="0" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.sourceCellIndex" :min="0" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>原起始列 (含)</span>
-                    <el-input-number v-model="item.rangeStart" :min="0" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.rangeStart" :min="0" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>原结束列 (不含)</span>
-                    <el-input-number v-model="item.rangeEnd" :min="1" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.rangeEnd" :min="1" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                   <label class="grid-field">
                     <span>核定目标列 (target_column)</span>
-                    <el-input-number v-model="item.targetColumn" :min="0" :step="1" size="small" controls-position="right" />
+                    <el-input-number v-model="item.targetColumn" :min="0" :step="1" size="small" controls-position="right" :disabled="Boolean(activeFragment.readOnlyReason)" />
                   </label>
                   <label class="grid-field">
                     <span>值列角色 (target_header)</span>
-                    <el-select v-model="item.targetHeader" size="small">
+                    <el-select v-model="item.targetHeader" size="small" :disabled="Boolean(activeFragment.readOnlyReason)">
                       <el-option v-for="hdr in TABLE_VALUE_TARGET_HEADERS" :key="hdr" :label="hdr" :value="hdr" />
                     </el-select>
                   </label>
                   <label class="grid-field grid-field--wide">
                     <span>单元格内容摘要 (content_sha256，64 位 hex)</span>
-                    <el-input v-model="item.contentSha256" size="small" placeholder="64 位小写十六进制 SHA256" />
+                    <el-input v-model="item.contentSha256" size="small" placeholder="64 位小写十六进制 SHA256" :disabled="Boolean(activeFragment.readOnlyReason) || item.provenanceBound" />
                   </label>
                 </div>
               </article>
             </div>
           </section>
 
-          <!-- 片段来源指纹绑定与 JSON 快捷导入 -->
-          <section class="provenance-section" aria-label="片段来源指纹绑定">
+          <!-- 片段来源指纹绑定与 JSON 快捷导入（跨页只读片段隐藏编辑与导入表单） -->
+          <section v-if="!activeFragment.readOnlyReason" class="provenance-section" aria-label="片段来源指纹绑定">
             <div class="section-head">
               <h3>片段来源指纹绑定（table-value-column-review/v1）</h3>
               <span class="section-hint">
-                {{ controller.loadingSourceHash.value ? "正在读取源 PDF SHA256…" : "支持粘贴核定模板 JSON 一键回填，或逐项核对填写" }}
+                {{
+                  controller.loadingSourceHash.value
+                    ? "正在读取源 PDF SHA256…"
+                    : activeFragment.provenanceBound
+                      ? "已由当前报告自动绑定并锁定来源指纹，支持导入同源 JSON 回填目标列决策"
+                      : "未获取到服务端自动绑定，请提供带显式 fragment_id 的核定 JSON 或手工核对填写"
+                }}
               </span>
             </div>
 
@@ -189,10 +221,10 @@
                 v-model="controller.importJsonText.value"
                 type="textarea"
                 :rows="3"
-                placeholder='可选：粘贴 table-value-column-review/v1 JSON（单对象或数组）自动回填来源指纹与单元格 content_sha256'
+                placeholder='可选：粘贴 table-value-column-review/v1 JSON（按绑定 json_pointer 或显式 fragment_id 严格匹配，整批校验通过后回填）'
               />
               <div class="json-import-actions">
-                <el-button size="small" @click="controller.applyImportedJson()">导入并回填指纹</el-button>
+                <el-button size="small" @click="controller.applyImportedJson()">导入并校验回填</el-button>
                 <span v-if="controller.importError.value" class="import-error">{{ controller.importError.value }}</span>
               </div>
             </div>
@@ -200,19 +232,19 @@
             <div class="provenance-grid">
               <label class="grid-field">
                 <span>source_pdf_sha256</span>
-                <el-input v-model="activeFragment.sourcePdfSha256" size="small" placeholder="64 位小写 hex" />
+                <el-input v-model="activeFragment.sourcePdfSha256" size="small" placeholder="64 位小写 hex" :disabled="activeFragment.provenanceBound && Boolean(activeFragment.sourcePdfSha256)" />
               </label>
               <label class="grid-field">
                 <span>content_list_sha256</span>
-                <el-input v-model="activeFragment.contentListSha256" size="small" placeholder="64 位小写 hex" />
+                <el-input v-model="activeFragment.contentListSha256" size="small" placeholder="64 位小写 hex" :disabled="activeFragment.provenanceBound" />
               </label>
               <label class="grid-field">
                 <span>raw_html_sha256</span>
-                <el-input v-model="activeFragment.rawHtmlSha256" size="small" placeholder="64 位小写 hex" />
+                <el-input v-model="activeFragment.rawHtmlSha256" size="small" placeholder="64 位小写 hex" :disabled="activeFragment.provenanceBound" />
               </label>
               <label class="grid-field">
                 <span>json_pointer</span>
-                <el-input v-model="activeFragment.jsonPointer" size="small" placeholder="例如 /0/0 或 /content_list/0/2" />
+                <el-input v-model="activeFragment.jsonPointer" size="small" placeholder="例如 /0/0 或 /content_list/0/2" :disabled="activeFragment.provenanceBound" />
               </label>
             </div>
           </section>
@@ -220,7 +252,14 @@
 
         <!-- 实时校验清单 -->
         <el-alert
-          v-if="!controller.validation.value.valid"
+          v-if="!controller.hasEditableFragments.value"
+          type="info"
+          :closable="false"
+          show-icon
+          title="当前全部待核定问题均位于跨页多片段逻辑表，暂不支持自动重放核定，请在生成的 Word 中人工修改。"
+        />
+        <el-alert
+          v-else-if="!controller.validation.value.valid"
           type="warning"
           :closable="false"
           show-icon
@@ -232,7 +271,7 @@
         </el-alert>
 
         <!-- 核定原因与幂等键 -->
-        <section class="submit-meta-section">
+        <section v-if="controller.hasEditableFragments.value" class="submit-meta-section">
           <div class="meta-row">
             <span>幂等请求 ID：<strong class="mono">{{ controller.form.requestId }}</strong></span>
             <span v-if="controller.form.expectedSource">
@@ -351,6 +390,9 @@ function endDrag(): void {
 }
 
 function selectCandidate(item: TableValueCorrectionDraft, candidate: DocumentQualityValueColumnResponse): void {
+  if (activeFragment.value?.readOnlyReason) {
+    return;
+  }
   item.targetColumn = candidate.column;
   item.targetHeader = mapValueColumnLabelToTargetHeader(candidate.label);
 }

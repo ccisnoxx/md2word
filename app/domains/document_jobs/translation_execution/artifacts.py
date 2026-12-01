@@ -34,7 +34,10 @@ from app.domains.translation.models import TranslationProviderResult
 from app.domains.translation.modes import spec_for_document_job_mode
 from app.domains.translation.provider import TranslationProviderResponseError
 from app.services.document_ir.integrity import DocumentIntegrityError
+from app.services.document_ir.models import DocumentIR
+from app.services.document_ir.table_placeholder import TablePlaceholderError
 from app.services.document_ir.table_reference_assets import decode_table_references
+from app.services.document_ir.table_structure_recovery import validate_structure_reviews
 
 
 class TranslationArtifactStore:
@@ -226,10 +229,29 @@ class TranslationArtifactStore:
             "skipped_degraded_page_numbers": sorted(record["page_index"] + 1
                                                     for record in translated.metadata.degraded_pages),
         }
+        # 落盘前先显式核对表格结构复核与完整 IR 重读闭环，保留固定安全错误码，避免损坏 IR 流入渲染阶段。
+        try:
+            decode_table_references(translated, require_bound=True)
+            if translated.metadata.table_structure_reviews or any(
+                fragment.structure_recovery is not None
+                for group in translated.metadata.logical_table_groups
+                for fragment in group.fragments
+            ):
+                validate_structure_reviews(translated)
+            ir_content = translated.model_dump_json(indent=2).encode("utf-8")
+            DocumentIR.model_validate_json(ir_content)
+        except (TablePlaceholderError, DocumentIntegrityError, ValueError) as error:
+            return self.deps.lifecycle.mark_failed(
+                job,
+                failed_stage="translation_validating",
+                error_code="translation_failed",
+                error_message=failure_policy.worker_failure_message(error),
+                trace_id=trace_id,
+                duration_ms=int((time.perf_counter() - started_at) * 1000),
+                failure_evidence=failure_policy.worker_failure_evidence(error),
+            )
         translation_provenance = save_translation_publication_provenance(job, publication_calls, file_service=self.deps.file_service)
         translation_metadata["publication_provenance_file_id"] = translation_provenance.id
-        decode_table_references(translated, require_bound=True)
-        ir_content = translated.model_dump_json(indent=2).encode("utf-8")
         try:
             ir_file = self.deps.file_service.register_generated_content(
                 tenant_id=job.tenant_id,

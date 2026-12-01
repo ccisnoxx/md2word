@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
+
+from bs4 import BeautifulSoup
 
 from app.services.document_ir.integrity import build_page_counts, is_visible_body_block
 from app.services.document_ir.models import (
@@ -225,13 +228,94 @@ def preserve_table_structures(
     return [item for item in placeholders if item.asset_id in assets], removed, pages
 
 
+def _html_dom_signature(html: str) -> tuple[list[tuple[str, tuple[tuple[str, Any], ...]]], list[str], int]:
+    """提取与翻译文本节点替换一致的 DOM 标签骨架、<eq> 子树与非空可译文本节点计数。"""
+    soup = BeautifulSoup(html, "html.parser")
+    elements = [
+        (
+            tag.name,
+            tuple(
+                sorted(
+                    (key, tuple(value) if isinstance(value, list) else value)
+                    for key, value in tag.attrs.items()
+                )
+            ),
+        )
+        for tag in soup.find_all(True)
+    ]
+    math_subtrees = [str(node) for node in soup.find_all("eq")]
+    translatable_text_nodes = sum(
+        1
+        for node in soup.find_all(string=True)
+        if str(node).strip() and node.find_parent("eq") is None
+    )
+    return elements, math_subtrees, translatable_text_nodes
+
+
+def _translated_native_html_matches_source(
+    fragment: TableFragment,
+    block: DocumentIRBlock,
+    *,
+    block_index: int,
+    reason: TableStructureReason,
+) -> bool:
+    """译后原生容错表保持 fragment.raw_html 不可变，按规范化网格与 DOM 骨架核对译文视图。"""
+    raw_html = fragment.raw_html or ""
+    current_html = block.html or ""
+    if not raw_html.strip() or not current_html.strip():
+        return False
+    source_block = block.model_copy(update={"html": raw_html})
+    try:
+        raw_result = build_render_table_grid(
+            source_block, block_index=block_index, header_review=fragment.header_review,
+        )
+        cur_result = build_render_table_grid(
+            block, block_index=block_index, header_review=fragment.header_review,
+        )
+    except TableBuildError:
+        return False
+    raw_codes = {item.code for item in raw_result.diagnostics}
+    cur_codes = {item.code for item in cur_result.diagnostics}
+    if (raw_result.grid.rows <= 0 or raw_result.grid.columns <= 0
+            or cur_result.grid.rows <= 0 or cur_result.grid.columns <= 0
+            or "table_html_removed_unsafe" in raw_codes
+            or "table_html_removed_unsafe" in cur_codes):
+        return False
+    if reason == "invalid_table_merge":
+        if not (raw_codes & _MERGE_DIAGNOSTICS) or not (cur_codes & _MERGE_DIAGNOSTICS):
+            return False
+    elif reason == "invalid_table_html":
+        if cur_codes & _MERGE_DIAGNOSTICS:
+            return False
+    if (raw_result.grid.rows, raw_result.grid.columns) != (cur_result.grid.rows, cur_result.grid.columns):
+        return False
+    if len(raw_result.grid.cells) != len(cur_result.grid.cells):
+        return False
+    for raw_cell, cur_cell in zip(raw_result.grid.cells, cur_result.grid.cells, strict=True):
+        raw_shape = (
+            raw_cell.source_row_index, raw_cell.source_cell_index,
+            raw_cell.row, raw_cell.column, raw_cell.rowspan, raw_cell.colspan, raw_cell.is_header,
+        )
+        cur_shape = (
+            cur_cell.source_row_index, cur_cell.source_cell_index,
+            cur_cell.row, cur_cell.column, cur_cell.rowspan, cur_cell.colspan, cur_cell.is_header,
+        )
+        if raw_shape != cur_shape:
+            return False
+        raw_nonempty = any(run.source.strip() for run in raw_cell.runs)
+        cur_nonempty = any(run.source.strip() for run in cur_cell.runs)
+        if raw_nonempty != cur_nonempty:
+            return False
+    return _html_dom_signature(raw_html) == _html_dom_signature(current_html)
+
+
 def validate_structure_reviews(document: DocumentIR) -> None:
     """重读时逐个核对来源片段和已选输出方式，禁止以标记替代实物。"""
     reviews = document.metadata.table_structure_reviews
     by_source = {review.source_pointer: review for review in reviews}
     fragments = {fragment.source_span.json_pointer: fragment
                  for group in document.metadata.logical_table_groups for fragment in group.fragments}
-    blocks = {block.id: block for block in document.blocks}
+    blocks = {block.id: (index, block) for index, block in enumerate(document.blocks)}
     bindings = {binding.fragment_id: binding for binding in document.metadata.table_placeholders}
     pages = {record["page_index"]: record for record in document.metadata.degraded_pages}
     assets = {asset.id: asset for asset in document.assets}
@@ -239,6 +323,10 @@ def validate_structure_reviews(document: DocumentIR) -> None:
         notice.block_id: notice for notice in document.metadata.missing_asset_notices
         if notice.object_kind == "table"
     }
+    translated = (
+        document.metadata.translation_item_scope == "annotations-v1"
+        and document.metadata.translation_items_applied is True
+    )
     if len(by_source) != len(reviews) or document.metadata.legacy_value_column_replay is not None:
         raise TablePlaceholderError("table_placeholder_integrity_failed")
     if any(fragment.structure_recovery is not None and fragment.source_span.json_pointer not in by_source
@@ -252,16 +340,25 @@ def validate_structure_reviews(document: DocumentIR) -> None:
                     and review.source_pointer in page.get("removed_source_pointers", [])
                     and page.get("page_image_asset_id") in assets
                     and any(block.page_index == review.page_index and block.asset_ref == page["page_image_asset_id"]
-                            and block.metadata.get("source_type") == "degraded_page_image" for block in blocks.values())):
+                            and block.metadata.get("source_type") == "degraded_page_image" for _, block in blocks.values())):
                 continue
         elif (fragment is not None and fragment.source_span.page_index == review.page_index
                 and fragment.render_owner_block_id == review.block_id and review.block_id in blocks):
-            block = blocks[review.block_id]
+            block_index, block = blocks[review.block_id]
             binding = bindings.get(fragment.fragment_id)
             if review.preserved_as == "native":
                 if (binding is None and review.reason in {"invalid_table_html", "invalid_table_merge"}
                         and fragment.structure_recovery is None
-                        and fragment.raw_html == block.html and bool(block.html)):
+                        and bool(block.html)
+                        and (
+                            fragment.raw_html == block.html
+                            or (
+                                translated
+                                and _translated_native_html_matches_source(
+                                    fragment, block, block_index=block_index, reason=review.reason,
+                                )
+                            )
+                        )):
                     continue
             elif review.preserved_as == "missing_notice":
                 notice = notices_by_block.get(review.block_id)

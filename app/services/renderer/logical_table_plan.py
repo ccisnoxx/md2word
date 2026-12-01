@@ -419,7 +419,10 @@ def build_logical_table_render_plan(document: DocumentIR, layout: LayoutPlan, *,
             ["table_fragment_missing"]
             if any(
                 fragment.structure_recovery is None
-                or fragment.source_span.json_pointer in missing_notice_pointers
+                or (
+                    fragment.block_id is None
+                    and fragment.source_span.json_pointer in missing_notice_pointers
+                )
                 for fragment in unresolved
             )
             else []

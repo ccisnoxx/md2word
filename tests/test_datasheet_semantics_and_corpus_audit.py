@@ -514,6 +514,284 @@ class DatasheetSemanticsAndCorpusAuditTests(unittest.TestCase):
             self.assertIn(("vendor_a", "formula_fallbacks", "quality"), regressions)
             self.assertIn(("vendor_b.zip", "missing_notice_images", "blocking"), regressions)
 
+    def test_v8_corpus_audit_strict_and_regression_gates_reject_empty_missing_and_failed_new_samples(self) -> None:
+        sample_ok = [[
+            {
+                "type": "title",
+                "bbox": [50, 40, 300, 65],
+                "content": {"title_content": _text_node("1. Overview"), "level": 1},
+            },
+            {
+                "type": "paragraph",
+                "bbox": [50, 80, 480, 110],
+                "content": {"paragraph_content": _text_node("Normal paragraph body.")},
+            },
+        ]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            empty_dir = tmp_dir / "empty_corpus"
+            empty_dir.mkdir()
+            corpus_dir = tmp_dir / "corpus"
+            out_dir = tmp_dir / "out"
+            _write_mineru_package_dir(corpus_dir / "vendor_a", sample_ok, images={})
+            _write_mineru_package_dir(corpus_dir / "vendor_b", sample_ok, images={})
+            baseline_file = tmp_dir / "baseline.json"
+
+            # 1. 默认探索模式：即使空目录仍保持向后兼容退出码 0
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(empty_dir),
+                    "--output-dir", str(out_dir),
+                    "--no-write-docx",
+                ]),
+                0,
+            )
+
+            # 2. --strict 对空目录返回 2，并输出 empty_sample_set
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(empty_dir),
+                    "--output-dir", str(out_dir),
+                    "--strict",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            empty_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["code"] for item in empty_summary["gate_failures"]], ["empty_sample_set"])
+
+            # 3. 写入完整 2 样本基线，并用 --strict（无基线/有基线）验证全通过返回 0
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--write-baseline", str(baseline_file),
+                    "--strict",
+                    "--no-write-docx",
+                ]),
+                0,
+            )
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--strict",
+                    "--no-write-docx",
+                ]),
+                0,
+            )
+            full_report = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("基线匹配样本数：`2`", full_report)
+            self.assertIn("验收门禁：PASS", full_report)
+
+            # 4. 显式 --filter 命中基线子集：--fail-on-regression 允许子集回归通过（0），--strict --baseline 拒绝缺项（2）
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--filter", "vendor_a",
+                    "--fail-on-regression",
+                    "--no-write-docx",
+                ]),
+                0,
+            )
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--filter", "vendor_a",
+                    "--strict",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            strict_filtered = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [item["code"] for item in strict_filtered["gate_failures"]],
+                ["missing_baseline_samples"],
+            )
+
+            # 5. 无 --filter 时缺失基线样本：--fail-on-regression 返回 2（missing_baseline_samples）
+            partial_dir = tmp_dir / "partial_corpus"
+            _write_mineru_package_dir(partial_dir / "vendor_a", sample_ok, images={})
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(partial_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--fail-on-regression",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            partial_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [item["code"] for item in partial_summary["gate_failures"]],
+                ["missing_baseline_samples"],
+            )
+
+            # 6. 基线样本交集为空（全为陌生新样本）：--fail-on-regression 返回 2（含 empty_baseline_overlap）
+            disjoint_dir = tmp_dir / "disjoint_corpus"
+            _write_mineru_package_dir(disjoint_dir / "vendor_z", sample_ok, images={})
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(disjoint_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--filter", "vendor_z",
+                    "--fail-on-regression",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            disjoint_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("empty_baseline_overlap", [item["code"] for item in disjoint_summary["gate_failures"]])
+
+            # 7. 新增样本 persisted_ok=False（不在基线交集中）：--fail-on-regression 与 --strict 均返回 2
+            failed_new_dir = corpus_dir / "vendor_broken"
+            failed_new_dir.mkdir(parents=True, exist_ok=True)
+            (failed_new_dir / "sample_content_list_v2.json").write_text("{invalid json", encoding="utf-8")
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--fail-on-regression",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            broken_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            codes = {item["code"]: item for item in broken_summary["gate_failures"]}
+            self.assertIn("persisted_verification_failed", codes)
+            self.assertIn("vendor_broken", codes["persisted_verification_failed"]["samples"])
+            broken_report = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("严格验收门禁", broken_report)
+            self.assertIn("persisted_verification_failed", broken_report)
+
+    def test_v9_write_baseline_protects_existing_baseline_on_gate_failure_and_supports_force_flag(self) -> None:
+        """验证严格巡检失败绝不覆盖既有基线（哈希不变），仅显式强制参数才覆写并保持退出码 2。"""
+        import hashlib
+
+        sample_ok = [[
+            {
+                "type": "title",
+                "bbox": [50, 40, 300, 65],
+                "content": {"title_content": _text_node("1. Overview"), "level": 1},
+            },
+            {
+                "type": "paragraph",
+                "bbox": [50, 80, 480, 110],
+                "content": {"paragraph_content": _text_node("Normal paragraph body.")},
+            },
+        ]]
+        sample_regressed = [[
+            {
+                "type": "title",
+                "bbox": [50, 40, 300, 65],
+                "content": {"title_content": _text_node("1. Overview"), "level": 1},
+            },
+            {
+                "type": "image",
+                "bbox": [50, 80, 320, 260],
+                "content": {"image_source": {"path": "images/missing_fig.png"}},
+            },
+        ]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            corpus_dir = tmp_dir / "corpus"
+            out_dir = tmp_dir / "out"
+            _write_mineru_package_dir(corpus_dir / "vendor_a", sample_ok, images={})
+            _write_mineru_package_dir(corpus_dir / "vendor_b", sample_ok, images={})
+            baseline_file = tmp_dir / "baseline.json"
+
+            # 0. 单独传 --force-write-failing-baseline 缺少 --write-baseline 返回参数错误 1
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--force-write-failing-baseline",
+                    "--no-write-docx",
+                ]),
+                1,
+            )
+
+            # 1. 全通过时 --write-baseline（无需手传 --strict）隐式严格验收通过并原子写入基线，且无残留 .tmp 文件
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--write-baseline", str(baseline_file),
+                    "--no-write-docx",
+                ]),
+                0,
+            )
+            self.assertTrue(baseline_file.exists())
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+            original_hash = hashlib.sha256(baseline_file.read_bytes()).hexdigest()
+            passed_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(passed_summary["baseline_write"]["status"], "written")
+
+            # 2. 空目录仅传 --write-baseline：隐式严格门禁拦截，退出码 2 且不创建新基线文件
+            empty_dir = tmp_dir / "empty"
+            empty_dir.mkdir()
+            never_created = tmp_dir / "empty_baseline.json"
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(empty_dir),
+                    "--output-dir", str(out_dir),
+                    "--write-baseline", str(never_created),
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            self.assertFalse(never_created.exists())
+
+            # 3. 发生指标退化且 --baseline 与 --write-baseline 指向同一文件：返回 2 且原基线哈希完全不变
+            _write_mineru_package_dir(corpus_dir / "vendor_b", sample_regressed, images={})
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--write-baseline", str(baseline_file),
+                    "--fail-on-regression",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            self.assertEqual(hashlib.sha256(baseline_file.read_bytes()).hexdigest(), original_hash)
+            skipped_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(skipped_summary["baseline_write"]["status"], "skipped_gate_failed")
+            self.assertIn("baseline_regression", [item["code"] for item in skipped_summary["gate_failures"]])
+            skipped_report = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("基线写入：已跳过", skipped_report)
+
+            # 4. 显式传入 --force-write-failing-baseline：允许原子覆写失败基线，但退出码仍为 2
+            self.assertEqual(
+                run_corpus_audit.main([
+                    "--corpus-dir", str(corpus_dir),
+                    "--output-dir", str(out_dir),
+                    "--baseline", str(baseline_file),
+                    "--write-baseline", str(baseline_file),
+                    "--fail-on-regression",
+                    "--force-write-failing-baseline",
+                    "--no-write-docx",
+                ]),
+                2,
+            )
+            self.assertNotEqual(hashlib.sha256(baseline_file.read_bytes()).hexdigest(), original_hash)
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+            forced_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(forced_summary["baseline_write"]["status"], "forced_on_gate_failure")
+            forced_report = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("强制覆写", forced_report)
+
 
 if __name__ == "__main__":
     unittest.main()

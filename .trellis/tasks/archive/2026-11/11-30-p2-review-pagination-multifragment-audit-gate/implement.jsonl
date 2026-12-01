@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "TABLE-004/005、LAYOUT-SINGLE-001 及参数值列审核确认的正式合同（重点关注对应章节）。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "渲染失败定位 failure_context、单栏对象级恢复与 missing_notice 分层阻断合同。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "定向最小验证、OpenAPI 快照一致性与无自动 CI 门禁约束。"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "复核工作台单数据源 composable 所有权、分页竞态防护与前端最小构建门禁。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "P2-1 后端报告级确认投影、OpenAPI 契约与前端分页会话的跨层一致性检查。"}
+{"file": ".trellis/tasks/11-30-p2-review-pagination-multifragment-audit-gate/design.md", "reason": "P2-1/P2-2/P2-3 的详细设计、DTO 契约、多片段降级不变量与巡检门禁判定规则。"}

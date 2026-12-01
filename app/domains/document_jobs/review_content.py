@@ -39,7 +39,7 @@ from app.domains.translation.models import TRANSLATION_ANNOTATION_FIELDS, Transl
 from app.domains.translation.modes import is_translation_document_job_mode, spec_for_document_job_mode
 from app.services.document_ir.integrity import DocumentIntegrityError
 from app.services.document_ir.layout_signals import pdf_point_bbox
-from app.services.document_ir.models import DocumentIR
+from app.services.document_ir.models import DocumentIR, TableStructureReview
 from app.services.document_ir.source_item_ledger import validate_ledger_source_identity
 from app.services.document_ir.table_annotations import preserves_annotation_positions
 from app.services.preview.models import PreviewPolicy
@@ -53,6 +53,15 @@ MAX_LOG_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 TEXT_CHARS = 4096
 HTML_SUMMARY_CHARS = 2048
+MAX_DEGRADATION_CHAIN_HOPS = 32
+_OBJECT_DEGRADATION_METADATA_KEYS = frozenset({
+    "logical_table_groups",
+    "missing_asset_notices",
+    "table_structure_reviews",
+    "pdf_value_column_unresolved",
+    "table_placeholders",
+    "table_placeholders_version",
+})
 
 
 class _ContentLimit(Exception):
@@ -109,6 +118,10 @@ class _Read:
     live_files: list = field(default_factory=list)
     source_ir: DocumentIR | None = None
     final_ir: DocumentIR | None = None
+    target_content_ir: DocumentIR | None = None
+    degraded_target_source_ir_file_id: str | None = None
+    degraded_target_block_ids: set = field(default_factory=set)
+    missing_notice_block_ids: set = field(default_factory=set)
     basis: DocumentIR | None = None
     mapping: object | None = None
     tables: list = field(default_factory=list)
@@ -243,6 +256,265 @@ def _units(document):
     return {target.item_id: (target, item.text) for target, item in zip(targets, items)}
 
 
+def _verify_object_degradation_diff(pre_ir: DocumentIR, final_ir: DocumentIR) -> set[str]:
+    """严格白名单核验降级前译文 IR 与最终 IR 的差异，仅允许已登记的对象级缺失提示降级。"""
+    if (pre_ir.schema_version != final_ir.schema_version
+            or pre_ir.quality_flags != final_ir.quality_flags
+            or pre_ir.pages != final_ir.pages
+            or len(pre_ir.blocks) != len(final_ir.blocks)):
+        raise _conflict()
+
+    degraded_table_block_ids: set[str] = set()
+    degraded_image_block_ids: set[str] = set()
+    for pre_block, final_block in zip(pre_ir.blocks, final_ir.blocks, strict=True):
+        if pre_block.id != final_block.id:
+            raise _conflict()
+        pre_dump = pre_block.model_dump(mode="python")
+        final_dump = final_block.model_dump(mode="python")
+        if pre_dump == final_dump:
+            continue
+        if (pre_block.type == "table" and pre_block.html is not None and final_block.html is None
+                and final_block.metadata.get("missing_asset_notice") is True):
+            expected = pre_block.model_copy(update={
+                "html": None,
+                "metadata": {**pre_block.metadata, "missing_asset_notice": True},
+            }).model_dump(mode="python")
+            if expected != final_dump:
+                raise _conflict()
+            degraded_table_block_ids.add(pre_block.id)
+        elif (pre_block.type == "image" and pre_block.asset_ref is not None and final_block.asset_ref is None
+              and final_block.metadata.get("missing_asset_notice") is True):
+            expected = pre_block.model_copy(update={
+                "asset_ref": None,
+                "metadata": {**pre_block.metadata, "missing_asset_notice": True},
+            }).model_dump(mode="python")
+            if expected != final_dump:
+                raise _conflict()
+            degraded_image_block_ids.add(pre_block.id)
+        else:
+            raise _conflict()
+
+    degraded_all_block_ids = degraded_table_block_ids | degraded_image_block_ids
+    if not degraded_all_block_ids:
+        raise _conflict()
+
+    pre_meta_rest = {
+        key: value for key, value in pre_ir.metadata.model_dump(mode="python").items()
+        if key not in _OBJECT_DEGRADATION_METADATA_KEYS
+    }
+    final_meta_rest = {
+        key: value for key, value in final_ir.metadata.model_dump(mode="python").items()
+        if key not in _OBJECT_DEGRADATION_METADATA_KEYS
+    }
+    if pre_meta_rest != final_meta_rest:
+        raise _conflict()
+
+    # 计算本次降级涉及的逻辑表片段及其 upstream_coverage 依赖空续片闭包。
+    degraded_fids: set[str] = set()
+    for group in pre_ir.metadata.logical_table_groups:
+        for fragment in group.fragments:
+            if fragment.block_id in degraded_table_block_ids or fragment.render_owner_block_id in degraded_table_block_ids:
+                degraded_fids.add(fragment.fragment_id)
+    changed = bool(degraded_fids)
+    while changed:
+        changed = False
+        for group in pre_ir.metadata.logical_table_groups:
+            for fragment in group.fragments:
+                if (fragment.fragment_id not in degraded_fids
+                        and fragment.upstream_coverage is not None
+                        and fragment.upstream_coverage.primary_fragment_id in degraded_fids):
+                    degraded_fids.add(fragment.fragment_id)
+                    changed = True
+
+    pre_notices = {notice.block_id: notice for notice in pre_ir.metadata.missing_asset_notices}
+    final_notices = {notice.block_id: notice for notice in final_ir.metadata.missing_asset_notices}
+    if (len(pre_notices) != len(pre_ir.metadata.missing_asset_notices)
+            or len(final_notices) != len(final_ir.metadata.missing_asset_notices)):
+        raise _conflict()
+    for block_id, notice in pre_notices.items():
+        if final_notices.get(block_id) != notice:
+            raise _conflict()
+    added_notice_ids = set(final_notices) - set(pre_notices)
+    if not added_notice_ids.issubset(degraded_all_block_ids):
+        raise _conflict()
+    for block_id in degraded_image_block_ids:
+        notice = final_notices.get(block_id)
+        if block_id in pre_notices or notice is None or notice.object_kind != "image" or notice.reason != "render_failed":
+            raise _conflict()
+
+    pre_reviews = {review.source_pointer: review for review in pre_ir.metadata.table_structure_reviews}
+    final_reviews = {review.source_pointer: review for review in final_ir.metadata.table_structure_reviews}
+    if (len(pre_reviews) != len(pre_ir.metadata.table_structure_reviews)
+            or len(final_reviews) != len(final_ir.metadata.table_structure_reviews)):
+        raise _conflict()
+
+    pre_groups = pre_ir.metadata.logical_table_groups
+    final_groups = final_ir.metadata.logical_table_groups
+    if len(pre_groups) != len(final_groups):
+        raise _conflict()
+
+    degraded_pointers: set[str] = set()
+    render_failed_table_blocks: set[str] = set()
+    for pre_group, final_group in zip(pre_groups, final_groups, strict=True):
+        if (pre_group.logical_group_id != final_group.logical_group_id
+                or pre_group.continuation_relations != final_group.continuation_relations
+                or pre_group.diagnostics != final_group.diagnostics
+                or len(pre_group.fragments) != len(final_group.fragments)):
+            raise _conflict()
+        for pre_frag, final_frag in zip(pre_group.fragments, final_group.fragments, strict=True):
+            if pre_frag.fragment_id != final_frag.fragment_id:
+                raise _conflict()
+            if pre_frag.fragment_id not in degraded_fids:
+                if pre_frag != final_frag:
+                    raise _conflict()
+                continue
+            pointer = pre_frag.source_span.json_pointer
+            degraded_pointers.add(pointer)
+            existing_review = pre_reviews.get(pointer)
+            if (pre_frag.block_id is None
+                    and pre_frag.upstream_coverage is None
+                    and existing_review is not None
+                    and existing_review.preserved_as == "missing_notice"
+                    and pre_frag.structure_recovery == existing_review.reason):
+                if final_frag != pre_frag.model_copy(update={"value_column_review": None}):
+                    raise _conflict()
+                if final_reviews.get(pointer) != existing_review:
+                    raise _conflict()
+            else:
+                expected_frag = pre_frag.model_copy(update={
+                    "value_column_review": None,
+                    "upstream_coverage": None,
+                    "structure_recovery": "render_failed",
+                })
+                if final_frag != expected_frag:
+                    raise _conflict()
+                expected_review = TableStructureReview(
+                    source_pointer=pointer,
+                    page_index=pre_frag.source_span.page_index,
+                    block_id=pre_frag.render_owner_block_id,
+                    reason="render_failed",
+                    preserved_as="missing_notice",
+                )
+                if final_reviews.get(pointer) != expected_review:
+                    raise _conflict()
+                if pre_frag.block_id is not None:
+                    render_failed_table_blocks.add(pre_frag.block_id)
+
+    for pointer in set(pre_reviews) | set(final_reviews):
+        if pointer not in degraded_pointers and pre_reviews.get(pointer) != final_reviews.get(pointer):
+            raise _conflict()
+
+    for block_id in degraded_table_block_ids:
+        notice = final_notices.get(block_id)
+        if notice is None or notice.object_kind != "table":
+            raise _conflict()
+        if block_id in added_notice_ids:
+            if notice.reason != "render_failed":
+                raise _conflict()
+        elif block_id not in render_failed_table_blocks:
+            # 复用既有空续片 owner 的 MissingAssetNotice 时，该主表自身片段必须明确登记为 render_failed。
+            raise _conflict()
+
+    expected_unresolved = tuple(
+        item for item in pre_ir.metadata.pdf_value_column_unresolved
+        if item.fragment_id not in degraded_fids
+    )
+    if final_ir.metadata.pdf_value_column_unresolved != expected_unresolved:
+        raise _conflict()
+
+    removed_bindings = [
+        binding for binding in pre_ir.metadata.table_placeholders
+        if binding.fragment_id in degraded_fids or binding.owner_block_id in degraded_table_block_ids
+    ]
+    removed_fids = {binding.fragment_id for binding in removed_bindings}
+    expected_placeholders = [
+        binding for binding in pre_ir.metadata.table_placeholders
+        if binding.fragment_id not in removed_fids and binding.owner_block_id not in degraded_table_block_ids
+    ]
+    if final_ir.metadata.table_placeholders != expected_placeholders:
+        raise _conflict()
+    expected_placeholder_version = (
+        None if removed_bindings and not expected_placeholders else pre_ir.metadata.table_placeholders_version
+    )
+    if final_ir.metadata.table_placeholders_version != expected_placeholder_version:
+        raise _conflict()
+
+    retained_assets = {binding.asset_ref for binding in expected_placeholders}
+    dropped_assets = {
+        binding.asset_ref for binding in removed_bindings
+        if binding.asset_ref.startswith("table-placeholder:") and binding.asset_ref not in retained_assets
+    }
+    expected_assets = [asset for asset in pre_ir.assets if asset.id not in dropped_assets]
+    if final_ir.assets != expected_assets:
+        raise _conflict()
+
+    return degraded_table_block_ids
+
+
+def _resolve_pre_degradation_ir(read: _Read, final_file) -> tuple[DocumentIR, str | None, set[str]]:
+    """当最终译文 IR 经渲染期对象级降级产生时，沿降级链核验并读取降级前根译文 IR。"""
+    if final_file is None or "degraded_from_document_ir_file_id" not in final_file.metadata:
+        return read.final_ir, None, set()
+    first_parent_id = final_file.metadata.get("degraded_from_document_ir_file_id")
+    if first_parent_id is None:
+        return read.final_ir, None, set()
+
+    final_translation = final_file.metadata.get("translation")
+    final_retry = final_file.metadata.get("retry_count")
+    final_source_ir_id = final_file.metadata.get("source_document_ir_file_id")
+    if (not isinstance(final_translation, dict)
+            or final_translation.get("applied") is not True
+            or final_translation.get("source_document_ir_file_id") != read.job.source_document_ir_file_id):
+        raise _conflict()
+    if final_retry is not None and (type(final_retry) is not int or not 0 <= final_retry <= read.job.retry_count):
+        raise _conflict()
+
+    seen = {final_file.id}
+    current_file = final_file
+    hops = 0
+    while True:
+        parent_id = current_file.metadata.get("degraded_from_document_ir_file_id")
+        if parent_id is None:
+            break
+        if not isinstance(parent_id, str) or not parent_id or parent_id in seen:
+            raise _conflict()
+        hops += 1
+        if hops > MAX_DEGRADATION_CHAIN_HOPS:
+            raise _conflict()
+        seen.add(parent_id)
+        parent_file = read.observe(parent_id)
+        if parent_file is None:
+            raise _conflict("review_content_unavailable")
+        if (parent_file.tenant_id, parent_file.company_id, parent_file.job_id) != (
+                read.job.tenant_id, read.job.company_id, read.job.id):
+            raise ApplicationError("forbidden", "文档内容与任务归属不匹配。", reason_code="review_access_denied")
+        if parent_file.file_type != "document_ir" or parent_file.mime_type != "application/json":
+            raise _conflict()
+        if parent_file.status != "uploaded" or (parent_file.expires_at is not None and parent_file.expires_at <= utc_now()):
+            raise _conflict("review_content_unavailable")
+        if (parent_file.metadata.get("source_file_id", read.job.source_file_id) != read.job.source_file_id
+                or parent_file.metadata.get("source_document_ir_file_id") != final_source_ir_id
+                or parent_file.metadata.get("retry_count") != final_retry
+                or parent_file.metadata.get("translation") != final_translation):
+            raise _conflict()
+        read.live_files.append(parent_file)
+        current_file = parent_file
+
+    root_ir = read.read_ir(current_file.id, required=True)
+    if root_ir is None:
+        raise _conflict("review_content_unavailable")
+    if (read.source_ir.metadata.translation_item_scope != root_ir.metadata.translation_item_scope
+            or (read.source_ir.metadata.translation_item_scope is not None
+                and root_ir.metadata.translation_items_applied is not True)):
+        raise _conflict()
+    try:
+        validate_ledger_source_identity(read.source_ir, root_ir)
+    except DocumentIntegrityError:
+        raise _conflict() from None
+    degraded_table_block_ids = _verify_object_degradation_diff(root_ir, read.final_ir)
+    return root_ir, current_file.id, degraded_table_block_ids
+
+
 def _translation(read):
     if not is_translation_document_job_mode(read.job.mode):
         return _component("not_applicable")
@@ -251,6 +523,7 @@ def _translation(read):
     scope = read.source_ir.metadata.translation_item_scope
     if read.source_ir.metadata.translation_items_applied is not None:
         raise _conflict()
+    final_file = read.observe(read.job.document_ir_file_id) if read.job.document_ir_file_id else None
     if read.final_ir is not None:
         final_metadata = read.final_ir.metadata
         if scope != final_metadata.translation_item_scope or (
@@ -260,9 +533,16 @@ def _translation(read):
             validate_ledger_source_identity(read.source_ir, read.final_ir)
         except DocumentIntegrityError:
             raise _conflict() from None
+        read.target_content_ir, read.degraded_target_source_ir_file_id, read.degraded_target_block_ids = (
+            _resolve_pre_degradation_ir(read, final_file)
+        )
+    else:
+        read.target_content_ir = None
+        read.degraded_target_source_ir_file_id = None
+        read.degraded_target_block_ids = set()
     read.source_units = _units(read.source_ir)
-    read.target_units = _units(read.final_ir)
-    if read.final_ir is not None:
+    read.target_units = _units(read.target_content_ir)
+    if read.target_content_ir is not None:
         # 稳定 target 归属和索引必须一致；不按文本、相似位置或重新拆句配对。
         if set(read.source_units) != set(read.target_units) or any(
                 read.source_units[key][0] != read.target_units[key][0] for key in read.source_units):
@@ -272,7 +552,9 @@ def _translation(read):
                               if block.caption_text_alias_index is not None}
             final_aliases = {block.id: block.caption_text_alias_index for block in read.final_ir.blocks
                              if block.caption_text_alias_index is not None}
-            if source_aliases != final_aliases:
+            target_aliases = {block.id: block.caption_text_alias_index for block in read.target_content_ir.blocks
+                              if block.caption_text_alias_index is not None}
+            if source_aliases != final_aliases or source_aliases != target_aliases:
                 raise _conflict()
     source_record = read.observe(read.job.source_document_ir_file_id)
     role = source_record.metadata.get("translation") if source_record else None
@@ -284,7 +566,6 @@ def _translation(read):
     summary = reduce_translation_generation(job_id=read.job.id, job_status=read.job.status,
         job_stage=read.job.stage, generation=read.job.retry_count, expected_plans=(), batches=read.batches)
     leaves = {row.batch_id for row in summary.rows if row.is_effective_leaf}
-    final_file = read.observe(read.job.document_ir_file_id) if read.job.document_ir_file_id else None
     if final_file is not None and final_file.metadata.get("retry_count", read.job.retry_count) < read.job.retry_count:
         # 权威指针允许复用旧代 IR；它不证明本代翻译日志的资格。
         return _component("unavailable", "translation_binding_unavailable")
@@ -380,8 +661,8 @@ def _log_evidence(read, batch, record, payload, source_file):
     source_items = tuple(TranslationTextItem(id=item_id, text=read.source_units[item_id][1]) for item_id in batch.item_ids)
     if integrity.get("source_sha256") != items_sha256(source_items):
         raise _conflict()
-    if read.final_ir is not None and integrity.get("status") == "passed" and payload.get("status") == "succeeded":
-        blocks = {block.id: block for block in read.final_ir.blocks}
+    if read.target_content_ir is not None and integrity.get("status") == "passed" and payload.get("status") == "succeeded":
+        blocks = {block.id: block for block in read.target_content_ir.blocks}
         html_nodes = {}
         target_items = []
         for item_id in batch.item_ids:
@@ -479,21 +760,40 @@ def _load(service, job_id, user):
     except _ContentLimit:
         read.limited = True
         read.basis = None
+        read.target_content_ir = None
+        read.degraded_target_source_ir_file_id = None
+        read.degraded_target_block_ids = set()
+        read.missing_notice_block_ids = set()
         read.terms, read.batch_evidence, read.tables, read.references = [], [], [], []
         read.components = {key: _component("unavailable", "review_content_limit_exceeded") for key in (
             "source_content", "target_content", "translation", "preview", "mapping", "tables")}
         if not is_translation_document_job_mode(job.mode):
             read.components["translation"] = _component("not_applicable")
+    if read.basis is not None:
+        notice_ids = {notice.block_id for notice in read.basis.metadata.missing_asset_notices}
+        read.missing_notice_block_ids = {
+            block.id
+            for block in read.basis.blocks
+            if block.id in notice_ids
+            and block.metadata.get("missing_asset_notice") is True
+            and (
+                (block.type == "table" and block.html is None)
+                or (block.type == "image" and block.asset_ref is None)
+            )
+        }
     state = job.word_preview_state
     run = state.current_run if state else None
     private_identity = {"job": _job_identity(job), "batch": read.batch_identity,
         "files": {key: value.model_dump(mode="json") if value else None for key, value in read.observed.items()},
+        "degraded_target_source_ir_file_id": read.degraded_target_source_ir_file_id,
+        "degraded_target_block_ids": sorted(read.degraded_target_block_ids),
         "mapping": read.mapping.mapping_sha256 if read.mapping else None,
         "tables": [table.model_dump(mode="json") for table in read.tables],
         "components": {key: value.model_dump() for key, value in read.components.items()}}
     read.snapshot = Snapshot(snapshot_id=digest(private_identity).removeprefix("sha256:"), source_pdf_file_id=job.source_file_id,
         source_ir_file_id=job.source_document_ir_file_id if is_translation_document_job_mode(job.mode) else basis_id,
         final_ir_file_id=job.document_ir_file_id if is_translation_document_job_mode(job.mode) else None,
+        degraded_target_source_ir_file_id=read.degraded_target_source_ir_file_id,
         preview_run_id=run.run_id if run else None, preview_revision=state.revision if state else None,
         preview_attempt=run.attempt_count if run else None,
         basis="none" if not basis_id else "final" if job.document_ir_file_id else "source", **read.components)
@@ -569,7 +869,8 @@ def _block(read, block):
     text = block.text or " ".join(block.list_items or []) or block.latex or " ".join(block.captions)
     return Block(block_id=block.id, order=block.order, block_type=block.type,
         source_type=source_type if source_type in safe_types else None, excerpt=text[:240],
-        source_spans=_spans(read, block, entry), location=location, flags=flags, table_ids=[table.table_id for table in tables])
+        source_spans=_spans(read, block, entry), location=location, flags=flags, table_ids=[table.table_id for table in tables],
+        render_degradation="missing_notice" if block.id in read.missing_notice_block_ids else None)
 
 
 def _text_parts(kind, side, field_name, text, *, unit_id=None, index=None, fragment_id=None):
@@ -579,7 +880,7 @@ def _text_parts(kind, side, field_name, text, *, unit_id=None, index=None, fragm
 
 
 def _parts(read, block):
-    for side, document in (("source", read.source_ir), ("target", read.final_ir)):
+    for side, document in (("source", read.source_ir), ("target", read.target_content_ir)):
         if document is None:
             continue
         current = next((item for item in document.blocks if item.id == block.id), None)

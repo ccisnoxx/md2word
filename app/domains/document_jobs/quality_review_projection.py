@@ -34,7 +34,9 @@ from app.domains.document_jobs.views.quality_review import (
     DocumentQualityTableItemResponse,
     DocumentQualityTableReferenceResponse,
     DocumentQualityTableReportResponse,
+    DocumentQualityTableValueCellBindingResponse,
     DocumentQualityTableValueFindingResponse,
+    DocumentQualityTableValueFragmentBindingResponse,
     DocumentQualityUnresolvedValueColumnResponse,
     DocumentPreviewPageResponse,
     DocumentPreviewRunResponse,
@@ -209,8 +211,124 @@ def _project_unresolved_value_columns(
     return result or None
 
 
+def _project_value_column_review_bindings(
+    table,
+    *,
+    value_column_findings: Sequence[DocumentQualityTableValueFindingResponse] | None,
+    unresolved_value_columns: Sequence[DocumentQualityUnresolvedValueColumnResponse] | None,
+    report_sha256: str | None,
+    generation: int | None,
+    source_pdf_sha256: str | None,
+) -> list[DocumentQualityTableValueFragmentBindingResponse] | None:
+    """从同一已认证表格报告投影当前片段与待核定源格的不透明来源绑定，供前端严格按身份匹配。"""
+    if (_field(table, "render_state") != "native"
+            or not isinstance(report_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", report_sha256) is None
+            or type(generation) is not int or generation < 0):
+        return None
+    active_ids = {
+        *(item.finding_id for item in (value_column_findings or ())),
+        *(item.finding_id for item in (unresolved_value_columns or ())),
+    }
+    if not active_ids:
+        return None
+    validation = _field(table, "validation")
+    content_list_sha256 = _field(validation, "source_content_sha256")
+    normalizer_version = _field(validation, "normalizer_version")
+    if (not isinstance(content_list_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", content_list_sha256) is None
+            or normalizer_version != "table-html/v1"):
+        return None
+    normalized_pdf_sha256 = (
+        source_pdf_sha256
+        if isinstance(source_pdf_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", source_pdf_sha256) is not None
+        else None
+    )
+    fragments = list(_field(validation, "fragments"))
+    # 跨页多片段逻辑表当前不支持自动重放人工核定（resolve_table_value_column_review 仅允许单片段组），
+    # 短期安全收敛为不投影可操作 binding，由前端展示只读提示并引导在生成的 Word 中人工修改。
+    if len(fragments) != 1:
+        return None
+    fragments_by_id = {_field(fragment, "fragment_id"): fragment for fragment in fragments}
+    cells = list(_field(validation, "cells"))
+    cells_by_id = {_field(cell, "id"): cell for cell in cells}
+    cells_by_pos = {
+        (_field(cell, "fragment_id"), _field(cell, "source_row_index"), _field(cell, "source_cell_index")): cell
+        for cell in cells
+    }
+    grouped_cells: dict[str, list[DocumentQualityTableValueCellBindingResponse]] = {}
+    seen_finding_ids: set[str] = set()
+    for finding in _field(validation, "findings"):
+        finding_id = _field(finding, "finding_id")
+        if finding_id not in active_ids or finding_id in seen_finding_ids:
+            continue
+        evidence = _field(finding, "evidence")
+        fragment_id = _field(evidence, "fragment_id")
+        fragment = fragments_by_id.get(fragment_id)
+        if fragment is None or _field(fragment, "html_state") != "present":
+            continue
+        cell_id = _field(evidence, "cell_id")
+        row_index = _field(evidence, "source_row_index")
+        cell_index = _field(evidence, "source_cell_index")
+        cell = cells_by_id.get(cell_id) or cells_by_pos.get((fragment_id, row_index, cell_index))
+        if cell is None:
+            continue
+        content_sha256 = _field(cell, "content_sha256")
+        col_start = _field(cell, "column")
+        col_span = _field(cell, "colspan")
+        if (not isinstance(content_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", content_sha256) is None
+                or type(col_start) is not int or type(col_span) is not int or col_span <= 0):
+            continue
+        grouped_cells.setdefault(fragment_id, []).append(
+            DocumentQualityTableValueCellBindingResponse(
+                finding_id=finding_id,
+                cell_id=_field(cell, "id"),
+                source_row_index=_field(cell, "source_row_index"),
+                source_cell_index=_field(cell, "source_cell_index"),
+                content_sha256=content_sha256,
+                original_column_range=(col_start, col_start + col_span),
+            )
+        )
+        seen_finding_ids.add(finding_id)
+    table_id = _field(table, "table_id")
+    bindings: list[DocumentQualityTableValueFragmentBindingResponse] = []
+    for fragment in fragments:
+        fragment_id = _field(fragment, "fragment_id")
+        fragment_cells = grouped_cells.get(fragment_id)
+        if not fragment_cells:
+            continue
+        page_index = _field(fragment, "page_index")
+        json_pointer = _field(fragment, "json_pointer")
+        raw_html_sha256 = _field(fragment, "raw_html_sha256")
+        if (type(page_index) is not int or page_index < 0
+                or not isinstance(json_pointer, str)
+                or not isinstance(raw_html_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", raw_html_sha256) is None):
+            continue
+        bindings.append(
+            DocumentQualityTableValueFragmentBindingResponse(
+                report_sha256=report_sha256,
+                generation=generation,
+                table_id=table_id,
+                fragment_id=fragment_id,
+                page_index=page_index,
+                json_pointer=json_pointer,
+                raw_html_sha256=raw_html_sha256,
+                content_list_sha256=content_list_sha256,
+                source_pdf_sha256=normalized_pdf_sha256,
+                normalizer_version="table-html/v1",
+                cells=fragment_cells,
+            )
+        )
+    return bindings or None
+
+
 def project_table_item(
-    table, *, unresolved_value_columns: Mapping[str, tuple[PdfValueColumnUnresolved, TableFinding]] | None = None,
+    table,
+    *,
+    unresolved_value_columns: Mapping[str, tuple[PdfValueColumnUnresolved, TableFinding]] | None = None,
+    report_sha256: str | None = None,
+    generation: int | None = None,
+    source_pdf_sha256: str | None = None,
 ) -> DocumentQualityTableItemResponse:
     validation, grid = _field(table, "validation"), _field(table, "source_grid")
     cells = _field(validation, "cells")
@@ -232,6 +350,16 @@ def project_table_item(
             flags.append(DocumentQualityTableFlagResponse(**_fields(flag, ("producer", "code", "severity", "fragment_id"))))
         else:
             unknown += 1
+    projected_findings = _value_column_findings(validation, _field(table, "flags"))
+    projected_unresolved = _project_unresolved_value_columns(validation, unresolved_value_columns or {})
+    projected_bindings = _project_value_column_review_bindings(
+        table,
+        value_column_findings=projected_findings,
+        unresolved_value_columns=projected_unresolved,
+        report_sha256=report_sha256,
+        generation=generation,
+        source_pdf_sha256=source_pdf_sha256,
+    )
     return DocumentQualityTableItemResponse(**_fields(table, ("table_id", "logical_group_id", "member_block_ids", "anchor_block_id", "render_state", "status")),
         source_spans=[_source_span(fragment, table=True) for fragment in _field(validation, "fragments")],
         source_grid=DocumentQualityGridResponse(**_fields(grid, ("rows", "columns", "header_rows")),
@@ -240,15 +368,50 @@ def project_table_item(
                     for reference in _field(table, "references")], outputs=outputs,
         placeholders=[DocumentQualityPlaceholderResponse(**_fields(item, ("placeholder_id", "fragment_id", "owner_block_id", "asset_ref", "source_kind", "issue_code")))
                       for item in _field(table, "placeholders")], flags=flags, unknown_flag_count=unknown,
-        value_column_findings=_value_column_findings(validation, _field(table, "flags")),
-        unresolved_value_columns=_project_unresolved_value_columns(validation, unresolved_value_columns or {}))
+        value_column_findings=projected_findings,
+        unresolved_value_columns=projected_unresolved,
+        value_column_review_bindings=projected_bindings)
+
+
+def _report_table_semantics_findings_count(view) -> int:
+    """统计整份报告（分页切片前）仍有效的数值跨列发现与未解析项的去重总数。"""
+    tables = _field(view, "tables") or ()
+    unresolved = _field(view, "unresolved_value_columns") or {}
+    finding_ids: set[str] = set()
+    for table in tables:
+        validation = _field(table, "validation")
+        flags = _field(table, "flags") or ()
+        active_flags = {
+            _field(flag, "identity")
+            for flag in flags
+            if _field(flag, "code") == VALUE_COLUMN_SPAN_AMBIGUOUS
+        }
+        findings = _field(validation, "findings") or ()
+        if _field(validation, "validator_version") in {VALIDATOR_VERSION, BINDING_VALIDATOR_VERSION}:
+            for finding in findings:
+                finding_id = _field(finding, "finding_id")
+                if finding_id in active_flags:
+                    finding_ids.add(finding_id)
+        for finding in findings:
+            finding_id = _field(finding, "finding_id")
+            if finding_id in unresolved:
+                finding_ids.add(finding_id)
+    return len(finding_ids)
 
 
 def project_table_report(view) -> DocumentQualityTableReportResponse:
     summary = _field(view, "summary")
-    return DocumentQualityTableReportResponse(schema_version=_field(summary, "schema_version"),
-        report_file_id=_field(view, "report_file_id"), report_sha256=_field(view, "report_sha256"),
-        coverage=_field(summary, "coverage"), status=_field(summary, "status"), counts=_counts(summary))
+    issue_codes = _field(summary, "issue_codes") or ()
+    return DocumentQualityTableReportResponse(
+        schema_version=_field(summary, "schema_version"),
+        report_file_id=_field(view, "report_file_id"),
+        report_sha256=_field(view, "report_sha256"),
+        coverage=_field(summary, "coverage"),
+        status=_field(summary, "status"),
+        counts=_counts(summary),
+        table_semantics_confirmation_required=VALUE_COLUMN_SPAN_AMBIGUOUS in issue_codes,
+        table_semantics_findings_count=_report_table_semantics_findings_count(view),
+    )
 
 
 def _manual_checks(values):

@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "渲染对象级降级、failure_context 与复核接口失败关闭边界。"}
+{"file": ".trellis/spec/backend/translation-integrity-validator.md", "reason": "翻译单元抽取、restored_sha256 完整性验真与来源项账本一致性合同。"}
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "跨页逻辑表片段模型、TABLE-004/005 与参数值列人工核定单片段边界。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "定向最小验证、OpenAPI 快照一致性与无自动 CI 门禁约束。"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "复核工作台组件与 composable 所有权及 Vitest/build 最小前端验证要求。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "P1-1/P1-2 跨后端投影、OpenAPI 契约与前端复核工作台的一致性核查。"}
+{"file": ".trellis/tasks/12-01-pr93-review-closure-and-audit-baseline-guard/design.md", "reason": "P1-1 降级链白名单核验、P1-2 跨页只读收敛与 P2 基线原子写保护详细设计。"}

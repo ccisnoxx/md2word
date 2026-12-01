@@ -111,6 +111,24 @@
             </span>
           </div>
 
+          <el-alert
+            v-if="isDegradedTranslationTableBlock"
+            type="warning"
+            :closable="false"
+            show-icon
+            class="degraded-notice-alert"
+            title="该表格块渲染失败，Word 中已降级为可见缺失提示（未成功进入 Word，阻断正式发布）"
+            description="目标译文仍可复核：下方表格译文取自降级前已核验译文 IR，可供人工对照并在 Word 草稿中补表。"
+          />
+          <el-alert
+            v-else-if="isSelectedBlockMissingNotice"
+            type="warning"
+            :closable="false"
+            show-icon
+            class="degraded-notice-alert"
+            title="该内容块渲染失败，Word 草稿中已输出可见缺失提示（阻断正式发布），请对照源 PDF 手动补齐。"
+          />
+
           <div v-if="!contentPairs.length" class="part-empty">
             {{ selectedBlock.excerpt || "当前块未返回可展开文本分片。" }}
           </div>
@@ -129,7 +147,13 @@
                   <p class="compare-text">{{ pair.sourceText ?? "（无源文对照）" }}</p>
                 </div>
                 <div class="compare-col">
-                  <span class="compare-label">最终译文</span>
+                  <span class="compare-label">
+                    {{
+                      isDegradedTranslationTableBlock && pair.kind === "table_text"
+                        ? "降级前译文（Word 未写入）"
+                        : "最终译文"
+                    }}
+                  </span>
                   <p class="compare-text">{{ pair.targetText ?? "（无目标分片）" }}</p>
                 </div>
               </div>
@@ -251,6 +275,9 @@
 
               <div v-if="tableItem.value_column_findings?.length" class="semantics-block">
                 <h4>疑似数值跨列归属发现（{{ tableItem.value_column_findings.length }} 处，批准前需人工确认）</h4>
+                <p v-if="isMultiFragmentValueReviewReadOnly(tableItem)" class="multifragment-readonly-note">
+                  该问题位于跨页逻辑表（共 {{ tableItem.source_spans.length }} 个片段），当前不支持自动重放核定，请在生成的 Word 中人工修改。
+                </p>
                 <ul class="semantics-list">
                   <li v-for="finding in tableItem.value_column_findings" :key="finding.finding_id">
                     <span>第 {{ finding.source_row_index + 1 }} 行 · 值 <strong>{{ finding.value }}</strong>{{ finding.unit ? ` ${finding.unit}` : "" }}</span>
@@ -263,6 +290,12 @@
 
               <div v-if="tableItem.unresolved_value_columns?.length" class="semantics-block">
                 <h4>待人工核定的未解析数值列（{{ tableItem.unresolved_value_columns.length }} 处）</h4>
+                <p
+                  v-if="isMultiFragmentValueReviewReadOnly(tableItem) && !tableItem.value_column_findings?.length"
+                  class="multifragment-readonly-note"
+                >
+                  该问题位于跨页逻辑表（共 {{ tableItem.source_spans.length }} 个片段），当前不支持自动重放核定，请在生成的 Word 中人工修改。
+                </p>
                 <ul class="semantics-list">
                   <li v-for="item in tableItem.unresolved_value_columns" :key="item.finding_id">
                     <span>第 {{ item.source_row_index + 1 }} 行 · 第 {{ item.source_cell_index + 1 }} 格</span>
@@ -322,6 +355,21 @@ const emit = defineEmits<{
 }>();
 
 const locationBadge = computed(() => formatReviewLocationBadge(props.selectedBlock?.location));
+
+const isSelectedBlockMissingNotice = computed(() => props.selectedBlock?.render_degradation === "missing_notice");
+
+const isDegradedTranslationTableBlock = computed(() =>
+  Boolean(
+    props.isTranslationJob
+    && props.selectedBlock?.block_type === "table"
+    && isSelectedBlockMissingNotice.value
+    && props.blockDetail?.content_snapshot.degraded_target_source_ir_file_id,
+  ),
+);
+
+function isMultiFragmentValueReviewReadOnly(tableItem: DocumentQualityTableItemResponse): boolean {
+  return (tableItem.source_spans?.length ?? 0) > 1 && !(tableItem.value_column_review_bindings?.length);
+}
 
 type ContentPair = {
   key: string;
@@ -835,6 +883,21 @@ function triggerTermProposal(prefillSource = "", prefillTarget = ""): void {
 .semantics-cols {
   display: block;
   color: var(--app-color-text-muted);
+}
+
+.degraded-notice-alert {
+  margin-bottom: 4px;
+}
+
+.multifragment-readonly-note {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid var(--app-color-warning, #b45309);
+  background: rgba(180, 83, 9, 0.08);
+  color: var(--app-color-warning, #b45309);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 @media (max-width: 720px) {
