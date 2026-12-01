@@ -116,7 +116,7 @@ def build_document_job_use_cases(
         quality_review=DocumentJobQualityReview(
             job_repository=job_repository, file_repository=file_repository, file_upload_service=file_upload_service,
             access=access, read_model=read_model, review_writer=review_writer, queries=queries,
-            table_references=table_references),
+            table_references=table_references, settings=settings),
         table_references=table_references,
         translation_qa=DocumentJobTranslationQa(
             file_repository=file_repository, file_upload_service=file_upload_service, access=access,

@@ -242,8 +242,18 @@ def read_artifact(file, file_service):
     return content
 
 
-def artifact_evidence(job, run, file_repository, file_service, *, manifest_file_id=None, expected_status=None, expected_error_code=None):
-    """一次完整读取manifest与所有必需输出；列表、重试和Token共用同一身份校验。"""
+def artifact_evidence(
+    job,
+    run,
+    file_repository,
+    file_service,
+    *,
+    manifest_file_id=None,
+    expected_status=None,
+    expected_error_code=None,
+    verify_page_images: bool = True,
+):
+    """一次完整读取manifest与所有必需输出；复核读路径可传 verify_page_images=False 避免翻页重读全部预览 PNG。"""
     from app.services.preview.models import PreviewPage
 
     state, receipt = job.word_preview_state, job.prepared_result
@@ -267,7 +277,7 @@ def artifact_evidence(job, run, file_repository, file_service, *, manifest_file_
         raise ValueError("预览主件字节与凭据不一致。")
     records = [source]
 
-    def artifact(file_id, file_type, mime, descriptor=None):
+    def artifact(file_id, file_type, mime, descriptor=None, *, read_bytes: bool = True):
         if not isinstance(file_id, str) or not file_id:
             raise ValueError("预览Artifact描述符缺少文件身份。")
         with preview_storage_io():
@@ -291,7 +301,7 @@ def artifact_evidence(job, run, file_repository, file_service, *, manifest_file_
             expected = artifact_descriptor(record)
             if not isinstance(descriptor, dict) or any(descriptor.get(key) != value for key, value in expected.items()):
                 raise ValueError("预览manifest与Artifact描述符不一致。")
-        content = read_artifact(record, file_service)
+        content = read_artifact(record, file_service) if read_bytes else b""
         records.append(record)
         return record, content
 
@@ -312,25 +322,45 @@ def artifact_evidence(job, run, file_repository, file_service, *, manifest_file_
         pdf_desc, pages_desc = body.get("pdf"), body.get("pages")
         if body.get("error_code") is not None or not isinstance(pdf_desc, dict) or not isinstance(pages_desc, list):
             raise ValueError("成功预览manifest的输出描述无效。")
-        pdf, pdf_bytes = artifact(pdf_desc.get("file_id"), "word_preview_pdf", "application/pdf", pdf_desc)
+        pdf, pdf_bytes = artifact(
+            pdf_desc.get("file_id"), "word_preview_pdf", "application/pdf", pdf_desc,
+            read_bytes=verify_page_images,
+        )
         pages = []
         if len(pages_desc) > policy.max_pages:
             raise ValueError("预览manifest页数超出预算。")
         for descriptor in pages_desc:
             if not isinstance(descriptor, dict):
                 raise ValueError("预览页面描述符无效。")
-            page, content = artifact(descriptor.get("file_id"), "word_preview_page", "image/png", descriptor)
+            page, content = artifact(
+                descriptor.get("file_id"), "word_preview_page", "image/png", descriptor,
+                read_bytes=verify_page_images,
+            )
+            if verify_page_images:
+                try:
+                    pages.append(PreviewPage(page_index=descriptor.get("page_index"), content=content,
+                                             width=descriptor.get("width"), height=descriptor.get("height")))
+                except ValidationError:
+                    raise ValueError("预览页面描述符无效。") from None
+        if verify_page_images:
             try:
-                pages.append(PreviewPage(page_index=descriptor.get("page_index"), content=content,
-                                         width=descriptor.get("width"), height=descriptor.get("height")))
-            except ValidationError:
-                raise ValueError("预览页面描述符无效。") from None
-        try:
-            output = PreviewResult(pdf=pdf_bytes, page_count=body.get("page_count"), pages=tuple(pages),
-                provider_id=body.get("provider_id"), provider_version=body.get("provider_version"), profile_sha256=state.profile_sha256)
-            validate_result(output, policy)
-        except (ValidationError, PreviewFailure):
-            raise ValueError("预览manifest的输出或预算校验失败。") from None
+                output = PreviewResult(pdf=pdf_bytes, page_count=body.get("page_count"), pages=tuple(pages),
+                    provider_id=body.get("provider_id"), provider_version=body.get("provider_version"), profile_sha256=state.profile_sha256)
+                validate_result(output, policy)
+            except (ValidationError, PreviewFailure):
+                raise ValueError("预览manifest的输出或预算校验失败。") from None
+        else:
+            page_count = body.get("page_count")
+            if type(page_count) is not int or not 1 <= page_count <= policy.max_pages:
+                raise ValueError("预览manifest页数无效。")
+            if pages_desc and len(pages_desc) != page_count:
+                raise ValueError("预览manifest页数与页面描述符数量不一致。")
+            for expected_idx, descriptor in enumerate(pages_desc):
+                width, height = descriptor.get("width"), descriptor.get("height")
+                if (descriptor.get("page_index") != expected_idx
+                        or type(width) is not int or type(height) is not int
+                        or width <= 0 or height <= 0 or width * height > policy.max_page_pixels):
+                    raise ValueError("预览页面描述符无效。")
         if body.get("pdf_file_id") != pdf.id or body.get("page_file_ids") != [item["file_id"] for item in pages_desc]:
             raise ValueError("预览manifest输出引用不一致。")
         if len({record.id for record in records}) != len(records):
@@ -352,7 +382,16 @@ class CurrentPreviewEvidence:
     render_plan: object | None = None
 
 
-def read_current_preview_evidence(job, file_repository, file_service, *, include_page_quality=False, include_mapping=False, include_render=False) -> CurrentPreviewEvidence:
+def read_current_preview_evidence(
+    job,
+    file_repository,
+    file_service,
+    *,
+    include_page_quality=False,
+    include_mapping=False,
+    include_render=False,
+    verify_page_images: bool = True,
+) -> CurrentPreviewEvidence:
     """复用原 Artifact/policy/context 认证，一次读取供预览与页级 API 使用。"""
     state = job.word_preview_state
     run = state.current_run
@@ -363,7 +402,9 @@ def read_current_preview_evidence(job, file_repository, file_service, *, include
     authentication_files = {}
     authenticated_plan = None
     try:
-        records, body = artifact_evidence(job, run, file_repository, file_service)
+        records, body = artifact_evidence(
+            job, run, file_repository, file_service, verify_page_images=verify_page_images,
+        )
         if include_render:
             source = records[0]
             authenticated_plan, _, _ = mapping_source(source, read_artifact(source, file_service),

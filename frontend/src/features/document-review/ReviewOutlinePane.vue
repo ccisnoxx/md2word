@@ -44,6 +44,7 @@
         v-model="filter.sourcePageIndex"
         size="small"
         clearable
+        filterable
         placeholder="全部源 PDF 页"
         aria-label="按源 PDF 页码筛选"
         class="outline-page-select"
@@ -55,6 +56,24 @@
           :value="pageIdx"
         />
       </el-select>
+      <div class="outline-search-row">
+        <el-input
+          v-model="filter.q"
+          size="small"
+          clearable
+          placeholder="搜索块 ID / 表 ID / 关键字"
+          aria-label="按块 ID、表 ID 或关键字搜索定位"
+          @keyup.enter="$emit('search')"
+          @clear="$emit('search')"
+        />
+        <el-button
+          size="small"
+          :disabled="!filter.q.trim() || blocksLoading"
+          @click="$emit('locate-query', filter.q.trim())"
+        >
+          直达
+        </el-button>
+      </div>
     </div>
 
     <div class="outline-list-scroll app-scrollbar-persistent">
@@ -130,6 +149,8 @@ const props = defineProps<{
 defineEmits<{
   "select-block": [blockId: string];
   "load-more": [];
+  search: [];
+  "locate-query": [query: string];
 }>();
 
 function onFlaggedToggle(checked: string | number | boolean): void {
@@ -209,6 +230,12 @@ function flagBadgeText(item: DocumentReviewBlockItemResponse): string {
 
 .outline-page-select {
   width: 100%;
+}
+
+.outline-search-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
 }
 
 .outline-list-scroll {

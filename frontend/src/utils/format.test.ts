@@ -8,6 +8,7 @@ import {
   documentJobActionDisabledReasons,
   documentJobDownloadNotice,
   documentJobQualityFlagText,
+  documentReviewFlagSuggestion,
   documentJobModeCreateLanguage,
   documentJobModeOptions,
   documentJobModeRequiresTranslationResources,
@@ -375,6 +376,26 @@ describe("document job quality evidence", () => {
     expect(documentJobQualityFlagText("image_missing_source_notice")).toBe("图片缺失提示（无源图） · image_missing_source_notice");
     expect(documentJobQualityFlagText("image_asset_downscaled")).toBe("超限图片已等比缩放 · image_asset_downscaled");
     expect(documentJobQualityFlagText("invalid_table_merge")).toBe("表格合并结构异常 · invalid_table_merge");
+    expect(documentJobQualityFlagText("translation_oversized_item_preserved_source")).toBe(
+      "超长受保护片段保留原文（需复核） · translation_oversized_item_preserved_source",
+    );
+    expect(documentJobQualityFlagText("table_context_unavailable")).toBe(
+      "部分表格翻译上下文已回退 · table_context_unavailable",
+    );
+    expect(
+      documentReviewFlagSuggestion({
+        code: "translation_oversized_item_preserved_source",
+        severity: "warning",
+        table_id: null,
+      }),
+    ).toContain("保留原文");
+    expect(
+      documentReviewFlagSuggestion({
+        code: "table_context_unavailable",
+        severity: "warning",
+        table_id: "tbl_01",
+      }),
+    ).toContain("无上下文翻译");
   });
 
   it("keeps successful output in manual review until an admin signs off outside automatic evidence", () => {

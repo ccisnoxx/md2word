@@ -54,11 +54,43 @@ describe("document jobs API", () => {
     await documentJobsApi.getQuality("job_1");
     expect(apiRequest).toHaveBeenLastCalledWith({ url: "/api/v1/document-jobs/job_1/quality", method: "GET" });
 
-    await documentJobsApi.listQualityTables("job_1", { limit: 20, cursor: "c1" });
+    await documentJobsApi.listQualityTables("job_1", {
+      limit: 20,
+      cursor: "c1",
+      actionable: true,
+      finding_code: "value_column_span_ambiguous",
+      table_id: "tbl_04",
+      include_cell_grid: false,
+      findings_limit: 50,
+      findings_cursor: "fc1",
+    });
     expect(apiRequest).toHaveBeenLastCalledWith({
       url: "/api/v1/document-jobs/job_1/quality/tables",
       method: "GET",
-      params: { limit: 20, cursor: "c1" },
+      params: {
+        limit: 20,
+        cursor: "c1",
+        actionable: true,
+        finding_code: "value_column_span_ambiguous",
+        table_id: "tbl_04",
+        include_cell_grid: false,
+        findings_limit: 50,
+        findings_cursor: "fc1",
+      },
+    });
+
+    await documentJobsApi.listReviewBlocks("job_1", { limit: 50, table_id: "tbl_04", q: "Electrical" });
+    expect(apiRequest).toHaveBeenLastCalledWith({
+      url: "/api/v1/document-jobs/job_1/review/blocks",
+      method: "GET",
+      params: { limit: 50, table_id: "tbl_04", q: "Electrical" },
+    });
+
+    await documentJobsApi.locateReviewBlock("job_1", { block_id: "blk_120", problem: "all", limit: 50 });
+    expect(apiRequest).toHaveBeenLastCalledWith({
+      url: "/api/v1/document-jobs/job_1/review/blocks/locate",
+      method: "GET",
+      params: { block_id: "blk_120", problem: "all", limit: 50 },
     });
 
     await documentJobsApi.listQualityPages("job_1", { limit: 10 });

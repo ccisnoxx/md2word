@@ -62,6 +62,7 @@ class TranslationIntegrityBinder:
         self, job: DocumentJobRecord, source_file: DocumentFileRecord,
         source_items: list[TranslationTextItem], batches: list[DocumentJobTranslationBatchRecord],
         *, publication_calls: list | None = None,
+        batch_diagnostics: dict | None = None,
     ) -> dict[str, str]:
         """对全部叶子的本地来源、恢复文本和证据重核，全部通过后才交给 apply。"""
         replacements: dict[str, str] = {}
@@ -132,4 +133,17 @@ class TranslationIntegrityBinder:
             if replacements.keys() & validated.replacements.keys():
                 raise DocumentIRTranslationError("翻译叶子批次包含重复合并项。", code="translation_integrity_item_duplicate")
             replacements.update(validated.replacements)
+            if batch_diagnostics is not None:
+                preserved_ids = payload.get("preserved_source_item_ids")
+                if isinstance(preserved_ids, list):
+                    bucket = batch_diagnostics.setdefault("preserved_source_item_ids", [])
+                    for item_id in preserved_ids:
+                        if isinstance(item_id, str) and item_id not in bucket:
+                            bucket.append(item_id)
+                table_ctx = payload.get("table_context")
+                if isinstance(table_ctx, dict) and (
+                    (type(table_ctx.get("context_tables_fallback")) is int and table_ctx["context_tables_fallback"] > 0)
+                    or bool(table_ctx.get("fallback_reason_counts"))
+                ):
+                    batch_diagnostics["table_context_fallback"] = True
         return replacements

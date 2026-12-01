@@ -1655,6 +1655,13 @@ export type DocumentReviewBlockItemResponse = {
   render_degradation?: "missing_notice" | "editable_transcript" | null;
 };
 
+export type DocumentReviewProblemCountsResponse = {
+  flagged: number;
+  blocker: number;
+  warning: number;
+  info: number;
+};
+
 export type DocumentReviewBlocksResponse = {
   job_id: string;
   source: DocumentQualitySourceResponse;
@@ -1664,6 +1671,27 @@ export type DocumentReviewBlocksResponse = {
   total: number;
   items: DocumentReviewBlockItemResponse[];
   next_cursor: string | null;
+  available_source_pages?: number[];
+  problem_counts?: DocumentReviewProblemCountsResponse | null;
+  review_manifest_sha256?: string | null;
+};
+
+export type DocumentReviewBlockLocateResponse = {
+  job_id: string;
+  source: DocumentQualitySourceResponse;
+  content_snapshot: DocumentReviewContentSnapshotResponse;
+  block: DocumentReviewBlockItemResponse;
+  index_in_filtered: number;
+  total: number;
+  window_start: number;
+  page_cursor: string | null;
+  next_cursor: string | null;
+  prev_block_id: string | null;
+  next_block_id: string | null;
+  available_source_pages: number[];
+  problem_counts?: DocumentReviewProblemCountsResponse | null;
+  review_manifest_sha256?: string | null;
+  window_items: DocumentReviewBlockItemResponse[];
 };
 
 export type QualityAvailability = "available" | "legacy_unavailable" | "not_ready" | "disabled" | "unavailable";
@@ -1833,6 +1861,9 @@ export type DocumentQualityResponse = {
   available_actions: Record<DocumentJobActionId, DocumentJobAvailableAction>;
   table_semantics_confirmation_required?: boolean;
   required_table_semantics_report_sha256?: string | null;
+  table_semantics_findings_count?: number | null;
+  table_semantics_actionable_findings_count?: number | null;
+  table_semantics_readonly_findings_count?: number | null;
 };
 
 export type DocumentCurrentReviewResponse = {
@@ -2007,6 +2038,9 @@ export type DocumentQualityTableItemResponse = {
   value_column_findings?: DocumentQualityTableValueFindingResponse[] | null;
   unresolved_value_columns?: DocumentQualityUnresolvedValueColumnResponse[] | null;
   value_column_review_bindings?: DocumentQualityTableValueFragmentBindingResponse[] | null;
+  detail_truncated?: boolean;
+  omitted_output_row_count?: number;
+  omitted_findings_count?: number;
 };
 
 export type DocumentQualityTableReportResponse = {
@@ -2018,6 +2052,8 @@ export type DocumentQualityTableReportResponse = {
   counts: DocumentQualityCountsResponse;
   table_semantics_confirmation_required?: boolean;
   table_semantics_findings_count?: number;
+  table_semantics_actionable_findings_count?: number;
+  table_semantics_readonly_findings_count?: number;
 };
 
 export type DocumentQualityTablesResponse = {
@@ -2028,6 +2064,7 @@ export type DocumentQualityTablesResponse = {
   report: DocumentQualityTableReportResponse | null;
   items: DocumentQualityTableItemResponse[];
   next_cursor: string | null;
+  findings_next_cursor?: string | null;
 };
 
 export type DocumentQualityPageRuleResponse = {

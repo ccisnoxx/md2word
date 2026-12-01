@@ -13,6 +13,7 @@ import type {
   DocumentQualityResponse,
   DocumentQualityTablesResponse,
   DocumentReviewBlockDetailResponse,
+  DocumentReviewBlockLocateResponse,
   DocumentReviewBlocksResponse,
 } from "@/api/types";
 import { useDocumentReviewSession } from "./useDocumentReviewSession";
@@ -25,6 +26,7 @@ vi.mock("@/api/documentJobs", () => ({
     listQualityPages: vi.fn(),
     getPreview: vi.fn(),
     listReviewBlocks: vi.fn(),
+    locateReviewBlock: vi.fn(),
     getReviewBlockDetail: vi.fn(),
     listTableReferences: vi.fn(),
     getTableReferenceContentBlob: vi.fn(),
@@ -857,5 +859,231 @@ describe("useDocumentReviewSession", () => {
     expect(session.needsTableSemanticsConfirmation.value).toBe(true);
     expect(session.tableSemanticsReportSha256.value).toBeNull();
     expect(session.canSubmitReview.value).toBe(false);
+  });
+
+  it("深链接 ?block= 直达首屏外目标块、消费全文档源页列表并支持 J 键触底自动续拉", async () => {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {}));
+    const baseBlocks = makeBlocks();
+    const block120 = {
+      ...baseBlocks.items[0],
+      block_id: "blk_120",
+      order: 120,
+      excerpt: "Page 120 Electrical Table",
+      source_spans: [{ ...baseBlocks.items[0].source_spans[0], source_page_index: 119 }],
+      location: { ...baseBlocks.items[0].location, preview_page_index: 3 },
+    };
+    const block121 = {
+      ...baseBlocks.items[1],
+      block_id: "blk_121",
+      order: 121,
+      excerpt: "Next page first block",
+    };
+
+    const locatedResponse: DocumentReviewBlockLocateResponse = {
+      job_id: "job_review_1",
+      source: baseSource,
+      content_snapshot: baseBlocks.content_snapshot,
+      block: block120,
+      index_in_filtered: 120,
+      total: 150,
+      window_start: 100,
+      page_cursor: "cur_100",
+      next_cursor: "cur_121",
+      prev_block_id: "blk_119",
+      next_block_id: "blk_121",
+      available_source_pages: [0, 15, 119, 149],
+      problem_counts: { flagged: 3, blocker: 1, warning: 2, info: 0 },
+      review_manifest_sha256: SHA_A,
+      window_items: [block120],
+    };
+
+    vi.mocked(documentJobsApi.locateReviewBlock).mockResolvedValueOnce(locatedResponse);
+    vi.mocked(documentJobsApi.listReviewBlocks).mockResolvedValueOnce({
+      ...baseBlocks,
+      total: 150,
+      items: [block121],
+      next_cursor: null,
+      available_source_pages: [0, 15, 119, 149],
+    });
+    vi.mocked(documentJobsApi.getReviewBlockDetail).mockImplementation(async (_jobId, blockId) => ({
+      ...makeBlockDetail(blockId),
+      block: blockId === "blk_120" ? block120 : block121,
+    }));
+
+    const route = reactive({
+      params: { jobId: "job_review_1" },
+      query: { block: "blk_120" } as Record<string, string>,
+      fullPath: "/jobs/job_review_1/review?block=blk_120",
+    });
+    const router = { push: vi.fn(), replace: vi.fn() } as unknown as Router;
+
+    let session!: ReturnType<typeof useDocumentReviewSession>;
+    const app = renderer.createApp({
+      setup() {
+        session = useDocumentReviewSession(route, router);
+        return () => null;
+      },
+    });
+    app.mount({});
+    disposers.push(() => app.unmount());
+
+    await vi.waitFor(() => expect(session.selectedBlockId.value).toBe("blk_120"));
+    expect(documentJobsApi.locateReviewBlock).toHaveBeenCalledWith(
+      "job_review_1",
+      expect.objectContaining({ block_id: "blk_120", limit: 50 }),
+    );
+    expect(session.availableSourcePages.value).toEqual([0, 15, 119, 149]);
+    expect(session.hasMoreBlocks.value).toBe(true);
+
+    // 到达当前窗口末块时按 J（stepBlock(1)）自动续拉下一页并选中 blk_121。
+    await session.stepBlock(1);
+    expect(documentJobsApi.listReviewBlocks).toHaveBeenCalledWith(
+      "job_review_1",
+      expect.objectContaining({ cursor: "cur_121", limit: 50 }),
+    );
+    expect(session.selectedBlockId.value).toBe("blk_121");
+    expect(session.hasMoreBlocks.value).toBe(false);
+  });
+
+  it("核定抽屉走服务端过滤问题表流、按需拉取参考图、分页加载超大表发现，并分离可操作/只读语义计数", async () => {
+    const createObjectURL = vi.fn(() => "blob:late-ref-1");
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL });
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {}));
+
+    const readonlyOnlyTables: DocumentQualityTablesResponse = {
+      ...makeTables(false),
+      report: {
+        ...makeTables(false).report!,
+        table_semantics_confirmation_required: true,
+        table_semantics_findings_count: 3,
+        table_semantics_actionable_findings_count: 0,
+        table_semantics_readonly_findings_count: 3,
+      },
+      items: [],
+      next_cursor: "cur_all_2",
+    };
+
+    const filteredPage1: DocumentQualityTablesResponse = {
+      ...makeTables(true),
+      items: [
+        {
+          ...makeTables(true).items[0],
+          table_id: "tbl_2100",
+          anchor_block_id: "blk_2100",
+        },
+      ],
+      next_cursor: "cur_issue_2",
+    };
+    const filteredPage2: DocumentQualityTablesResponse = {
+      ...makeTables(true),
+      items: [
+        {
+          ...makeTables(true).items[0],
+          table_id: "tbl_2150",
+          anchor_block_id: "blk_2150",
+        },
+      ],
+      next_cursor: null,
+    };
+    const findingsPage1: DocumentQualityTablesResponse = {
+      ...makeTables(true),
+      items: [
+        {
+          ...makeTables(true).items[0],
+          table_id: "tbl_giant",
+          value_column_findings: [
+            { ...makeTables(true).items[0].value_column_findings![0], finding_id: "find_extra_1" },
+          ],
+          unresolved_value_columns: [],
+        },
+      ],
+      next_cursor: null,
+      findings_next_cursor: "cur_findings_2",
+    };
+
+    vi.mocked(documentJobsApi.listQualityTables)
+      .mockResolvedValueOnce(readonlyOnlyTables) // 初始 loadAll
+      .mockResolvedValueOnce(filteredPage1)      // loadSemanticsIssueTables(false)
+      .mockResolvedValueOnce(filteredPage2)      // loadSemanticsIssueTables(true)
+      .mockResolvedValueOnce(findingsPage1);     // loadMoreTableFindings("tbl_giant")
+
+    vi.mocked(documentJobsApi.listTableReferences).mockResolvedValueOnce({
+      ...makeTableRefs(),
+      items: [
+        {
+          ...makeTableRefs().items[0],
+          block_id: "blk_2100",
+          fragment_id: "frag_late",
+          content_path: "/api/v1/document-jobs/job_review_1/table-references/late/content?generation=1&ir_file_id=file_ir_1",
+        },
+      ],
+    });
+
+    const route = reactive({ params: { jobId: "job_review_1" }, query: {}, fullPath: "/jobs/job_review_1/review" });
+    const router = { push: vi.fn(), replace: vi.fn() } as unknown as Router;
+
+    let session!: ReturnType<typeof useDocumentReviewSession>;
+    const app = renderer.createApp({
+      setup() {
+        session = useDocumentReviewSession(route, router);
+        return () => null;
+      },
+    });
+    app.mount({});
+    disposers.push(() => app.unmount());
+
+    await vi.waitFor(() => expect(session.blockDetail.value).not.toBeNull());
+
+    // P2-08：可操作 0 / 只读 3 分离统计直接消费服务端 report
+    expect(session.tableSemanticsFindingsCount.value).toBe(3);
+    expect(session.tableSemanticsActionableFindingsCount.value).toBe(0);
+    expect(session.tableSemanticsReadonlyFindingsCount.value).toBe(3);
+
+    // P2-07：核定抽屉独立按 finding_code + include_cell_grid=false 服务端过滤分页
+    const firstIssueBatch = await session.loadSemanticsIssueTables(false);
+    expect(firstIssueBatch?.map((t) => t.table_id)).toEqual(["tbl_2100"]);
+    expect(session.hasMoreIssueTables.value).toBe(true);
+    expect(documentJobsApi.listQualityTables).toHaveBeenNthCalledWith(2, "job_review_1", {
+      finding_code: "value_column_span_ambiguous",
+      include_cell_grid: false,
+      limit: 100,
+    });
+
+    const secondIssueBatch = await session.loadSemanticsIssueTables(true);
+    expect(secondIssueBatch?.map((t) => t.table_id)).toEqual(["tbl_2150"]);
+    expect(session.hasMoreIssueTables.value).toBe(false);
+    expect(documentJobsApi.listQualityTables).toHaveBeenNthCalledWith(3, "job_review_1", {
+      finding_code: "value_column_span_ambiguous",
+      include_cell_grid: false,
+      limit: 100,
+      cursor: "cur_issue_2",
+    });
+
+    // 抽屉切换至未在主工作台点选过的深页片段时按需加载参考图并在卸载时释放
+    await session.ensureTableReferenceImageForFragment("frag_late");
+    expect(documentJobsApi.getTableReferenceContentBlob).toHaveBeenCalledWith(
+      "/api/v1/document-jobs/job_review_1/table-references/late/content?generation=1&ir_file_id=file_ir_1",
+    );
+    expect(
+      session.tableRefObjectUrls[
+        "/api/v1/document-jobs/job_review_1/table-references/late/content?generation=1&ir_file_id=file_ir_1"
+      ],
+    ).toBe("blob:late-ref-1");
+
+    // P1-06：超大单表按需分页展开发现
+    await session.loadMoreTableFindings("tbl_giant");
+    expect(documentJobsApi.listQualityTables).toHaveBeenNthCalledWith(4, "job_review_1", {
+      table_id: "tbl_giant",
+      include_cell_grid: false,
+      findings_limit: 100,
+    });
+    expect(session.tableFindingsPages["tbl_giant"]?.valueColumnFindings.map((f) => f.finding_id)).toEqual([
+      "find_extra_1",
+    ]);
+    expect(session.tableFindingsPages["tbl_giant"]?.nextCursor).toBe("cur_findings_2");
+
+    app.unmount();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:late-ref-1");
   });
 });

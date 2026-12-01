@@ -584,6 +584,8 @@ export function documentJobQualityFlagText(flag: string): string {
     docx_plain_toc_entries: "纯文本目录项",
     docx_unstyled_heading_candidates: "疑似标题未样式化",
     docx_wide_table_without_landscape: "宽表未横版",
+    translation_oversized_item_preserved_source: "超长受保护片段保留原文（需复核）",
+    table_context_unavailable: "部分表格翻译上下文已回退",
   };
   return labels[code] ? `${labels[code]} · ${flag}` : flag;
 }
@@ -617,6 +619,8 @@ export function documentReviewFlagSuggestion(flag: DocumentReviewBlockFlagRespon
     invalid_table_merge: "表格存在非法跨行/跨列合并，请对照源 PDF 核对表格保留形式与内容完整性。",
     invalid_table_html: "表格 HTML 结构异常，请对照源 PDF 核对表格保留形式与内容完整性。",
     empty_table_html: "源表格内容为空，请对照源 PDF 确认是否需要人工补表。",
+    translation_oversized_item_preserved_source: "存在超出单次翻译预算且不可安全拆分的受保护片段，已自动保留原文未翻译，请对照源 PDF 人工确认是否需要翻译或调整。",
+    table_context_unavailable: "部分复杂表格因结构异常或超出上下文预算已自动回退为无上下文翻译，其余表格不受影响，请抽检该表格译文一致性。",
   };
   const code = flag.code.split(":")[0];
   return Object.prototype.hasOwnProperty.call(suggestions, code)

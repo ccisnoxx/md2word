@@ -37,6 +37,7 @@ FIXED_FLAGS = frozenset({"formula_text_fallback", "image_group_uncertain", "capt
     "table_missing_source_notice", "table_editable_transcript_fallback", "image_missing_source_notice",
     "ir_docx_integrity:strict_single_column_violated", "ir_docx_integrity:image_checksum_mismatch",
     "ir_docx_integrity:docx_media_budget_exceeded", "image_asset_downscaled",
+    "translation_oversized_item_preserved_source", "table_context_unavailable",
 }) | RENDER_EVIDENCE_CODES | QUALITY_BLOCKERS | QUALITY_WARNINGS | RENDER_RESOURCE_ERROR_CODES | TEMPLATE_CONFORMANCE_FLAGS
 COUNT_FLAG_RE = re.compile(r"(?:docx_latex_residue|docx_manual_list_markers|docx_plain_toc_entries|docx_unstyled_heading_candidates|final_promotional_page_filtered):[0-9]+\Z")
 

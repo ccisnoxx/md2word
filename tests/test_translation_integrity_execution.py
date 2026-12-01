@@ -337,6 +337,7 @@ class TranslationIntegrityExecutionTests(TestCase):
         self.assertNotIn("SENSITIVE_PROVIDER_BODY_MARKER", json.dumps([log, failed.model_dump(mode="json")]))
         runtime, execution, provider, _job, batch, _document, _raw = self.make_case()
         execution.settings.translation_max_chars = 2
+        execution.translation_batches.deps.document_ir_translation_service.oversized_item_policy = "strict"
         failed = execution.translation_batches.execute_translation_batch(batch.id)
         self.assertEqual(failed.error_code, "translation_request_budget_exceeded")
         self.assertEqual(provider.requests, [])
@@ -345,6 +346,7 @@ class TranslationIntegrityExecutionTests(TestCase):
     def test_first_plan_budget_failure_keeps_translation_code_and_safe_evidence(self):
         runtime, execution, provider, job, _batch, _document, _raw = self.make_case(defer_planning=True)
         execution.settings.translation_max_chars = 10
+        execution.translation_batches.deps.document_ir_translation_service.oversized_item_policy = "strict"
         with patch.object(execution.translation_batches.deps.document_ir_translation_service, "apply_replacements") as apply:
             failed = execution.execute_job(job.id)
         self.assertEqual((failed.status, failed.failed_stage, failed.error_code), ("failed", "translating", "translation_failed"))

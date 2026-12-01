@@ -117,8 +117,8 @@ class TranslationBatchFailureSemanticsTests(TestCase):
                 archive.writestr(
                     "content_list_v2.json",
                     json.dumps([
-                        {"type": "text", "text": "A" * 49, "page_idx": 0},
-                        {"type": "text", "text": "B" * 26, "page_idx": 0},
+                        {"type": "text", "text": "Supply 5 V", "page_idx": 0},
+                        {"type": "text", "text": "Output 10 V", "page_idx": 0},
                     ]),
                 )
             raw = runtime.file_upload_service.register_generated_content(
@@ -148,7 +148,8 @@ class TranslationBatchFailureSemanticsTests(TestCase):
                 trace_id="trace_budget_preflight",
             )
             batch = runtime.document_job_translation_batch_repository.list_translation_batches(job.id)[0]
-            execution.settings.translation_max_chars = 26
+            execution.settings.translation_max_chars = 10
+            execution.translation_batches.deps.document_ir_translation_service.oversized_item_policy = "strict"
 
             claimed = execution.translation_batches.runner.claim(batch, trace_id="trace_budget_preflight")
 

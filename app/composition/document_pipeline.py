@@ -108,7 +108,11 @@ def build_document_pipeline(
         config_resolver=ai_provider_config_service.get_effective_config,
     )
     document_ir_translation_service = DocumentIRTranslationService(
-        translation_provider, table_context_enabled=settings.translation_table_context_enabled,
+        translation_provider,
+        table_context_mode=settings.effective_translation_table_context_mode,
+        max_table_context_chars=settings.translation_table_context_max_table_chars,
+        oversized_item_policy=settings.translation_oversized_item_policy,
+        max_chunks_per_item=settings.translation_max_chunks_per_item,
     )
     translation_audit_service = TranslationAuditService(
         settings,

@@ -29,6 +29,7 @@ from app.domains.translation.audit import TranslationCallAuditRecorder
 from app.domains.translation.document_ir_translator import DocumentIRTranslationError
 from app.domains.translation.integrity import TranslationIntegrityError
 from app.domains.translation.models import TranslationProviderResult
+from app.domains.translation.protected_tokens import encode as encode_protected_tokens
 from app.domains.translation.provider import TranslationProviderCallError
 
 
@@ -77,6 +78,7 @@ class TranslationBatchRunner:
                 job.id, generation=batch.generation, trace_id=trace_id,
             )
             return self.deps.translation_batch_repository.get_translation_batch(batch.id) or batch
+        prior_truncation = batch.truncation_retry or batch.error_code == "translation_provider_truncated"
         claimed = self.claim(batch, trace_id=trace_id)
         if claimed is None:
             reconciled = self.generation.reconcile_atomic_rejection(
@@ -95,8 +97,12 @@ class TranslationBatchRunner:
         request = None
         binding = None
         provider_called = False
+        chunk_path_used = False
         audit_started = False
         audit_completed = False
+        preserved_source_item_ids: tuple[str, ...] = ()
+        chunk_count: int | None = None
+        table_context_summary: dict | None = None
         result: TranslationProviderResult | None = None
         recorder: TranslationCallAuditRecorder | None = None
         started_at = time.perf_counter()
@@ -120,44 +126,107 @@ class TranslationBatchRunner:
                 if self.deps.translation_audit_service is not None
                 else None
             )
-            prepared = self.deps.document_ir_translation_service.build_provider_request(
-                source_document_ir,
-                batch_items,
-                term_version=term_version,
-                language_pair=claimed.language_pair,
-                prompt=(
-                    translation_profile.prompt
-                    if translation_profile is not None
-                    else None
-                ),
-                batch_id=claimed.id,
-                attempt=claimed.attempt_count,
-                split_level=claimed.split_level,
-                parent_batch_id=claimed.parent_batch_id,
-                page_start=claimed.page_start,
-                page_end=claimed.page_end,
-                max_chars_per_request=self.planner.profile_batch_limits(translation_profile)[1],
+            profile_max_chars = self.planner.profile_batch_limits(translation_profile)[1]
+            force_chunk_limit: int | None = None
+            if (
+                len(batch_items) == 1
+                and claimed.attempt_count >= 2
+                and (claimed.truncation_retry or prior_truncation)
+            ):
+                # 单条逻辑单元在上一轮触发疑似输出截断时，按当前尝试次数递减缩小内部分片预算重试。
+                encoded_len = len(encode_protected_tokens((batch_items[0],)).items[0].text)
+                if encoded_len > 1:
+                    divisor = 2 ** (claimed.attempt_count - 1)
+                    target_limit = min(profile_max_chars, encoded_len) // divisor
+                    force_chunk_limit = max(16, min(encoded_len - 1, target_limit))
+            use_chunked_path = len(batch_items) == 1 and (
+                force_chunk_limit is not None
+                or self.deps.document_ir_translation_service.needs_single_item_split(
+                    source_document_ir,
+                    batch_items[0],
+                    max_chars=profile_max_chars,
+                )
             )
-            request = prepared.request
-            binding = self.binder.binding(job, claimed, source_file, translation_profile, term_version)
-            provider_called = True
-            try:
-                result = self.deps.document_ir_translation_service.provider.translate(request)
-            except TranslationProviderCallError:
-                raise
-            except Exception:
-                # 外部异常可夹带正文；在调用边界转成固定安全描述，保留既有失败路径。
-                raise RuntimeError("翻译 Provider 调用失败。") from None
-            validated = self.deps.document_ir_translation_service.validator.validate(
-                prepared.source_items, prepared.encoded_batch, result,
-            )
-            integrity = validated.evidence.bind(binding)
-            duration_ms = int((time.perf_counter() - started_at) * 1000)
-            if recorder is not None:
-                audit_started = True
-                recorder.record_success(request, result, duration_ms=duration_ms, integrity=integrity)
-                self._record_audit_events(job, recorder, trace_id=trace_id)
-                audit_completed = True
+            if use_chunked_path:
+                binding = self.binder.binding(job, claimed, source_file, translation_profile, term_version)
+                chunk_path_used = True
+                provider_called = True
+                outcome = self.deps.document_ir_translation_service.execute_single_item_chunked(
+                    source_document_ir,
+                    batch_items[0],
+                    term_version=term_version,
+                    language_pair=claimed.language_pair,
+                    prompt=(
+                        translation_profile.prompt
+                        if translation_profile is not None
+                        else None
+                    ),
+                    batch_id=claimed.id,
+                    attempt=claimed.attempt_count,
+                    split_level=claimed.split_level,
+                    parent_batch_id=claimed.parent_batch_id,
+                    page_start=claimed.page_start,
+                    page_end=claimed.page_end,
+                    max_chars_per_request=profile_max_chars,
+                    force_chunk_limit=force_chunk_limit,
+                    call_recorder=recorder,
+                    binding=binding,
+                    normalize_provider_error=True,
+                )
+                result = outcome.result
+                validated = outcome.validated
+                integrity = validated.evidence.bind(binding)
+                preserved_source_item_ids = outcome.preserved_source_item_ids
+                chunk_count = outcome.chunk_count if outcome.chunk_count > 1 else None
+                table_context_summary = outcome.table_context_summary
+                duration_ms = int((time.perf_counter() - started_at) * 1000)
+                if recorder is not None and recorder_call_log_file_ids(recorder):
+                    audit_started = True
+                    self._record_audit_events(job, recorder, trace_id=trace_id)
+                    audit_completed = True
+            else:
+                prepared = self.deps.document_ir_translation_service.build_provider_request(
+                    source_document_ir,
+                    batch_items,
+                    term_version=term_version,
+                    language_pair=claimed.language_pair,
+                    prompt=(
+                        translation_profile.prompt
+                        if translation_profile is not None
+                        else None
+                    ),
+                    batch_id=claimed.id,
+                    attempt=claimed.attempt_count,
+                    split_level=claimed.split_level,
+                    parent_batch_id=claimed.parent_batch_id,
+                    page_start=claimed.page_start,
+                    page_end=claimed.page_end,
+                    max_chars_per_request=profile_max_chars,
+                )
+                request = prepared.request
+                table_context_summary = prepared.table_context_summary
+                binding = self.binder.binding(job, claimed, source_file, translation_profile, term_version)
+                provider_called = True
+                try:
+                    result = self.deps.document_ir_translation_service.provider.translate(request)
+                except TranslationProviderCallError:
+                    raise
+                except Exception:
+                    # 外部异常可夹带正文；在调用边界转成固定安全描述，保留既有失败路径。
+                    raise RuntimeError("翻译 Provider 调用失败。") from None
+                validated = self.deps.document_ir_translation_service.validator.validate(
+                    prepared.source_items, prepared.encoded_batch, result,
+                )
+                integrity = validated.evidence.bind(binding)
+                duration_ms = int((time.perf_counter() - started_at) * 1000)
+                if recorder is not None:
+                    audit_started = True
+                    record_kwargs = {"duration_ms": duration_ms, "integrity": integrity}
+                    if table_context_summary is not None:
+                        record_kwargs["table_context_summary"] = table_context_summary
+                    recorder.record_success(request, result, **record_kwargs)
+                    self._record_audit_events(job, recorder, trace_id=trace_id)
+                    audit_completed = True
             current = self.deps.job_repository.get_document_job(job.id)
             if current is None or current.retry_count != claimed.generation or current.status != "running" or current.stage != "translating":
                 return self.deps.translation_batch_repository.get_translation_batch(claimed.id)
@@ -184,6 +253,9 @@ class TranslationBatchRunner:
                     recorder=recorder,
                     publication_provenance=batch_publication_provenance(result=result, integrity=integrity,
                         batch=claimed, profile=translation_profile, term_version=term_version),
+                    preserved_source_item_ids=preserved_source_item_ids,
+                    chunk_count=chunk_count,
+                    table_context_summary=table_context_summary,
                 )
             except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
                 # Provider 已成功且审计已落盘；结果 Artifact 的 I/O 失败不能再次调用 Provider。
@@ -226,19 +298,22 @@ class TranslationBatchRunner:
                 return self.generation.reconcile_atomic_rejection(
                     claimed, generation=claimed.generation, trace_id=trace_id,
                 )
+            event_payload = {
+                "batch_id": succeeded.id,
+                "generation": succeeded.generation,
+                "attempt_count": succeeded.attempt_count,
+                "item_count": succeeded.item_count,
+                "result_file_id": result_file.id,
+                "finish_reason": succeeded.finish_reason,
+            }
+            if table_context_summary is not None:
+                event_payload["table_context"] = dict(table_context_summary)
             self.deps.lifecycle.record_event(
                 job,
                 event_type="translation_batch_succeeded",
                 stage="translating",
                 message="翻译批次已完成。",
-                payload={
-                    "batch_id": succeeded.id,
-                    "generation": succeeded.generation,
-                    "attempt_count": succeeded.attempt_count,
-                    "item_count": succeeded.item_count,
-                    "result_file_id": result_file.id,
-                    "finish_reason": succeeded.finish_reason,
-                },
+                payload=event_payload,
                 trace_id=trace_id,
                 duration_ms=duration_ms,
             )
@@ -271,11 +346,22 @@ class TranslationBatchRunner:
                 raise
             duration_ms = int((time.perf_counter() - started_at) * 1000)
             if recorder is not None and provider_called and not audit_started:
-                integrity = exc.evidence if isinstance(exc, TranslationIntegrityError) else self.deps.document_ir_translation_service.validator.call_failure_evidence(
-                    prepared.source_items, prepared.encoded_batch, error_code=translation_batch_error_code(exc),
-                )
-                recorder.record_failure(request, result, error=exc, duration_ms=duration_ms, integrity=integrity.bind(binding))
-                self._record_audit_events(job, recorder, trace_id=trace_id)
+                if chunk_path_used:
+                    if recorder_call_log_file_ids(recorder):
+                        self._record_audit_events(job, recorder, trace_id=trace_id)
+                else:
+                    integrity = exc.evidence if isinstance(exc, TranslationIntegrityError) else self.deps.document_ir_translation_service.validator.call_failure_evidence(
+                        prepared.source_items, prepared.encoded_batch, error_code=translation_batch_error_code(exc),
+                    )
+                    failure_kwargs = {
+                        "error": exc,
+                        "duration_ms": duration_ms,
+                        "integrity": integrity.bind(binding),
+                    }
+                    if table_context_summary is not None:
+                        failure_kwargs["table_context_summary"] = table_context_summary
+                    recorder.record_failure(request, result, **failure_kwargs)
+                    self._record_audit_events(job, recorder, trace_id=trace_id)
             try:
                 return self.failures.handle_failure(
                     claimed,

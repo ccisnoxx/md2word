@@ -17,6 +17,11 @@ from app.domains.document_jobs.quality_review_projection import (
     ReviewBlocksCursor, ReviewBlockContentCursor, encode_cursor, project_source, project_table_item,
 )
 from app.domains.document_jobs.review import digest
+from app.domains.document_jobs.review_manifest import (
+    CachedReviewManifest,
+    ReviewManifestKey,
+    capture_local_stat_fingerprints,
+)
 from app.domains.document_jobs.views.quality_review import (
     DocumentReviewComponentResponse as Component,
     DocumentReviewContentSnapshotResponse as Snapshot,
@@ -25,6 +30,7 @@ from app.domains.document_jobs.views.quality_review import (
     DocumentReviewBlockItemResponse as Block,
     DocumentReviewBlockFlagResponse as Flag,
     DocumentReviewBlocksResponse,
+    DocumentReviewBlockLocateResponse,
     DocumentReviewBlockDetailResponse,
     DocumentReviewContentPartResponse as Part,
     DocumentReviewTermResponse as Term,
@@ -51,6 +57,9 @@ MAX_BLOCKS = 100000
 MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_LOG_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_TABLE_PART_BYTES = 256 * 1024
+COMPACT_TABLE_MAX_FINDINGS = 50
+COMPACT_TABLE_MAX_FLAGS = 50
 TEXT_CHARS = 4096
 HTML_SUMMARY_CHARS = 2048
 MAX_DEGRADATION_CHAIN_HOPS = 32
@@ -138,6 +147,7 @@ class _Read:
     pages_by_index: dict = field(default_factory=dict)
     fragments_by_block: dict = field(default_factory=dict)
     tables_by_block: dict = field(default_factory=dict)
+    manifest: CachedReviewManifest | None = None
 
     def observe(self, file_id):
         if file_id not in self.observed:
@@ -236,7 +246,7 @@ def _preview(read):
     try:
         with _storage():
             evidence = read_current_preview_evidence(read.job, read.service.file_repository,
-                read.service.file_upload_service, include_mapping=True)
+                read.service.file_upload_service, include_mapping=True, verify_page_images=False)
     except (DocumentIntegrityError, ValueError):
         raise _conflict() from None
     for record in evidence.observation.files:
@@ -605,54 +615,273 @@ def _translation(read):
         raise _conflict()
     source_file = read.observe(read.job.source_document_ir_file_id)
     covered, total_log_bytes = set(), 0
-    for batch in read.batches:
-        if batch.id not in leaves or batch.status not in {"succeeded", "failed"}:
-            continue
-        if (batch.job_id != read.job.id or batch.generation != read.job.retry_count
-                or batch.job_retry_count != read.job.retry_count
-                or batch.source_document_ir_file_id != source_file.id
-                or batch.language_pair != spec_for_document_job_mode(read.job.mode).language_pair
-                or len(batch.item_ids) != len(set(batch.item_ids))
-                or batch.item_count != len(batch.item_ids)
-                or not set(batch.item_ids) <= read.source_units.keys()):
-            raise _conflict()
-        for log_id in batch.ai_call_log_file_ids:
-            record = read.observe(log_id)
-            if record is None or record.status in {"deleted", "expired"} or (
-                    record.expires_at is not None and record.expires_at <= utc_now()):
+    try:
+        for batch in read.batches:
+            if batch.id not in leaves or batch.status not in {"succeeded", "failed"}:
                 continue
-            if (record.tenant_id, record.company_id, record.job_id) != (
-                    read.job.tenant_id, read.job.company_id, read.job.id):
-                raise ApplicationError("forbidden", "翻译证据与任务归属不匹配。", reason_code="review_access_denied")
-            if record.file_type != "ai_call_log" or record.mime_type != "application/json" or record.status != "uploaded":
+            if (batch.job_id != read.job.id or batch.generation != read.job.retry_count
+                    or batch.job_retry_count != read.job.retry_count
+                    or batch.source_document_ir_file_id != source_file.id
+                    or batch.language_pair != spec_for_document_job_mode(read.job.mode).language_pair
+                    or len(batch.item_ids) != len(set(batch.item_ids))
+                    or batch.item_count != len(batch.item_ids)
+                    or not set(batch.item_ids) <= read.source_units.keys()):
                 raise _conflict()
-            if type(record.metadata.get("attempt")) is not int:
-                raise _conflict()
-            if record.metadata.get("attempt") < batch.attempt_count:
-                # 领取新 attempt 后记录里仍保留旧日志；不把历史成功当当前证据。
-                continue
-            if record.metadata.get("attempt") > batch.attempt_count:
-                raise _conflict()
-            if any(record.metadata.get(key) != value for key, value in {
-                    "batch_id": batch.id, "retry_count": read.job.retry_count}.items()):
-                raise _conflict()
-            total_log_bytes += record.size_bytes
-            if record.size_bytes > MAX_LOG_BYTES or total_log_bytes > MAX_LOG_TOTAL_BYTES:
-                raise _ContentLimit()
-            raw = read.read_bytes(record)
-            if raw is None:
-                continue
-            if len(raw) > MAX_LOG_BYTES:
-                raise _ContentLimit()
+            current_entries = []
+            for log_id in batch.ai_call_log_file_ids:
+                record = read.observe(log_id)
+                if record is None or record.status in {"deleted", "expired"} or (
+                        record.expires_at is not None and record.expires_at <= utc_now()):
+                    continue
+                if (record.tenant_id, record.company_id, record.job_id) != (
+                        read.job.tenant_id, read.job.company_id, read.job.id):
+                    raise ApplicationError("forbidden", "翻译证据与任务归属不匹配。", reason_code="review_access_denied")
+                if record.file_type != "ai_call_log" or record.mime_type != "application/json" or record.status != "uploaded":
+                    raise _conflict()
+                if type(record.metadata.get("attempt")) is not int:
+                    raise _conflict()
+                if record.metadata.get("attempt") < batch.attempt_count:
+                    # 领取新 attempt 后记录里仍保留旧日志；不把历史成功当当前证据。
+                    continue
+                if record.metadata.get("attempt") > batch.attempt_count:
+                    raise _conflict()
+                if any(record.metadata.get(key) != value for key, value in {
+                        "batch_id": batch.id, "retry_count": read.job.retry_count}.items()):
+                    raise _conflict()
+                total_log_bytes += record.size_bytes
+                if record.size_bytes > MAX_LOG_BYTES or total_log_bytes > MAX_LOG_TOTAL_BYTES:
+                    raise _ContentLimit()
+                raw = read.read_bytes(record)
+                if raw is None:
+                    continue
+                if len(raw) > MAX_LOG_BYTES:
+                    raise _ContentLimit()
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, TypeError):
+                    raise _conflict() from None
+                if not isinstance(payload, dict):
+                    raise _conflict()
+                current_entries.append((record, payload))
+
             try:
-                payload = json.loads(raw)
-                _log_evidence(read, batch, record, payload, source_file)
+                if any("chunk_execution" in payload for _record, payload in current_entries):
+                    _chunked_log_evidence(read, batch, current_entries, source_file)
+                elif not current_entries and batch.status == "succeeded" and batch.result_file_id:
+                    _preserved_source_evidence(read, batch, source_file)
+                else:
+                    for record, payload in current_entries:
+                        _log_evidence(read, batch, record, payload, source_file)
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise _conflict() from None
             if any(entry[0] == batch.id for entry in read.batch_evidence):
                 covered.update(batch.item_ids)
+    except _ContentLimit:
+        # 翻译调用日志累计超预算时仅局部降级 translation 组件，不连带清空源/译文、表格与预览。
+        read.terms.clear()
+        read.batch_evidence.clear()
+        return _component("unavailable", "review_content_limit_exceeded")
     return _component("available" if covered == set(read.source_units) and read.batch_evidence else "unavailable",
                       None if covered == set(read.source_units) and read.batch_evidence else "translation_evidence_incomplete")
+
+
+def _expected_integrity_binding(read, batch, source_file) -> dict:
+    expected = {
+        "job_id": read.job.id, "batch_id": batch.id, "root_batch_id": batch.root_batch_id,
+        "parent_batch_id": batch.parent_batch_id, "attempt": batch.attempt_count, "generation": read.job.retry_count,
+        "source_document_ir_file_id": source_file.id, "source_document_ir_sha256": source_file.checksum_sha256,
+        "term_snapshot_hash": batch.term_snapshot_hash,
+    }
+    resources = read.job.request_snapshot.get("resources")
+    resources = resources if isinstance(resources, dict) else {}
+    profile = resources.get("translation_profile")
+    expected["profile_snapshot_hash"] = profile.get("snapshot_hash") if isinstance(profile, dict) else None
+    expected["prompt_content_hash"] = resources.get("translation_prompt_content_hash")
+    return expected
+
+
+def _target_items_for_batch(read, batch) -> tuple[TranslationTextItem, ...]:
+    blocks = {block.id: block for block in read.target_content_ir.blocks}
+    html_nodes = {}
+    target_items = []
+    for item_id in batch.item_ids:
+        target = read.target_units[item_id][0]
+        block = blocks[target.block_id]
+        # 提取器的文本用于展示会 strip；持久 hash 必须沿原 field/index 取实际回填值。
+        if target.field == "text":
+            text = block.text
+        elif target.field == "html":
+            if block.id not in html_nodes:
+                html_nodes[block.id] = [str(node) for node in BeautifulSoup(block.html, "html.parser").find_all(string=True) if str(node).strip()]
+            text = html_nodes[block.id][target.index]
+        else:
+            text = getattr(block, target.field)[target.index]
+        target_items.append(TranslationTextItem(id=item_id, text=text))
+    return tuple(target_items)
+
+
+def _build_safe_batch_evidence(batch, *, status: str, integrity: dict, provider: dict) -> Batch:
+    values = {name: integrity[name] for name in (
+        "schema_version", "validator_version", "codec_version", "instruction_version", "instruction_sha256",
+        "expected_item_count", "actual_item_count", "checked_item_count",
+        "failed_item_count", "source_sha256", "restored_sha256") if name in integrity}
+    values["integrity_status"] = integrity.get("status")
+    # 错误码必须来自已有 Validator 受控集合，不回传 Provider 异常消息。
+    from app.domains.translation.integrity import _MESSAGES
+    values["error_code"] = integrity.get("error_code") if integrity.get("error_code") in _MESSAGES else None
+    for name in ("expected_token_counts", "actual_token_counts"):
+        values[name] = TokenCounts.model_validate(integrity[name]) if integrity.get(name) is not None else None
+    backend = provider.get("backend") if isinstance(provider, dict) else None
+    model = provider.get("model") if isinstance(provider, dict) else None
+    if model is not None and (not isinstance(model, str) or "://" in model or model.startswith("/") or len(model) > 200):
+        model = None
+    return Batch(
+        batch_id=batch.id,
+        attempt=batch.attempt_count,
+        status=status,
+        provider_backend=backend if backend in {"fake", "openai_compatible"} else None,
+        provider_model=model,
+        **values,
+    )
+
+
+def _read_batch_result_payload(read, batch) -> dict | None:
+    if not batch.result_file_id:
+        return None
+    record = read.observe(batch.result_file_id)
+    if record is None or record.status in {"deleted", "expired"} or (
+            record.expires_at is not None and record.expires_at <= utc_now()):
+        return None
+    if (record.tenant_id, record.company_id, record.job_id) != (
+            read.job.tenant_id, read.job.company_id, read.job.id):
+        raise ApplicationError("forbidden", "翻译批次结果与任务归属不匹配。", reason_code="review_access_denied")
+    if record.file_type != "translation_batch_result" or record.status != "uploaded":
+        raise _conflict()
+    if record.size_bytes > MAX_LOG_BYTES:
+        raise _ContentLimit()
+    raw = read.read_bytes(record)
+    if raw is None:
+        return None
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("schema_version") != "translation-batch-result/v1":
+        raise _conflict()
+    if payload.get("job_id") != read.job.id or payload.get("batch_id") != batch.id or payload.get("attempt") != batch.attempt_count:
+        raise _conflict()
+    return payload
+
+
+def _validate_whole_batch_integrity(read, batch, integrity: dict, source_file, *, succeeded: bool) -> None:
+    if not isinstance(integrity, dict) or not isinstance(integrity.get("binding"), dict):
+        raise _conflict()
+    binding = integrity["binding"]
+    expected = _expected_integrity_binding(read, batch, source_file)
+    if any(type(binding.get(key)) is not type(value) or binding.get(key) != value for key, value in expected.items()):
+        raise _conflict()
+    source_items = tuple(TranslationTextItem(id=item_id, text=read.source_units[item_id][1]) for item_id in batch.item_ids)
+    if integrity.get("source_sha256") != items_sha256(source_items):
+        raise _conflict()
+    if succeeded and read.target_content_ir is not None and integrity.get("status") == "passed":
+        if integrity.get("restored_sha256") != items_sha256(_target_items_for_batch(read, batch)):
+            raise _conflict()
+
+
+def _chunked_log_evidence(read, batch, entries: list, source_file) -> None:
+    """聚合单条超长单元的多片调用日志并结合叶子批次结果校验整项完整性。"""
+    if len(batch.item_ids) != 1:
+        raise _conflict()
+    parent_item_id = batch.item_ids[0]
+    expected_binding = _expected_integrity_binding(read, batch, source_file)
+    expected_chunk_count: int | None = None
+    seen_indices: set[int] = set()
+    provider_summary: dict = {}
+    last_failed_integrity: dict | None = None
+    seen_term_keys: set[tuple] = set()
+
+    for record, payload in entries:
+        if (payload.get("schema_version") != "ai-call-log/v1" or payload.get("job_id") != read.job.id
+                or payload.get("batch", {}).get("batch_id") != batch.id
+                or payload.get("batch", {}).get("attempt") != batch.attempt_count
+                or payload.get("batch", {}).get("parent_batch_id") != batch.parent_batch_id
+                or payload.get("language_pair") != batch.language_pair
+                or payload.get("term_version_id") != batch.term_version_id
+                or payload.get("term_snapshot_hash") != batch.term_snapshot_hash):
+            raise _conflict()
+        meta = payload.get("chunk_execution")
+        if not isinstance(meta, dict):
+            raise _conflict()
+        chunk_index = meta.get("chunk_index")
+        chunk_count = meta.get("chunk_count")
+        if (meta.get("parent_item_id") != parent_item_id
+                or type(chunk_index) is not int or type(chunk_count) is not int
+                or chunk_count < 2 or not (0 <= chunk_index < chunk_count)):
+            raise _conflict()
+        if expected_chunk_count is None:
+            expected_chunk_count = chunk_count
+        elif chunk_count != expected_chunk_count:
+            raise _conflict()
+        if chunk_index in seen_indices:
+            raise _conflict()
+        seen_indices.add(chunk_index)
+
+        items = payload.get("request", {}).get("redacted_items", [])
+        if [item.get("id") for item in items] != [f"{parent_item_id}#c{chunk_index:04d}"]:
+            raise _conflict()
+        status = payload.get("status")
+        if status not in {"succeeded", "failed"} or record.metadata.get("status") != status:
+            raise _conflict()
+        integrity = payload.get("integrity")
+        if not isinstance(integrity, dict) or not isinstance(integrity.get("binding"), dict):
+            raise _conflict()
+        binding = integrity["binding"]
+        if any(type(binding.get(key)) is not type(value) or binding.get(key) != value for key, value in expected_binding.items()):
+            raise _conflict()
+        if batch.status == "succeeded" and (status != "succeeded" or integrity.get("status") != "passed"):
+            raise _conflict()
+        if status == "failed":
+            last_failed_integrity = integrity
+        provider_summary = payload.get("provider") if isinstance(payload.get("provider"), dict) else provider_summary
+
+        for trace in payload.get("glossary_trace", []):
+            unit_id = trace.get("segment_id")
+            if unit_id not in batch.item_ids or trace.get("batch_id") != batch.id:
+                raise _conflict()
+            term_key = (unit_id, batch.id, trace["source_term"], trace["target_term"], trace.get("translation_term_version"))
+            if term_key in seen_term_keys:
+                continue
+            seen_term_keys.add(term_key)
+            read.terms.append(Term(
+                unit_id=unit_id, batch_id=batch.id,
+                source_term=trace["source_term"], target_term=trace["target_term"],
+                version=trace.get("translation_term_version"),
+            ))
+
+    if batch.status == "succeeded":
+        if expected_chunk_count is None or seen_indices != set(range(expected_chunk_count)):
+            raise _conflict()
+        result_payload = _read_batch_result_payload(read, batch)
+        if result_payload is None:
+            return
+        whole_integrity = result_payload.get("integrity")
+        _validate_whole_batch_integrity(read, batch, whole_integrity, source_file, succeeded=True)
+        safe = _build_safe_batch_evidence(batch, status="succeeded", integrity=whole_integrity, provider=provider_summary)
+        read.batch_evidence.append((batch.id, set(batch.item_ids), safe))
+    elif last_failed_integrity is not None:
+        safe = _build_safe_batch_evidence(batch, status="failed", integrity=last_failed_integrity, provider=provider_summary)
+        read.batch_evidence.append((batch.id, set(batch.item_ids), safe))
+
+
+def _preserved_source_evidence(read, batch, source_file) -> None:
+    """不可拆超限受保护单元按策略原样保留原文时，经批次结果完成整项证据闭合。"""
+    result_payload = _read_batch_result_payload(read, batch)
+    if result_payload is None:
+        return
+    preserved_ids = result_payload.get("preserved_source_item_ids")
+    if not isinstance(preserved_ids, list) or preserved_ids != list(batch.item_ids):
+        return
+    whole_integrity = result_payload.get("integrity")
+    _validate_whole_batch_integrity(read, batch, whole_integrity, source_file, succeeded=True)
+    safe = _build_safe_batch_evidence(batch, status="succeeded", integrity=whole_integrity, provider={})
+    read.batch_evidence.append((batch.id, set(batch.item_ids), safe))
 
 
 def _log_evidence(read, batch, record, payload, source_file):
@@ -736,18 +965,137 @@ def _log_evidence(read, batch, record, payload, source_file):
             version=trace.get("translation_term_version")))
 
 
+def _build_manifest(read: _Read, key: ReviewManifestKey) -> CachedReviewManifest:
+    """基于已完整验真的 _Read 构造不可变复核索引，供同身份连续翻页/定位/切块复用。"""
+    ordered_blocks = tuple(
+        _block(read, block)
+        for block in (sorted(read.basis.blocks, key=lambda item: (item.order, item.id)) if read.basis else ())
+    )
+    blocks_by_id = {item.block_id: item for item in ordered_blocks}
+    raw_blocks_by_id = {block.id: block for block in (read.basis.blocks if read.basis else ())}
+    table_to_blocks: dict[str, list[str]] = {}
+    pages_set: set[int] = set()
+    flagged = blocker = warning = info = 0
+    for item in ordered_blocks:
+        for span in item.source_spans:
+            if span.source_page_index is not None:
+                pages_set.add(span.source_page_index)
+        for tid in item.table_ids:
+            table_to_blocks.setdefault(tid, []).append(item.block_id)
+        if item.flags:
+            flagged += 1
+            severities = {flag.severity for flag in item.flags}
+            if "blocker" in severities:
+                blocker += 1
+            if "warning" in severities:
+                warning += 1
+            if "info" in severities:
+                info += 1
+    problem_counts = {"flagged": flagged, "blocker": blocker, "warning": warning, "info": info}
+    return CachedReviewManifest(
+        key=key,
+        manifest_sha256=read.snapshot.snapshot_id,
+        snapshot=read.snapshot,
+        source_ir=read.source_ir,
+        final_ir=read.final_ir,
+        target_content_ir=read.target_content_ir,
+        degraded_target_source_ir_file_id=read.degraded_target_source_ir_file_id,
+        degraded_target_block_ids=frozenset(read.degraded_target_block_ids),
+        missing_notice_block_ids=frozenset(read.missing_notice_block_ids),
+        render_degradation_by_block=dict(read.render_degradation_by_block),
+        basis=read.basis,
+        mapping=read.mapping,
+        tables=tuple(read.tables),
+        references=tuple(read.references),
+        terms=tuple(read.terms),
+        batch_evidence=tuple(read.batch_evidence),
+        source_units=dict(read.source_units),
+        target_units=dict(read.target_units),
+        components=dict(read.components),
+        limited=read.limited,
+        mapping_by_id=dict(read.mapping_by_id),
+        pages_by_index=dict(read.pages_by_index),
+        fragments_by_block={k: tuple(v) for k, v in read.fragments_by_block.items()},
+        tables_by_block={k: tuple(v) for k, v in read.tables_by_block.items()},
+        ordered_blocks=ordered_blocks,
+        blocks_by_id=blocks_by_id,
+        raw_blocks_by_id=raw_blocks_by_id,
+        table_to_block_ids={k: tuple(v) for k, v in table_to_blocks.items()},
+        available_source_pages=tuple(sorted(pages_set)),
+        problem_counts=problem_counts,
+        observed_records=tuple(read.observed.items()),
+        live_file_ids=tuple(dict.fromkeys(record.id for record in read.live_files)),
+        local_stat_fingerprints=capture_local_stat_fingerprints(read.service.file_upload_service, read.live_files),
+    )
+
+
+def _read_from_manifest(service, user, job, result, batches, batch_identity, manifest: CachedReviewManifest) -> _Read:
+    observed = dict(manifest.observed_records)
+    live_files = [observed[file_id] for file_id in manifest.live_file_ids if observed.get(file_id) is not None]
+    return _Read(
+        service=service,
+        user=user,
+        job=job,
+        result=result,
+        batches=batches,
+        batch_identity=batch_identity,
+        observed=observed,
+        live_files=live_files,
+        source_ir=manifest.source_ir,
+        final_ir=manifest.final_ir,
+        target_content_ir=manifest.target_content_ir,
+        degraded_target_source_ir_file_id=manifest.degraded_target_source_ir_file_id,
+        degraded_target_block_ids=set(manifest.degraded_target_block_ids),
+        missing_notice_block_ids=set(manifest.missing_notice_block_ids),
+        render_degradation_by_block=dict(manifest.render_degradation_by_block),
+        basis=manifest.basis,
+        mapping=manifest.mapping,
+        tables=list(manifest.tables),
+        references=list(manifest.references),
+        terms=list(manifest.terms),
+        batch_evidence=list(manifest.batch_evidence),
+        source_units=manifest.source_units,
+        target_units=manifest.target_units,
+        components=dict(manifest.components),
+        snapshot=manifest.snapshot,
+        limited=manifest.limited,
+        mapping_by_id=manifest.mapping_by_id,
+        pages_by_index=manifest.pages_by_index,
+        fragments_by_block=manifest.fragments_by_block,
+        tables_by_block=manifest.tables_by_block,
+        manifest=manifest,
+    )
+
+
 def _load(service, job_id, user):
     with _storage():
         job = service.review_api_job(job_id, user)
         service.access.ensure_job_not_deleted(job, reason_code="job_deleted")
         result = service.access.review_api_file(job)
-    read = _Read(service, user, job, result)
+    batches = []
+    batch_identity = None
     if is_translation_document_job_mode(job.mode):
         with _storage():
-            snapshot_job, read.batches = service.queries.get_translation_batch_snapshot(job.id, user=user)
+            snapshot_job, batches = service.queries.get_translation_batch_snapshot(job.id, user=user)
         if _job_identity(snapshot_job) != _job_identity(job):
             raise _changed()
-        read.batch_identity = _batch_identity(snapshot_job, read.batches)
+        batch_identity = _batch_identity(snapshot_job, batches)
+    manifest_key = ReviewManifestKey(
+        job_id=job.id,
+        job_identity=_job_identity(job),
+        batch_identity=batch_identity,
+        result_file_id=result.id if result is not None else None,
+        result_sha256=result.checksum_sha256 if result is not None else None,
+        source_ir_file_id=job.source_document_ir_file_id,
+        final_ir_file_id=job.document_ir_file_id,
+    )
+    cache = getattr(service, "review_manifest_cache", None)
+    if cache is not None:
+        with _storage():
+            cached = cache.get_verified(manifest_key, file_repository=service.file_repository)
+        if cached is not None:
+            return _read_from_manifest(service, user, job, result, batches, batch_identity, cached)
+    read = _Read(service, user, job, result, batches=batches, batch_identity=batch_identity)
     read.observe(job.source_file_id)
     source_pdf = read.observed[job.source_file_id]
     if source_pdf is not None and ((source_pdf.tenant_id, source_pdf.company_id) != (job.tenant_id, job.company_id)
@@ -838,6 +1186,10 @@ def _load(service, job_id, user):
     for table in read.tables:
         for block_id in table.member_block_ids:
             read.tables_by_block.setdefault(block_id, []).append(table)
+    manifest = _build_manifest(read, manifest_key)
+    read.manifest = manifest
+    if cache is not None and not read.limited:
+        cache.put(manifest)
     return read
 
 
@@ -909,6 +1261,71 @@ def _text_parts(kind, side, field_name, text, *, unit_id=None, index=None, fragm
             fragment_id=fragment_id, offset=offset, text=text[offset:offset + TEXT_CHARS], total_chars=len(text))
 
 
+def _compact_table_part(table, *, max_part_bytes: int = MAX_TABLE_PART_BYTES):
+    """对超出单 Part 预算的超大表格执行分层摘要瘦身，彻底避免单表明细触发 409 review_content_limit_exceeded。"""
+    def _part_size(candidate) -> int:
+        return len(Part(kind="table", side="shared", field="table", table=candidate).model_dump_json().encode())
+
+    if _part_size(table) <= max_part_bytes:
+        return table
+
+    # 第 1 级瘦身：折叠 outputs[*].rows 单元格网格，保留表格结构摘要、列数、片段与参考图。
+    omitted_rows = sum(len(output.rows) for output in table.outputs)
+    compact_outputs = [output.model_copy(update={"rows": []}) for output in table.outputs]
+    compacted = table.model_copy(update={
+        "outputs": compact_outputs,
+        "detail_truncated": True,
+        "omitted_output_row_count": omitted_rows,
+    })
+    if _part_size(compacted) <= max_part_bytes:
+        return compacted
+
+    # 第 2 级瘦身：截断超量值列发现并同步收敛对应 bindings，保留首批 50 条供首屏核对。
+    orig_findings = list(compacted.value_column_findings or [])
+    orig_unresolved = list(compacted.unresolved_value_columns or [])
+    orig_finding_ids = {item.finding_id for item in orig_findings} | {item.finding_id for item in orig_unresolved}
+    kept_findings = orig_findings[:COMPACT_TABLE_MAX_FINDINGS] if compacted.value_column_findings is not None else None
+    kept_unresolved = orig_unresolved[:COMPACT_TABLE_MAX_FINDINGS] if compacted.unresolved_value_columns is not None else None
+    kept_ids = {item.finding_id for item in (kept_findings or ())} | {item.finding_id for item in (kept_unresolved or ())}
+    omitted_findings = max(0, len(orig_finding_ids - kept_ids))
+    kept_bindings = compacted.value_column_review_bindings
+    if kept_bindings is not None:
+        filtered_bindings = []
+        for binding in kept_bindings:
+            cells = [cell for cell in binding.cells if cell.finding_id in kept_ids]
+            if cells:
+                filtered_bindings.append(binding.model_copy(update={"cells": cells}))
+        kept_bindings = filtered_bindings or None
+    compacted = compacted.model_copy(update={
+        "value_column_findings": kept_findings,
+        "unresolved_value_columns": kept_unresolved,
+        "value_column_review_bindings": kept_bindings,
+        "detail_truncated": True,
+        "omitted_findings_count": omitted_findings,
+    })
+    if _part_size(compacted) <= max_part_bytes:
+        return compacted
+
+    # 第 3 级保底瘦身：优先保留 blocker flags 至多 50 条，必要时进一步收敛超长跨页 span/fragment。
+    if len(compacted.flags) > COMPACT_TABLE_MAX_FLAGS:
+        ordered_flags = sorted(compacted.flags, key=lambda item: (0 if item.severity == "blocker" else 1))
+        omitted_findings += len(ordered_flags) - COMPACT_TABLE_MAX_FLAGS
+        compacted = compacted.model_copy(update={
+            "flags": ordered_flags[:COMPACT_TABLE_MAX_FLAGS],
+            "omitted_findings_count": omitted_findings,
+        })
+    if _part_size(compacted) <= max_part_bytes:
+        return compacted
+    return compacted.model_copy(update={
+        "value_column_findings": (compacted.value_column_findings or [])[:10] if compacted.value_column_findings is not None else None,
+        "unresolved_value_columns": (compacted.unresolved_value_columns or [])[:10] if compacted.unresolved_value_columns is not None else None,
+        "value_column_review_bindings": None,
+        "source_spans": compacted.source_spans[:20],
+        "outputs": [output.model_copy(update={"fragments": output.fragments[:20]}) for output in compacted.outputs[:20]],
+        "detail_truncated": True,
+    })
+
+
 def _parts(read, block):
     for side, document in (("source", read.source_ir), ("target", read.target_content_ir)):
         if document is None:
@@ -964,7 +1381,7 @@ def _parts(read, block):
                 yield Part(kind="batch", side="shared", field="integrity", unit_id=item_id, batch=evidence)
     for table in read.tables:
         if block.id in table.member_block_ids:
-            yield Part(kind="table", side="shared", field="table", table=table)
+            yield Part(kind="table", side="shared", field="table", table=_compact_table_part(table))
     for reference in read.references:
         if reference.block_id == block.id:
             yield Part(kind="reference", side="shared", field="reference", reference=reference)
@@ -992,34 +1409,214 @@ def _page(items, start, limit, *, reserve=65536):
     return result, next_index
 
 
+def _normalize_query(q: str | None) -> str | None:
+    if q is None:
+        return None
+    if not isinstance(q, str) or len(q) > 120:
+        raise ApplicationError("validation_error", "搜索关键字长度无效。")
+    normalized = q.strip()
+    return normalized or None
+
+
+def _filters_digest(*, source_page_index=None, block_type=None, problem="all", severity="all",
+                    table_id=None, q=None) -> str:
+    payload = dict(source_page_index=source_page_index, block_type=block_type, problem=problem, severity=severity)
+    if table_id is not None:
+        payload["table_id"] = table_id
+    if q is not None:
+        payload["q"] = q.lower()
+    return digest(payload).removeprefix("sha256:")
+
+
+def _block_matches_query(read: _Read, row: Block, needle: str) -> bool:
+    if needle in row.block_id.lower() or needle in row.excerpt.lower():
+        return True
+    if any(needle in tid.lower() for tid in row.table_ids):
+        return True
+    if read.manifest is not None:
+        raw = read.manifest.raw_blocks_by_id.get(row.block_id)
+        if raw is not None:
+            for text in (raw.text, raw.latex, *(raw.list_items or ()), *raw.captions, *raw.footnotes):
+                if isinstance(text, str) and needle in text.lower():
+                    return True
+    for unit_map in (read.source_units, read.target_units):
+        for target, text in unit_map.values():
+            if target.block_id == row.block_id and needle in text.lower():
+                return True
+    return False
+
+
+def _filter_blocks(read: _Read, *, source_page_index=None, block_type=None, problem="all",
+                   severity="all", table_id=None, q=None) -> list[Block]:
+    all_rows = list(read.manifest.ordered_blocks) if read.manifest is not None else (
+        [_block(read, block) for block in sorted(read.basis.blocks, key=lambda item: (item.order, item.id))]
+        if read.basis else []
+    )
+    needle = q.lower() if q else None
+    return [
+        row for row in all_rows
+        if (source_page_index is None or any(span.source_page_index == source_page_index for span in row.source_spans))
+        and (block_type is None or row.block_type == block_type)
+        and (problem == "all" or row.flags)
+        and (severity == "all" or any(flag.severity == severity for flag in row.flags))
+        and (table_id is None or table_id in row.table_ids)
+        and (needle is None or _block_matches_query(read, row, needle))
+    ]
+
+
 def list_blocks(service, job_id, *, user, limit=50, cursor=None, source_page_index=None,
-                block_type=None, problem="all", severity="all"):
+                block_type=None, problem="all", severity="all", table_id=None, q=None):
     with _storage():
         service.review_api_job(job_id, user)
     parsed = service.review_cursor(cursor, "review_blocks", job_id, limit)
+    q_norm = _normalize_query(q)
     if (source_page_index is not None and (type(source_page_index) is not int or source_page_index < 0)
             or block_type not in {None, "heading", "paragraph", "table", "image", "list", "formula"}
-            or problem not in {"all", "flagged"} or severity not in {"all", "blocker", "warning", "info"}):
+            or problem not in {"all", "flagged"} or severity not in {"all", "blocker", "warning", "info"}
+            or (table_id is not None and (not isinstance(table_id, str) or not table_id.strip() or len(table_id) > 160))):
         raise ApplicationError("validation_error", "审核筛选条件无效。")
-    filters = digest(dict(source_page_index=source_page_index, block_type=block_type, problem=problem, severity=severity)).removeprefix("sha256:")
+    filters = _filters_digest(
+        source_page_index=source_page_index, block_type=block_type, problem=problem,
+        severity=severity, table_id=table_id, q=q_norm,
+    )
     if parsed and parsed.filter_sha256 != filters:
         raise ApplicationError("invalid_request", "分页筛选条件已变化。", reason_code="invalid_review_cursor")
     read = _load(service, job_id, user)
     if parsed and parsed.snapshot_id != read.snapshot.snapshot_id:
         raise _changed()
-    rows = [_block(read, block) for block in sorted(read.basis.blocks, key=lambda item: (item.order, item.id))] if read.basis else []
-    rows = [row for row in rows if (source_page_index is None or any(span.source_page_index == source_page_index for span in row.source_spans))
-        and (block_type is None or row.block_type == block_type)
-        and (problem == "all" or row.flags) and (severity == "all" or any(flag.severity == severity for flag in row.flags))]
+    rows = _filter_blocks(
+        read, source_page_index=source_page_index, block_type=block_type,
+        problem=problem, severity=severity, table_id=table_id, q=q_norm,
+    )
     try:
         items, next_index = _page(iter(rows), parsed.next_index if parsed else 0, limit)
     except _ContentLimit:
         items, next_index, read.limited = [], None, True
-    response = DocumentReviewBlocksResponse(job_id=job_id, source=project_source(read.job, read.result), content_snapshot=read.snapshot,
+    available_pages = list(read.manifest.available_source_pages) if read.manifest is not None and not read.limited else []
+    problem_counts = dict(read.manifest.problem_counts) if read.manifest is not None and not read.limited and read.basis is not None else None
+    manifest_sha256 = read.manifest.manifest_sha256 if read.manifest is not None and not read.limited and read.basis is not None else None
+    response = DocumentReviewBlocksResponse(
+        job_id=job_id,
+        source=project_source(read.job, read.result),
+        content_snapshot=read.snapshot,
         availability="unavailable" if read.limited else "available" if read.basis else "not_ready",
         reason_code="review_content_limit_exceeded" if read.limited else None,
-        total=len(rows), items=items, next_cursor=encode_cursor(ReviewBlocksCursor(job_id=job_id,
-            snapshot_id=read.snapshot.snapshot_id, filter_sha256=filters, next_index=next_index)) if next_index is not None else None)
+        total=len(rows),
+        items=items,
+        next_cursor=encode_cursor(ReviewBlocksCursor(
+            job_id=job_id,
+            snapshot_id=read.snapshot.snapshot_id,
+            filter_sha256=filters,
+            next_index=next_index,
+        )) if next_index is not None else None,
+        available_source_pages=available_pages,
+        problem_counts=problem_counts,
+        review_manifest_sha256=manifest_sha256,
+    )
+    read.finish()
+    return response
+
+
+def locate_block(
+    service,
+    job_id,
+    *,
+    user,
+    block_id=None,
+    table_id=None,
+    source_page_index=None,
+    block_type=None,
+    problem="all",
+    severity="all",
+    q=None,
+    limit=50,
+):
+    """直接定位目标块/表/源页所在分页窗口，免去大文档前端从头翻页。"""
+    with _storage():
+        service.review_api_job(job_id, user)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ApplicationError("validation_error", "分页数量必须为 1 到 100 的整数。")
+    q_norm = _normalize_query(q)
+    if (source_page_index is not None and (type(source_page_index) is not int or source_page_index < 0)
+            or block_type not in {None, "heading", "paragraph", "table", "image", "list", "formula"}
+            or problem not in {"all", "flagged"} or severity not in {"all", "blocker", "warning", "info"}
+            or (block_id is not None and (not isinstance(block_id, str) or not block_id.strip() or len(block_id) > 160))
+            or (table_id is not None and (not isinstance(table_id, str) or not table_id.strip() or len(table_id) > 160))):
+        raise ApplicationError("validation_error", "定位筛选条件无效。")
+    if block_id is None and table_id is None and source_page_index is None and q_norm is None:
+        raise ApplicationError("validation_error", "至少需要提供 block_id、table_id、source_page_index 或 q 之一。")
+
+    read = _load(service, job_id, user)
+    if read.limited:
+        raise ApplicationError("conflict", "审核内容超出固定阅读预算。", reason_code="review_content_limit_exceeded")
+    # 定位接口保留整篇/筛选流上下文（不把定位目标本身收窄为 filter_sha256），以便返回游标无缝续拉邻页。
+    rows = _filter_blocks(
+        read, source_page_index=None, block_type=block_type,
+        problem=problem, severity=severity, table_id=None, q=q_norm,
+    )
+    target_idx: int | None = None
+    if block_id is not None:
+        target_idx = next((idx for idx, row in enumerate(rows) if row.block_id == block_id), None)
+    elif table_id is not None:
+        target_idx = next((idx for idx, row in enumerate(rows) if table_id in row.table_ids), None)
+    elif source_page_index is not None:
+        target_idx = next(
+            (idx for idx, row in enumerate(rows) if any(span.source_page_index == source_page_index for span in row.source_spans)),
+            None,
+        )
+    elif rows:
+        target_idx = 0
+    if target_idx is None:
+        raise ApplicationError("not_found", "当前文档中不存在匹配的内容块。", reason_code="review_block_not_found")
+
+    window_start = (target_idx // limit) * limit
+    try:
+        window_items, next_index = _page(iter(rows), window_start, limit)
+    except _ContentLimit:
+        raise ApplicationError("conflict", "目标内容块窗口超出固定阅读预算。", reason_code="review_content_limit_exceeded") from None
+    # 若因单页字节预算收窄导致 target_idx 未落入 window_items，回退以 target_idx 为起点切片，确保命中块必在窗口内。
+    if all(item.block_id != rows[target_idx].block_id for item in window_items):
+        window_start = target_idx
+        try:
+            window_items, next_index = _page(iter(rows), window_start, limit)
+        except _ContentLimit:
+            raise ApplicationError("conflict", "目标内容块窗口超出固定阅读预算。", reason_code="review_content_limit_exceeded") from None
+
+    filters = _filters_digest(
+        source_page_index=None, block_type=block_type, problem=problem, severity=severity, table_id=None, q=q_norm,
+    )
+    page_cursor = (
+        encode_cursor(ReviewBlocksCursor(
+            job_id=job_id, snapshot_id=read.snapshot.snapshot_id, filter_sha256=filters, next_index=window_start,
+        ))
+        if window_start > 0 else None
+    )
+    next_cursor = (
+        encode_cursor(ReviewBlocksCursor(
+            job_id=job_id, snapshot_id=read.snapshot.snapshot_id, filter_sha256=filters, next_index=next_index,
+        ))
+        if next_index is not None else None
+    )
+    available_pages = list(read.manifest.available_source_pages) if read.manifest is not None else []
+    problem_counts = dict(read.manifest.problem_counts) if read.manifest is not None and read.basis is not None else None
+    manifest_sha256 = read.manifest.manifest_sha256 if read.manifest is not None and read.basis is not None else None
+    response = DocumentReviewBlockLocateResponse(
+        job_id=job_id,
+        source=project_source(read.job, read.result),
+        content_snapshot=read.snapshot,
+        block=rows[target_idx],
+        index_in_filtered=target_idx,
+        total=len(rows),
+        window_start=window_start,
+        page_cursor=page_cursor,
+        next_cursor=next_cursor,
+        prev_block_id=rows[target_idx - 1].block_id if target_idx > 0 else None,
+        next_block_id=rows[target_idx + 1].block_id if target_idx + 1 < len(rows) else None,
+        available_source_pages=available_pages,
+        problem_counts=problem_counts,
+        review_manifest_sha256=manifest_sha256,
+        window_items=window_items,
+    )
     read.finish()
     return response
 

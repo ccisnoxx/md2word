@@ -329,15 +329,24 @@ def project_table_item(
     report_sha256: str | None = None,
     generation: int | None = None,
     source_pdf_sha256: str | None = None,
+    include_cell_grid: bool = True,
+    findings_offset: int = 0,
+    findings_limit: int | None = None,
 ) -> DocumentQualityTableItemResponse:
     validation, grid = _field(table, "validation"), _field(table, "source_grid")
     cells = _field(validation, "cells")
     outputs = []
+    omitted_output_row_count = 0
     for output in _field(table, "outputs"):
         actual = _field(output, "actual")
-        rows = [DocumentQualityRowShapeResponse(header=_field(row, "header"), cant_split=_field(row, "cant_split"),
-            cells=[DocumentQualityCellShapeResponse(**_fields(cell, ("grid_span", "vertical_merge")))
-                   for cell in _field(row, "cells")]) for row in _field(actual, "rows")]
+        raw_rows = _field(actual, "rows")
+        if include_cell_grid:
+            rows = [DocumentQualityRowShapeResponse(header=_field(row, "header"), cant_split=_field(row, "cant_split"),
+                cells=[DocumentQualityCellShapeResponse(**_fields(cell, ("grid_span", "vertical_merge")))
+                       for cell in _field(row, "cells")]) for row in raw_rows]
+        else:
+            omitted_output_row_count += len(raw_rows)
+            rows = []
         outputs.append(DocumentQualityNativeTableResponse(**_fields(output, ("output_table_key", "anchor_block_id")),
             table_index=_field(actual, "table_index"), grid_columns=_field(actual, "grid_columns"), rows=rows,
             fragments=[DocumentQualityFragmentResponse(**_fields(fragment, ("fragment_id", "block_id", "render_owner_block_id",
@@ -360,6 +369,26 @@ def project_table_item(
         generation=generation,
         source_pdf_sha256=source_pdf_sha256,
     )
+    omitted_findings_count = 0
+    if findings_limit is not None:
+        ordered_ids = list(dict.fromkeys([
+            *(item.finding_id for item in (projected_findings or ())),
+            *(item.finding_id for item in (projected_unresolved or ())),
+        ]))
+        selected_ids = set(ordered_ids[findings_offset:findings_offset + findings_limit])
+        omitted_findings_count = max(0, len(ordered_ids) - len(selected_ids))
+        if projected_findings is not None:
+            projected_findings = [item for item in projected_findings if item.finding_id in selected_ids]
+        if projected_unresolved is not None:
+            projected_unresolved = [item for item in projected_unresolved if item.finding_id in selected_ids] or None
+        if projected_bindings is not None:
+            sliced_bindings = []
+            for binding in projected_bindings:
+                binding_cells = [cell for cell in binding.cells if cell.finding_id in selected_ids]
+                if binding_cells:
+                    sliced_bindings.append(binding.model_copy(update={"cells": binding_cells}))
+            projected_bindings = sliced_bindings or None
+    detail_truncated = omitted_output_row_count > 0 or omitted_findings_count > 0
     return DocumentQualityTableItemResponse(**_fields(table, ("table_id", "logical_group_id", "member_block_ids", "anchor_block_id", "render_state", "status")),
         source_spans=[_source_span(fragment, table=True) for fragment in _field(validation, "fragments")],
         source_grid=DocumentQualityGridResponse(**_fields(grid, ("rows", "columns", "header_rows")),
@@ -370,38 +399,127 @@ def project_table_item(
                       for item in _field(table, "placeholders")], flags=flags, unknown_flag_count=unknown,
         value_column_findings=projected_findings,
         unresolved_value_columns=projected_unresolved,
-        value_column_review_bindings=projected_bindings)
+        value_column_review_bindings=projected_bindings,
+        detail_truncated=detail_truncated,
+        omitted_output_row_count=omitted_output_row_count,
+        omitted_findings_count=omitted_findings_count)
 
 
-def _report_table_semantics_findings_count(view) -> int:
-    """统计整份报告（分页切片前）仍有效的数值跨列发现与未解析项的去重总数。"""
+def table_semantics_findings_breakdown(
+    view,
+    *,
+    generation: int | None = None,
+    source_pdf_sha256: str | None = None,
+) -> tuple[int, int, int]:
+    """统计整份报告（分页切片前）表格数值列语义问题的 (总数, 可在线核定数, 仅只读数)。"""
     tables = _field(view, "tables") or ()
     unresolved = _field(view, "unresolved_value_columns") or {}
-    finding_ids: set[str] = set()
+    report_sha256 = _field(view, "report_sha256")
+    effective_generation = generation if type(generation) is int else _field(view, "generation")
+    all_ids: set[str] = set()
+    actionable_ids: set[str] = set()
     for table in tables:
         validation = _field(table, "validation")
         flags = _field(table, "flags") or ()
-        active_flags = {
-            _field(flag, "identity")
-            for flag in flags
-            if _field(flag, "code") == VALUE_COLUMN_SPAN_AMBIGUOUS
+        projected_findings = _value_column_findings(validation, flags)
+        projected_unresolved = _project_unresolved_value_columns(validation, unresolved)
+        table_ids = {
+            *(item.finding_id for item in (projected_findings or ())),
+            *(item.finding_id for item in (projected_unresolved or ())),
         }
-        findings = _field(validation, "findings") or ()
-        if _field(validation, "validator_version") in {VALIDATOR_VERSION, BINDING_VALIDATOR_VERSION}:
-            for finding in findings:
-                finding_id = _field(finding, "finding_id")
-                if finding_id in active_flags:
-                    finding_ids.add(finding_id)
-        for finding in findings:
-            finding_id = _field(finding, "finding_id")
-            if finding_id in unresolved:
-                finding_ids.add(finding_id)
-    return len(finding_ids)
+        if not table_ids:
+            continue
+        all_ids.update(table_ids)
+        bindings = _project_value_column_review_bindings(
+            table,
+            value_column_findings=projected_findings,
+            unresolved_value_columns=projected_unresolved,
+            report_sha256=report_sha256,
+            generation=effective_generation,
+            source_pdf_sha256=source_pdf_sha256,
+        )
+        if bindings:
+            for binding in bindings:
+                for cell in binding.cells:
+                    if cell.finding_id in table_ids:
+                        actionable_ids.add(cell.finding_id)
+    readonly_ids = all_ids - actionable_ids
+    return len(all_ids), len(actionable_ids), len(readonly_ids)
 
 
-def project_table_report(view) -> DocumentQualityTableReportResponse:
+def table_matches_filter(
+    table,
+    *,
+    unresolved_value_columns: Mapping[str, tuple[PdfValueColumnUnresolved, TableFinding]] | None = None,
+    report_sha256: str | None = None,
+    generation: int | None = None,
+    source_pdf_sha256: str | None = None,
+    actionable: bool = False,
+    finding_code: str | None = None,
+    table_id: str | None = None,
+) -> bool:
+    """判定单张表格是否命中 /quality/tables 的服务端过滤条件。"""
+    if table_id is not None and _field(table, "table_id") != table_id:
+        return False
+    validation = _field(table, "validation")
+    flags = _field(table, "flags") or ()
+    projected_findings = None
+    projected_unresolved = None
+    if finding_code is not None:
+        normalized_code = finding_code.strip()
+        if normalized_code in {"value_column_span_ambiguous", VALUE_COLUMN_SPAN_AMBIGUOUS}:
+            projected_findings = _value_column_findings(validation, flags)
+            projected_unresolved = _project_unresolved_value_columns(validation, unresolved_value_columns or {})
+            has_flag = any(_field(flag, "code") == VALUE_COLUMN_SPAN_AMBIGUOUS for flag in flags)
+            if not (has_flag or projected_findings or projected_unresolved):
+                return False
+        else:
+            if not any(_field(flag, "code") == normalized_code for flag in flags):
+                return False
+    if actionable:
+        if projected_findings is None:
+            projected_findings = _value_column_findings(validation, flags)
+        if projected_unresolved is None:
+            projected_unresolved = _project_unresolved_value_columns(validation, unresolved_value_columns or {})
+        bindings = _project_value_column_review_bindings(
+            table,
+            value_column_findings=projected_findings,
+            unresolved_value_columns=projected_unresolved,
+            report_sha256=report_sha256,
+            generation=generation,
+            source_pdf_sha256=source_pdf_sha256,
+        )
+        if not bindings:
+            return False
+    return True
+
+
+def table_total_findings_count(
+    table,
+    *,
+    unresolved_value_columns: Mapping[str, tuple[PdfValueColumnUnresolved, TableFinding]] | None = None,
+) -> int:
+    """统计单张表可分页的去重值列发现总数（含未解析项）。"""
+    validation = _field(table, "validation")
+    projected_findings = _value_column_findings(validation, _field(table, "flags") or ())
+    projected_unresolved = _project_unresolved_value_columns(validation, unresolved_value_columns or {})
+    return len({
+        *(item.finding_id for item in (projected_findings or ())),
+        *(item.finding_id for item in (projected_unresolved or ())),
+    })
+
+
+def project_table_report(
+    view,
+    *,
+    generation: int | None = None,
+    source_pdf_sha256: str | None = None,
+) -> DocumentQualityTableReportResponse:
     summary = _field(view, "summary")
     issue_codes = _field(summary, "issue_codes") or ()
+    total_findings, actionable_findings, readonly_findings = table_semantics_findings_breakdown(
+        view, generation=generation, source_pdf_sha256=source_pdf_sha256,
+    )
     return DocumentQualityTableReportResponse(
         schema_version=_field(summary, "schema_version"),
         report_file_id=_field(view, "report_file_id"),
@@ -410,7 +528,9 @@ def project_table_report(view) -> DocumentQualityTableReportResponse:
         status=_field(summary, "status"),
         counts=_counts(summary),
         table_semantics_confirmation_required=VALUE_COLUMN_SPAN_AMBIGUOUS in issue_codes,
-        table_semantics_findings_count=_report_table_semantics_findings_count(view),
+        table_semantics_findings_count=total_findings,
+        table_semantics_actionable_findings_count=actionable_findings,
+        table_semantics_readonly_findings_count=readonly_findings,
     )
 
 
@@ -510,6 +630,17 @@ class TableCursor(_Cursor):
     result_file_id: QualityId
     report_sha256: QualityHash
     next_index: QualityCount
+    filter_sha256: QualityHash | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class TableFindingsCursor(_Cursor):
+    kind: Literal["table_findings"] = "table_findings"
+    generation: QualityCount
+    ir_file_id: QualityId
+    result_file_id: QualityId
+    report_sha256: QualityHash
+    table_id: QualityId
+    next_index: Annotated[int, Field(strict=True, gt=0)]
 
 
 class PageCursor(_Cursor):
@@ -561,7 +692,7 @@ class ReviewBlockContentCursor(_Cursor):
     next_index: Annotated[int, Field(strict=True, gt=0)]
 
 
-Cursor = Annotated[TableCursor | PageCursor | PreviewCursor | HistoryCursor | ReviewBlocksCursor | ReviewBlockContentCursor, Field(discriminator="kind")]
+Cursor = Annotated[TableCursor | TableFindingsCursor | PageCursor | PreviewCursor | HistoryCursor | ReviewBlocksCursor | ReviewBlockContentCursor, Field(discriminator="kind")]
 _CURSOR = TypeAdapter(Cursor)
 
 

@@ -783,4 +783,47 @@ describe("useTableValueColumnReview 幂等提交与对账", () => {
     expect(readOnlyCtrl.canSubmit.value).toBe(false);
     expect(filesApi.get).not.toHaveBeenCalled();
   });
+
+  it("appendTables 续拉剩余问题表时保留既有编辑草稿并自动去重", () => {
+    const tableA = makeTableFixture({
+      tableId: "tbl_A",
+      fragmentId: "frag_A",
+      findingId: "find_A",
+      cellId: "cell_A",
+      pageIndex: 0,
+      rowIndex: 1,
+      cellIndex: 1,
+      value: "10",
+      jsonPointer: "/0/0",
+      rawHtmlSha256: HEX_3,
+      cellSha256: HEX_4,
+    });
+    const tableB = makeTableFixture({
+      tableId: "tbl_B",
+      fragmentId: "frag_B",
+      findingId: "find_B",
+      cellId: "cell_B",
+      pageIndex: 120,
+      rowIndex: 2,
+      cellIndex: 1,
+      value: "20",
+      jsonPointer: "/120/0",
+      rawHtmlSha256: HEX_5,
+      cellSha256: HEX_6,
+    });
+    const ctrl = useTableValueColumnReview({
+      jobId: ref("job_append_1"),
+      sourcePdfFileId: ref("file_pdf_1"),
+    });
+    ctrl.open([tableA], expectedSource, { reportSha256: REPORT_SHA, generation: 1 });
+    ctrl.fragments.value[0].corrections[0].targetColumn = 2;
+    ctrl.fragments.value[0].corrections[0].targetHeader = "TYP";
+
+    // 重复传 tableA + 新增 tableB：仅追加 frag_B，不覆盖 frag_A 已有核定修改。
+    const addedCount = ctrl.appendTables([tableA, tableB]);
+    expect(addedCount).toBe(1);
+    expect(ctrl.fragments.value.map((item) => item.fragmentId)).toEqual(["frag_A", "frag_B"]);
+    expect(ctrl.fragments.value[0].corrections[0].targetColumn).toBe(2);
+    expect(ctrl.fragments.value[0].corrections[0].targetHeader).toBe("TYP");
+  });
 });

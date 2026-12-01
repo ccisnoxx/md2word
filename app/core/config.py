@@ -177,7 +177,18 @@ class Settings(BaseSettings):
     translation_provider_backend: Literal["disabled", "openai_compatible"] = "disabled"
     translation_provider_timeout_seconds: float = 120.0
     translation_provider_max_output_tokens: int = 12000
-    translation_table_context_enabled: bool = False
+    # 表格翻译上下文三态策略：默认 best_effort（单表异常/超预算仅跳过该表上下文，不拖垮整份文档）。
+    translation_table_context_mode: Literal["off", "best_effort", "strict"] = "best_effort"
+    # 兼容旧布尔环境变量：仅当未显式设置 translation_table_context_mode 时生效（true -> best_effort, false -> off）。
+    translation_table_context_enabled: bool | None = None
+    # 单张表格上下文总字符估算上限，超限时在 best_effort 模式下仅跳过该表上下文。
+    translation_table_context_max_table_chars: int = Field(default=64_000, ge=1024, le=2_000_000)
+    # 进程内大文档复核不可变 ReviewManifest 有界 LRU 缓存容量；设为 0 时立即旁路缓存。
+    review_manifest_cache_size: int = Field(default=16, ge=0, le=128)
+    # 物理上不可安全拆分的单个超限受保护翻译单元策略：默认原样保留并记录非阻断警告，strict 则失败关闭。
+    translation_oversized_item_policy: Literal["split_or_preserve", "strict"] = "split_or_preserve"
+    # 单个超长翻译单元允许内部拆分的最大分片数硬上限。
+    translation_max_chunks_per_item: int = Field(default=32, ge=2, le=256)
     ai_provider_config_path: str = "var/config/ai_provider_config.json"
     translation_debug_archive_enabled: bool = False
     translation_debug_archive_retention_days: int = 1
@@ -388,6 +399,15 @@ class Settings(BaseSettings):
             if host and host not in hosts:
                 hosts.append(host)
         return tuple(hosts)
+
+    @property
+    def effective_translation_table_context_mode(self) -> Literal["off", "best_effort", "strict"]:
+        """解析生效的表格翻译上下文三态策略，兼容旧布尔开关。"""
+        if "translation_table_context_mode" in self.model_fields_set:
+            return self.translation_table_context_mode
+        if self.translation_table_context_enabled is not None:
+            return "best_effort" if self.translation_table_context_enabled else "off"
+        return self.translation_table_context_mode
 
     def image_resource_budget(self):
         """构造入库与渲染共用的不可变图片资源预算。"""

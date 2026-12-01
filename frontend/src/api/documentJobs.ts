@@ -45,6 +45,7 @@ import type {
   DocumentReviewBlockDetailResponse,
   DocumentReviewBlockItemResponse,
   DocumentReviewBlockFlagResponse,
+  DocumentReviewBlockLocateResponse,
   DocumentReviewBlocksResponse,
   DocumentReviewHistoryResponse,
   DocumentReviewUpdateRequest,
@@ -72,11 +73,33 @@ export type DocumentReviewBlocksParams = {
   block_type?: DocumentReviewBlockItemResponse["block_type"];
   problem?: "all" | "flagged";
   severity?: "all" | DocumentReviewBlockFlagResponse["severity"];
+  table_id?: string;
+  q?: string;
+};
+
+export type DocumentReviewBlockLocateParams = {
+  block_id?: string;
+  table_id?: string;
+  source_page_index?: number;
+  block_type?: DocumentReviewBlockItemResponse["block_type"];
+  problem?: "all" | "flagged";
+  severity?: "all" | DocumentReviewBlockFlagResponse["severity"];
+  q?: string;
+  limit?: number;
 };
 
 export type CursorPaginationParams = {
   limit?: number;
   cursor?: string;
+};
+
+export type DocumentQualityTablesParams = CursorPaginationParams & {
+  actionable?: boolean;
+  finding_code?: string;
+  table_id?: string;
+  include_cell_grid?: boolean;
+  findings_limit?: number;
+  findings_cursor?: string;
 };
 
 export type DocumentReviewBlockDetailParams = CursorPaginationParams & {
@@ -146,6 +169,17 @@ export const documentJobsApi = {
     });
   },
 
+  locateReviewBlock(
+    jobId: string,
+    params: DocumentReviewBlockLocateParams,
+  ): Promise<DocumentReviewBlockLocateResponse> {
+    return apiRequest<DocumentReviewBlockLocateResponse>({
+      url: `/api/v1/document-jobs/${jobId}/review/blocks/locate`,
+      method: "GET",
+      params,
+    });
+  },
+
   getQuality(jobId: string): Promise<DocumentQualityResponse> {
     return apiRequest<DocumentQualityResponse>({
       url: `/api/v1/document-jobs/${jobId}/quality`,
@@ -153,7 +187,7 @@ export const documentJobsApi = {
     });
   },
 
-  listQualityTables(jobId: string, params: CursorPaginationParams = {}): Promise<DocumentQualityTablesResponse> {
+  listQualityTables(jobId: string, params: DocumentQualityTablesParams = {}): Promise<DocumentQualityTablesResponse> {
     return apiRequest<DocumentQualityTablesResponse>({
       url: `/api/v1/document-jobs/${jobId}/quality/tables`,
       method: "GET",

@@ -93,6 +93,12 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
   - `P0_DOCUMENT_JOB_MAX_RETRIES`（默认 `2`）：约束单个任务在**当前人工代次内**的技术失败重试上限（`current_generation_retry_count`）；人工新代接纳后归零，不因技术重试耗尽人工新代机会。
   - `DOCUMENT_JOB_MAX_MANUAL_GENERATIONS`（默认 `5`，范围 `0..20`）：约束任务允许的人工新代上限（`manual_generation_count`，覆盖普通新代与 `replay_table_value_columns` 同包重放）。
   - `DOCUMENT_JOB_MAX_TOTAL_GENERATIONS`（默认 `20`，范围 `1..50`）：约束任务 `retry_count` 单调总代次的安全硬上限，同时保护失败重试与人工新代。
+- 翻译超长单元、表格上下文三态与大文档复核索引缓存配置（均在 `Settings` 构造时强校验，零 DDL，均可按需即时回滚）：
+  - `TRANSLATION_OVERSIZED_ITEM_POLICY`（默认 `"split_or_preserve"`，可选 `"strict"`）：控制不可安全拆分的超长受保护翻译单元策略；设为 `"strict"` 即刻退回失败关闭（`translation_request_budget_exceeded`）。
+  - `TRANSLATION_MAX_CHUNKS_PER_ITEM`（默认 `32`，范围 `2..256`）：单个超长翻译单元允许拆分的最大分片数上限。
+  - `TRANSLATION_TABLE_CONTEXT_MODE`（默认 `"best_effort"`，可选 `"off"` / `"strict"`）：表格翻译上下文三态总开关；未显式覆盖时兼容旧 `TRANSLATION_TABLE_CONTEXT_ENABLED`（`false -> "off"`，`true -> "best_effort"`），统一通过 `Settings.effective_translation_table_context_mode` 解析。
+  - `TRANSLATION_TABLE_CONTEXT_MAX_TABLE_CHARS`（默认 `64_000`，范围 `1024..2_000_000`）：单张表格完整上下文字符预算上限，`best_effort` 下超限逐表回退。
+  - `REVIEW_MANIFEST_CACHE_SIZE`（默认 `16`，范围 `0..128`）：进程内 `ReviewManifestCache` 有界 LRU 槽位数；设为 `0` 即刻关闭缓存退回逐次构建。
 
 ## API 初始化和 Worker 装配
 

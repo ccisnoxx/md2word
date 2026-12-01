@@ -177,6 +177,15 @@ class DocumentQualityResponse(QualityReviewModel):
     required_table_semantics_report_sha256: QualityHash | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    table_semantics_findings_count: QualityCount | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    table_semantics_actionable_findings_count: QualityCount | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    table_semantics_readonly_findings_count: QualityCount | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class DocumentQualitySourceSpanResponse(QualityReviewModel):
@@ -350,6 +359,9 @@ class DocumentQualityTableItemResponse(QualityReviewModel):
     value_column_review_bindings: list[DocumentQualityTableValueFragmentBindingResponse] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    detail_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
+    omitted_output_row_count: QualityCount = Field(default=0, exclude_if=lambda value: value == 0)
+    omitted_findings_count: QualityCount = Field(default=0, exclude_if=lambda value: value == 0)
 
 
 class DocumentQualityTableReportResponse(QualityReviewModel):
@@ -361,6 +373,8 @@ class DocumentQualityTableReportResponse(QualityReviewModel):
     counts: DocumentQualityCountsResponse
     table_semantics_confirmation_required: bool = False
     table_semantics_findings_count: QualityCount = 0
+    table_semantics_actionable_findings_count: QualityCount = 0
+    table_semantics_readonly_findings_count: QualityCount = 0
 
 
 class DocumentQualityTablesResponse(QualityReviewModel):
@@ -371,6 +385,7 @@ class DocumentQualityTablesResponse(QualityReviewModel):
     report: DocumentQualityTableReportResponse | None
     items: list[DocumentQualityTableItemResponse]
     next_cursor: str | None
+    findings_next_cursor: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class DocumentQualityPageRuleResponse(QualityReviewModel):
@@ -562,6 +577,35 @@ class DocumentReviewBlocksResponse(QualityReviewModel):
     total: QualityCount
     items: list[DocumentReviewBlockItemResponse]
     next_cursor: str | None
+    available_source_pages: list[QualityCount] = Field(default_factory=list, exclude_if=lambda value: not value)
+    problem_counts: dict[Literal["flagged", "blocker", "warning", "info"], QualityCount] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    review_manifest_sha256: QualityHash | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+
+class DocumentReviewBlockLocateResponse(QualityReviewModel):
+    job_id: QualityId
+    source: DocumentQualitySourceResponse
+    content_snapshot: DocumentReviewContentSnapshotResponse
+    block: DocumentReviewBlockItemResponse
+    index_in_filtered: QualityCount
+    total: QualityCount
+    window_start: QualityCount
+    page_cursor: str | None
+    next_cursor: str | None
+    prev_block_id: QualityId | None
+    next_block_id: QualityId | None
+    available_source_pages: list[QualityCount] = Field(default_factory=list)
+    problem_counts: dict[Literal["flagged", "blocker", "warning", "info"], QualityCount] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    review_manifest_sha256: QualityHash | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    window_items: list[DocumentReviewBlockItemResponse]
 
 
 class DocumentReviewTermResponse(QualityReviewModel):

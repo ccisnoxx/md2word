@@ -30,6 +30,7 @@ from app.domains.translation.integrity import (
     TranslationIntegrityEvidence,
     ValidatedTranslationBatch,
 )
+from app.domains.translation.item_splitter import OVERSIZED_ITEM_PRESERVED_SOURCE_FLAG
 from app.domains.translation.models import TranslationProviderResult
 from app.domains.translation.modes import spec_for_document_job_mode
 from app.domains.translation.provider import TranslationProviderResponseError
@@ -64,6 +65,9 @@ class TranslationArtifactStore:
         integrity: TranslationIntegrityEvidence,
         recorder: TranslationCallAuditRecorder | None,
         publication_provenance: dict | None = None,
+        preserved_source_item_ids: tuple[str, ...] = (),
+        chunk_count: int | None = None,
+        table_context_summary: dict | None = None,
     ) -> DocumentFileRecord:
         payload = {
             "schema_version": "translation-batch-result/v1",
@@ -87,6 +91,12 @@ class TranslationArtifactStore:
                 "content_sha256": result.content_sha256,
             },
         }
+        if preserved_source_item_ids:
+            payload["preserved_source_item_ids"] = list(preserved_source_item_ids)
+        if chunk_count is not None:
+            payload["chunk_count"] = chunk_count
+        if table_context_summary is not None:
+            payload["table_context"] = dict(table_context_summary)
         try:
             return self.deps.file_service.register_generated_content(
                 tenant_id=job.tenant_id,
@@ -157,8 +167,10 @@ class TranslationArtifactStore:
             translated = source_document_ir.model_copy(deep=True)
             targets, items = self.deps.document_ir_translation_service.extract_translation_items(translated)
             publication_calls = []
+            batch_diagnostics: dict = {}
             replacements = self.binder.load_batch_replacements(job, source_file, items, succeeded_batches,
-                                                        publication_calls=publication_calls)
+                                                        publication_calls=publication_calls,
+                                                        batch_diagnostics=batch_diagnostics)
         except (DocumentIRTranslationError, TranslationIntegrityError, TranslationProviderResponseError, ValueError, FileNotFoundError, OSError) as exc:
             error_code = (
                 "oss_failed" if isinstance(exc, (FileNotFoundError, OSError))
@@ -205,6 +217,11 @@ class TranslationArtifactStore:
             raise DocumentIRTranslationError("当前任务不是翻译任务。")
         # 目标文档语言以模式规格为唯一来源，与翻译服务按 language_pair 推导的结果对全部翻译模式一致。
         translated.metadata.document_language = spec.target_document_language
+        preserved_source_ids = batch_diagnostics.get("preserved_source_item_ids") or []
+        if preserved_source_ids and OVERSIZED_ITEM_PRESERVED_SOURCE_FLAG not in translated.quality_flags:
+            translated.quality_flags.append(OVERSIZED_ITEM_PRESERVED_SOURCE_FLAG)
+        if batch_diagnostics.get("table_context_fallback") and "table_context_unavailable" not in translated.quality_flags:
+            translated.quality_flags.append("table_context_unavailable")
         ai_call_log_file_ids = [
             file_id
             for batch in succeeded_batches
@@ -229,6 +246,8 @@ class TranslationArtifactStore:
             "skipped_degraded_page_numbers": sorted(record["page_index"] + 1
                                                     for record in translated.metadata.degraded_pages),
         }
+        if preserved_source_ids:
+            translation_metadata["preserved_source_item_ids"] = preserved_source_ids
         # 落盘前先显式核对表格结构复核与完整 IR 重读闭环，保留固定安全错误码，避免损坏 IR 流入渲染阶段。
         try:
             decode_table_references(translated, require_bound=True)

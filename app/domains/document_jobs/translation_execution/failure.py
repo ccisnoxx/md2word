@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.models import DocumentJobRecord, DocumentJobTranslationBatchRecord
 from app.domains.document_jobs.repository import TranslationBatchTreeInvalidError
 from app.domains.document_jobs.translation_execution._support import (
@@ -97,6 +98,11 @@ class TranslationFailureHandler:
             batch.attempt_count < batch.max_attempts
             and self.generation.provider_call_budget_remaining(job, batch)
         )
+        single_item_truncation_retry = (
+            isinstance(error, TranslationProviderResponseError)
+            and error.suspected_truncation
+            and len(batch.item_ids) == 1
+        )
         try:
             failed = self.deps.translation_batch_repository.update_translation_batch_if_current(
                 batch.id,
@@ -117,6 +123,7 @@ class TranslationFailureHandler:
                 error_code=error_code,
                 error_message=error_message,
                 retryable=retryable,
+                truncation_retry=batch.truncation_retry or single_item_truncation_retry,
                 lease_owner=None,
                 leased_at=None,
                 lease_expires_at=None,

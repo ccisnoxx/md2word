@@ -375,6 +375,12 @@ def derive_base_quality(job: Any) -> dict | None:
         warnings += 1
         codes.add(LEDGER_RECOVERED)
         compared_layout_hints.add(LEDGER_RECOVERED)
+    # 翻译期受控非阻断告警（如不可拆极端超限单元原文保留、表格上下文逐表回退）计入 warning，不归为未分类风险阻断评估。
+    for controlled_warning in ("translation_oversized_item_preserved_source", "table_context_unavailable"):
+        if controlled_warning in metadata.get("layout_quality_flags", []):
+            warnings += 1
+            codes.add(controlled_warning)
+            compared_layout_hints.add(controlled_warning)
     # 自由 flags 没有受控分级，即使看起来像信息提示也不能据名称忽略。
     risk_flags = [*metadata.get("quality_flags", []),
                   *(flag for flag in metadata.get("layout_quality_flags", []) if flag not in compared_layout_hints)]

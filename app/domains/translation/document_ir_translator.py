@@ -37,12 +37,36 @@ from app.domains.translation.models import (
     annotation_item_id,
     normalize_translation_source_term,
 )
-from app.domains.translation.provider import TranslationProvider, TranslationProviderResponseError
-from app.domains.translation.integrity import (
-    TranslationIntegrityEvidence, TranslationIntegrityError, TranslationIntegrityValidator,
+from app.domains.translation.provider import (
+    TranslationProvider,
+    TranslationProviderCallError,
+    TranslationProviderResponseError,
 )
-from app.domains.translation.protected_tokens import EncodedTokenBatch, ProtectedTokenKind
-from app.domains.translation.table_context import TableContextBuilder, TableContextMappingError, context_char_count
+from app.domains.translation.integrity import (
+    TranslationIntegrityBinding,
+    TranslationIntegrityEvidence,
+    TranslationIntegrityError,
+    TranslationIntegrityValidator,
+    ValidatedTranslationBatch,
+)
+from app.domains.translation.item_splitter import (
+    DEFAULT_MAX_CHUNKS_PER_ITEM,
+    OVERSIZED_ITEM_PRESERVED_SOURCE_FLAG,
+    ItemSplitPlan,
+    OversizedItemPolicy,
+    plan_item_split,
+    reassemble_item_chunks,
+)
+from app.domains.translation.protected_tokens import EncodedTokenBatch, ProtectedTokenKind, encode
+from app.domains.translation.table_context import (
+    DEFAULT_MAX_TABLE_CONTEXT_TOTAL_CHARS,
+    TABLE_CONTEXT_UNAVAILABLE_FLAG,
+    TableContextBuildResult,
+    TableContextBuilder,
+    TableContextMappingError,
+    TableContextMode,
+    context_char_count,
+)
 
 
 _TRACE_CONTEXT_RADIUS = 40
@@ -147,6 +171,34 @@ class PreparedTranslationRequest:
     source_items: tuple[TranslationTextItem, ...] = field(repr=False)
     request: TranslationProviderRequest = field(repr=False)
     encoded_batch: EncodedTokenBatch = field(repr=False)
+    table_context_summary: dict | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SingleItemChunkExecutionResult:
+    """单个超长逻辑单元经内部安全分片（或受控原文保留）执行后的统一汇总结果。"""
+
+    validated: ValidatedTranslationBatch
+    result: TranslationProviderResult
+    chunk_count: int
+    preserved_source_item_ids: tuple[str, ...] = ()
+    table_context_summary: dict | None = None
+
+
+def _call_recorder(
+    recorder: TranslationCallRecorder,
+    method_name: str,
+    *args,
+    chunk_execution: dict | None = None,
+    table_context_summary: dict | None = None,
+    **kwargs,
+) -> None:
+    """仅在携带新元数据时透传可选关键字，保持历史精简 mock recorder 零破坏。"""
+    if chunk_execution is not None:
+        kwargs["chunk_execution"] = chunk_execution
+    if table_context_summary is not None:
+        kwargs["table_context_summary"] = table_context_summary
+    getattr(recorder, method_name)(*args, **kwargs)
 
 
 class DocumentIRTranslationService:
@@ -158,13 +210,294 @@ class DocumentIRTranslationService:
         *,
         max_items_per_request: int = DEFAULT_MAX_ITEMS_PER_PROVIDER_REQUEST,
         max_chars_per_request: int = DEFAULT_MAX_CHARS_PER_PROVIDER_REQUEST,
-        table_context_enabled: bool = False,
+        table_context_enabled: bool | None = None,
+        table_context_mode: TableContextMode | None = None,
+        max_table_context_chars: int = DEFAULT_MAX_TABLE_CONTEXT_TOTAL_CHARS,
+        oversized_item_policy: OversizedItemPolicy = "split_or_preserve",
+        max_chunks_per_item: int = DEFAULT_MAX_CHUNKS_PER_ITEM,
     ) -> None:
         self.provider = provider
         self.validator = TranslationIntegrityValidator()
         self.max_items_per_request = max(1, int(max_items_per_request))
         self.max_chars_per_request = max(1, int(max_chars_per_request))
-        self.table_context_enabled = table_context_enabled
+        if table_context_mode is not None:
+            self.table_context_mode: TableContextMode = table_context_mode
+        elif table_context_enabled is not None:
+            self.table_context_mode = "best_effort" if table_context_enabled else "off"
+        else:
+            self.table_context_mode = "off"
+        self.max_table_context_chars = max(1024, int(max_table_context_chars))
+        self.oversized_item_policy: OversizedItemPolicy = oversized_item_policy
+        self.max_chunks_per_item = max(2, int(max_chunks_per_item))
+
+    @property
+    def table_context_enabled(self) -> bool:
+        return self.table_context_mode != "off"
+
+    @table_context_enabled.setter
+    def table_context_enabled(self, value: bool) -> None:
+        self.table_context_mode = "best_effort" if value else "off"
+
+    def plan_single_item_split(
+        self,
+        item: TranslationTextItem,
+        *,
+        max_chars: int,
+        force_chunk_limit: int | None = None,
+    ) -> ItemSplitPlan:
+        """为单条超限（或截断缩片）逻辑单元生成分片计划；strict 不可拆时按预算超限失败关闭。"""
+        encoded = encode((item,))
+        self._validate_formula_protection((item,), encoded)
+        effective_limit = max_chars if force_chunk_limit is None else min(max_chars, force_chunk_limit)
+        split_plan = plan_item_split(
+            item,
+            max_encoded_chars=effective_limit,
+            max_chunks=self.max_chunks_per_item,
+            oversized_policy=self.oversized_item_policy,
+            force_split=force_chunk_limit is not None,
+        )
+        if split_plan is None:
+            code = "translation_request_budget_exceeded"
+            evidence = self.validator.call_failure_evidence((item,), encoded, error_code=code)
+            raise TranslationIntegrityError(code, replace(evidence, stage="budget"))
+        return split_plan
+
+    def needs_single_item_split(
+        self,
+        document_ir: DocumentIR,
+        item: TranslationTextItem,
+        *,
+        max_chars: int,
+    ) -> bool:
+        """判断单条逻辑单元正文编码后是否超预算，需进入内部安全分片/原文保留路径。"""
+        return len(encode((item,)).items[0].text) > max_chars
+
+    def execute_single_item_chunked(
+        self,
+        document_ir: DocumentIR,
+        item: TranslationTextItem,
+        *,
+        term_version: TermVersionSnapshot | None,
+        language_pair: str,
+        prompt: TranslationPromptSnapshot | None,
+        batch_id: str,
+        attempt: int | None = None,
+        split_level: int | None = None,
+        parent_batch_id: str | None = None,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        max_chars_per_request: int | None = None,
+        force_chunk_limit: int | None = None,
+        call_recorder: TranslationCallRecorder | None = None,
+        binding: TranslationIntegrityBinding | None = None,
+        normalize_provider_error: bool = False,
+    ) -> SingleItemChunkExecutionResult:
+        """对单条超限逻辑单元执行内部安全分片翻译（或受控保留原文）并完成整项级完整性复核。"""
+        max_chars = max_chars_per_request if max_chars_per_request is not None else self.max_chars_per_request
+        split_plan = self.plan_single_item_split(item, max_chars=max_chars, force_chunk_limit=force_chunk_limit)
+        if split_plan.mode == "preserved_source":
+            validated = self.validator.validate_reassembled_item(item, item.text, response_items=())
+            return SingleItemChunkExecutionResult(
+                validated=validated,
+                result=TranslationProviderResult(
+                    items=(),
+                    finish_reason="preserved_source",
+                    usage={},
+                    publication_provenance=None,
+                ),
+                chunk_count=0,
+                preserved_source_item_ids=(item.id,),
+            )
+
+        chunk_limit = max_chars if force_chunk_limit is None else min(max_chars, force_chunk_limit)
+        context_result = self._build_table_context_result(document_ir, (item,))
+        raw_contexts = context_result.contexts
+        full_encoded = encode((item,))
+        full_matches = self._find_item_term_matches(
+            item=item,
+            item_index=0,
+            term_version=term_version,
+            language_pair=language_pair,
+            encoded_batch=full_encoded,
+        )
+        restored_by_chunk_id: dict[str, str] = {}
+        all_chunk_responses: list[TranslationTextItem] = []
+        merged_usage: dict[str, int] = {}
+        last_finish_reason: str | None = None
+        last_response_id: str | None = None
+        last_provider_trace_id: str | None = None
+        total_content_length = 0
+        consistent_provenance: dict | None = None
+        provenance_initialized = False
+        total_attached_contexts = 0
+        total_truncated_contexts = 0
+        total_item_budget_fallbacks = 0
+
+        for chunk in split_plan.chunks:
+            chunk_item = TranslationTextItem(id=chunk.chunk_id, text=chunk.text)
+            chunk_encoded = self.validator.prepare((chunk_item,), max_chars=chunk_limit)
+            self._validate_formula_protection((chunk_item,), chunk_encoded)
+            chunk_contexts: tuple[TableTranslationContext, ...] = ()
+            chunk_truncated = 0
+            chunk_item_fallbacks = 0
+            if item.id in raw_contexts:
+                projected_ctx = replace(raw_contexts[item.id], item_id=chunk.chunk_id)
+                candidate_contexts, chunk_truncated, chunk_item_fallbacks = TableContextBuilder().encode_and_select_with_metrics(
+                    {chunk.chunk_id: projected_ctx},
+                    chunk_encoded,
+                    max_chars=chunk_limit,
+                    best_effort=True,
+                )
+                context_cost = sum(context_char_count(ctx) for ctx in candidate_contexts)
+                if sum(len(encoded_item.text) for encoded_item in chunk_encoded.items) + context_cost <= chunk_limit:
+                    chunk_contexts = candidate_contexts
+                    total_attached_contexts += len(chunk_contexts)
+                    total_truncated_contexts += chunk_truncated
+                else:
+                    chunk_item_fallbacks += 1
+                total_item_budget_fallbacks += chunk_item_fallbacks
+            chunk_table_context_summary = (
+                context_result.to_summary(
+                    attached_item_count=len(chunk_contexts),
+                    truncated_item_count=chunk_truncated,
+                    item_budget_fallback_count=chunk_item_fallbacks,
+                )
+                if self.table_context_mode != "off"
+                else None
+            )
+            chunk_matches = [
+                match
+                for match in full_matches
+                if match.match_start < chunk.char_end and chunk.char_start < match.match_end
+            ]
+            matched_terms, term_traces = self._build_terms_and_traces(
+                matches=chunk_matches,
+                term_version=term_version,
+                job_id=document_ir.metadata.job_id or "",
+                batch_id=batch_id,
+            )
+            chunk_request = TranslationProviderRequest(
+                language_pair=language_pair,
+                source_language=self._source_language(language_pair),
+                target_language=self._target_language(language_pair),
+                items=chunk_encoded.items,
+                prompt_id=prompt.id if prompt is not None else None,
+                prompt_content_hash=prompt.content_hash if prompt is not None else None,
+                system_prompt_markdown=prompt.markdown if prompt is not None else None,
+                terms=matched_terms,
+                term_traces=term_traces,
+                batch_id=batch_id,
+                attempt=attempt,
+                split_level=split_level,
+                parent_batch_id=parent_batch_id,
+                page_start=page_start,
+                page_end=page_end,
+                table_contexts=chunk_contexts,
+            )
+            chunk_meta = chunk.chunk_execution_metadata() if split_plan.mode == "chunked" else None
+            started_at = time.perf_counter()
+            chunk_result: TranslationProviderResult | None = None
+            try:
+                try:
+                    chunk_result = self.provider.translate(chunk_request)
+                except TranslationProviderCallError:
+                    raise
+                except Exception as provider_exc:
+                    if normalize_provider_error:
+                        raise RuntimeError("翻译 Provider 调用失败。") from None
+                    raise provider_exc
+                chunk_validated = self.validator.validate((chunk_item,), chunk_encoded, chunk_result)
+            except Exception as exc:
+                duration_ms = int((time.perf_counter() - started_at) * 1000)
+                code = exc.code if isinstance(exc, TranslationIntegrityError) else (
+                    "translation_provider_truncated" if isinstance(exc, TranslationProviderResponseError) and exc.suspected_truncation else
+                    "translation_provider_invalid_response" if isinstance(exc, TranslationProviderResponseError) else "translation_provider_failed"
+                )
+                evidence = exc.evidence if isinstance(exc, TranslationIntegrityError) else self.validator.call_failure_evidence(
+                    (chunk_item,), chunk_encoded, error_code=code,
+                )
+                if binding is not None:
+                    evidence = evidence.bind(binding)
+                if call_recorder is not None:
+                    _call_recorder(
+                        call_recorder,
+                        "record_failure",
+                        chunk_request,
+                        chunk_result,
+                        error=exc,
+                        duration_ms=duration_ms,
+                        integrity=evidence,
+                        chunk_execution=chunk_meta,
+                        table_context_summary=chunk_table_context_summary,
+                    )
+                if normalize_provider_error:
+                    raise
+                raise DocumentIRTranslationError("翻译 Provider 调用或完整性校验失败。", code=code, evidence=evidence) from None
+            duration_ms = int((time.perf_counter() - started_at) * 1000)
+            chunk_integrity = chunk_validated.evidence.bind(binding) if binding is not None else chunk_validated.evidence
+            if call_recorder is not None:
+                _call_recorder(
+                    call_recorder,
+                    "record_success",
+                    chunk_request,
+                    chunk_result,
+                    duration_ms=duration_ms,
+                    integrity=chunk_integrity,
+                    chunk_execution=chunk_meta,
+                    table_context_summary=chunk_table_context_summary,
+                )
+            restored_by_chunk_id[chunk.chunk_id] = chunk_validated.replacements[chunk.chunk_id]
+            all_chunk_responses.extend(chunk_result.items)
+            for key, value in (chunk_result.usage or {}).items():
+                if type(value) is int:
+                    merged_usage[key] = merged_usage.get(key, 0) + value
+            last_finish_reason = chunk_result.finish_reason
+            last_response_id = chunk_result.response_id
+            last_provider_trace_id = chunk_result.provider_trace_id
+            if type(chunk_result.content_length) is int:
+                total_content_length += chunk_result.content_length
+            if not provenance_initialized:
+                consistent_provenance = chunk_result.publication_provenance
+                provenance_initialized = True
+            elif consistent_provenance != chunk_result.publication_provenance:
+                consistent_provenance = None
+
+        if split_plan.mode == "chunked":
+            restored_text = reassemble_item_chunks(split_plan, restored_by_chunk_id)
+        else:
+            only_chunk = split_plan.chunks[0]
+            restored_text = f"{only_chunk.leading_ws}{restored_by_chunk_id[only_chunk.chunk_id]}{only_chunk.trailing_ws}"
+        validated = self.validator.validate_reassembled_item(
+            item,
+            restored_text,
+            response_items=tuple(all_chunk_responses),
+        )
+        aggregated_result = TranslationProviderResult(
+            items=tuple(all_chunk_responses),
+            finish_reason=last_finish_reason,
+            usage=merged_usage,
+            response_id=last_response_id,
+            provider_trace_id=last_provider_trace_id,
+            content_length=total_content_length or None,
+            content_sha256=None,
+            publication_provenance=consistent_provenance,
+        )
+        batch_table_context_summary = (
+            context_result.to_summary(
+                attached_item_count=total_attached_contexts,
+                truncated_item_count=total_truncated_contexts,
+                item_budget_fallback_count=total_item_budget_fallbacks,
+            )
+            if self.table_context_mode != "off"
+            else None
+        )
+        return SingleItemChunkExecutionResult(
+            validated=validated,
+            result=aggregated_result,
+            chunk_count=len(split_plan.chunks),
+            preserved_source_item_ids=(),
+            table_context_summary=batch_table_context_summary,
+        )
 
     def translate(
         self,
@@ -198,12 +531,48 @@ class DocumentIRTranslationService:
             return translated
         items_by_id = {item.id: item for item in items}
         replacements: dict[str, str] = {}
+        preserved_source_ids: list[str] = []
+        has_table_context_fallback = False
         for batch in batches:
+            batch_items = [items_by_id[item_id] for item_id in batch.item_ids]
+            if len(batch_items) == 1 and self.needs_single_item_split(
+                document_ir,
+                batch_items[0],
+                max_chars=self.max_chars_per_request,
+            ):
+                try:
+                    outcome = self.execute_single_item_chunked(
+                        document_ir,
+                        batch_items[0],
+                        term_version=term_version,
+                        language_pair=language_pair,
+                        prompt=prompt,
+                        batch_id=batch.batch_id,
+                        page_start=batch.page_start,
+                        page_end=batch.page_end,
+                        max_chars_per_request=self.max_chars_per_request,
+                        call_recorder=call_recorder,
+                    )
+                except TranslationIntegrityError as exc:
+                    raise DocumentIRTranslationError(str(exc), code=exc.code, evidence=exc.evidence) from None
+                replacements.update(outcome.validated.replacements)
+                preserved_source_ids.extend(outcome.preserved_source_item_ids)
+                if outcome.table_context_summary and (
+                    outcome.table_context_summary.get("context_tables_fallback", 0) > 0
+                    or bool(outcome.table_context_summary.get("fallback_reason_counts"))
+                ):
+                    has_table_context_fallback = True
+                continue
             prepared = self.build_provider_request(
-                document_ir, [items_by_id[item_id] for item_id in batch.item_ids],
+                document_ir, batch_items,
                 term_version=term_version, language_pair=language_pair, prompt=prompt,
                 batch_id=batch.batch_id, page_start=batch.page_start, page_end=batch.page_end,
             )
+            if prepared.table_context_summary and (
+                prepared.table_context_summary.get("context_tables_fallback", 0) > 0
+                or bool(prepared.table_context_summary.get("fallback_reason_counts"))
+            ):
+                has_table_context_fallback = True
             request = prepared.request
             started_at = time.perf_counter()
             result: TranslationProviderResult | None = None
@@ -220,14 +589,35 @@ class DocumentIRTranslationService:
                     prepared.source_items, prepared.encoded_batch, error_code=code,
                 )
                 if call_recorder is not None:
-                    call_recorder.record_failure(request, result, error=exc, duration_ms=duration_ms, integrity=evidence)
+                    _call_recorder(
+                        call_recorder,
+                        "record_failure",
+                        request,
+                        result,
+                        error=exc,
+                        duration_ms=duration_ms,
+                        integrity=evidence,
+                        table_context_summary=prepared.table_context_summary,
+                    )
                 raise DocumentIRTranslationError("翻译 Provider 调用或完整性校验失败。", code=code, evidence=evidence) from None
             duration_ms = int((time.perf_counter() - started_at) * 1000)
             if call_recorder is not None:
-                call_recorder.record_success(request, result, duration_ms=duration_ms, integrity=validated.evidence)
+                _call_recorder(
+                    call_recorder,
+                    "record_success",
+                    request,
+                    result,
+                    duration_ms=duration_ms,
+                    integrity=validated.evidence,
+                    table_context_summary=prepared.table_context_summary,
+                )
             replacements.update(validated.replacements)
         self.apply_replacements(translated, targets, replacements)
         self.confirm_ledger_result(source, translated, replacements)
+        if preserved_source_ids and OVERSIZED_ITEM_PRESERVED_SOURCE_FLAG not in translated.quality_flags:
+            translated.quality_flags.append(OVERSIZED_ITEM_PRESERVED_SOURCE_FLAG)
+        if has_table_context_fallback and TABLE_CONTEXT_UNAVAILABLE_FLAG not in translated.quality_flags:
+            translated.quality_flags.append(TABLE_CONTEXT_UNAVAILABLE_FLAG)
         translated.metadata.document_language = self._target_document_language(language_pair)
         return translated
 
@@ -254,7 +644,7 @@ class DocumentIRTranslationService:
         if not items:
             return targets, items, []
         targets_by_id = {target.item_id: target for target in targets}
-        raw_contexts = self._build_table_contexts(document_ir, tuple(items))
+        context_result = self._build_table_context_result(document_ir, tuple(items))
         batches: list[DocumentIRTranslationBatchPlan] = []
         current: list[TranslationTextItem] = []
         current_chars = 0
@@ -286,8 +676,26 @@ class DocumentIRTranslationService:
         for item in items:
             target = targets_by_id[item.id]
             item_chars = len(item.text)
-            self._prepare_request_content((item,), raw_contexts, max_chars=max_chars)
             item_page = target.page_number
+            standalone_oversized = False
+            try:
+                self._prepare_request_content((item,), context_result, max_chars=max_chars)
+            except TranslationIntegrityError as exc:
+                if exc.code != "translation_request_budget_exceeded":
+                    raise
+                # 仅当正文自身编码后超预算时才走超长单元安全分片；strict 表上下文超预算保持原样失败关闭。
+                if len(encode((item,)).items[0].text) <= max_chars:
+                    raise
+                self.plan_single_item_split(item, max_chars=max_chars)
+                standalone_oversized = True
+            if standalone_oversized:
+                flush()
+                current.append(item)
+                current_chars = item_chars
+                current_page_start = item_page
+                current_page_end = item_page
+                flush()
+                continue
             next_page_start = current_page_start
             next_page_end = current_page_end
             if item_page is not None:
@@ -302,7 +710,7 @@ class DocumentIRTranslationService:
             exceeds_chars = False
             if current:
                 try:
-                    self._prepare_request_content(tuple([*current, item]), raw_contexts, max_chars=max_chars)
+                    self._prepare_request_content(tuple([*current, item]), context_result, max_chars=max_chars)
                 except TranslationIntegrityError as exc:
                     if exc.code != "translation_request_budget_exceeded":
                         raise
@@ -336,8 +744,10 @@ class DocumentIRTranslationService:
         max_chars_per_request: int | None = None,
     ) -> PreparedTranslationRequest:
         source_items = tuple(items)
-        encoded, contexts = self._prepare_request_content(
-            source_items, self._build_table_contexts(document_ir, source_items),
+        context_result = self._build_table_context_result(document_ir, source_items)
+        encoded, contexts, table_context_summary = self._prepare_request_content(
+            source_items,
+            context_result,
             max_chars=max_chars_per_request if max_chars_per_request is not None else self.max_chars_per_request,
         )
         matched_terms, term_traces = self._match_request_terms(
@@ -366,34 +776,68 @@ class DocumentIRTranslationService:
             page_end=page_end,
             table_contexts=contexts,
         )
-        return PreparedTranslationRequest(source_items, request, encoded)
+        return PreparedTranslationRequest(source_items, request, encoded, table_context_summary=table_context_summary)
 
-    def _build_table_contexts(
+    def _build_table_context_result(
         self, document_ir: DocumentIR, items: tuple[TranslationTextItem, ...],
-    ) -> dict[str, TableTranslationContext]:
-        if not self.table_context_enabled:
-            return {}
+    ) -> TableContextBuildResult:
+        if self.table_context_mode == "off":
+            return TableContextBuildResult(mode="off")
         try:
-            return TableContextBuilder().build(document_ir, items)
+            return TableContextBuilder().build_with_metrics(
+                document_ir,
+                items,
+                mode=self.table_context_mode,
+                max_table_context_chars=self.max_table_context_chars,
+            )
         except TableContextMappingError:
             raise DocumentIRTranslationError(
                 "表格上下文无法与原始单元格可靠对应。", code="translation_table_context_unmapped",
             ) from None
 
+    def _build_table_contexts(
+        self, document_ir: DocumentIR, items: tuple[TranslationTextItem, ...],
+    ) -> dict[str, TableTranslationContext]:
+        return self._build_table_context_result(document_ir, items).contexts
+
     def _prepare_request_content(
-        self, source_items: tuple[TranslationTextItem, ...], raw_contexts: dict[str, TableTranslationContext],
-        *, max_chars: int,
-    ) -> tuple[EncodedTokenBatch, tuple[TableTranslationContext, ...]]:
+        self,
+        source_items: tuple[TranslationTextItem, ...],
+        context_result: TableContextBuildResult | dict[str, TableTranslationContext],
+        *,
+        max_chars: int,
+    ) -> tuple[EncodedTokenBatch, tuple[TableTranslationContext, ...], dict | None]:
         """计划和调用共享编码与预算，完整性证据始终只描述原正文集合。"""
+        if isinstance(context_result, dict):
+            context_result = TableContextBuildResult(mode=self.table_context_mode, contexts=context_result)
         encoded = self.validator.prepare(source_items, max_chars=max_chars)
         self._validate_formula_protection(source_items, encoded)
-        contexts = TableContextBuilder().encode_and_select(raw_contexts, encoded, max_chars=max_chars) if raw_contexts else ()
+        raw_contexts = context_result.contexts
+        best_effort = self.table_context_mode == "best_effort"
+        if raw_contexts:
+            contexts, truncated_count, item_budget_fallbacks = TableContextBuilder().encode_and_select_with_metrics(
+                raw_contexts,
+                encoded,
+                max_chars=max_chars,
+                best_effort=best_effort,
+            )
+        else:
+            contexts, truncated_count, item_budget_fallbacks = (), 0, 0
         chars = sum(len(item.text) for item in encoded.items) + sum(context_char_count(context) for context in contexts)
         if chars > max_chars or (self.table_context_enabled and len(source_items) > self.max_items_per_request):
             code = "translation_request_budget_exceeded"
             evidence = self.validator.call_failure_evidence(source_items, encoded, error_code=code)
             raise TranslationIntegrityError(code, replace(evidence, stage="budget"))
-        return encoded, contexts
+        summary = (
+            context_result.to_summary(
+                attached_item_count=len(contexts),
+                truncated_item_count=truncated_count,
+                item_budget_fallback_count=item_budget_fallbacks,
+            )
+            if self.table_context_mode != "off"
+            else None
+        )
+        return encoded, contexts, summary
 
     @staticmethod
     def _validate_formula_protection(
@@ -444,32 +888,68 @@ class DocumentIRTranslationService:
             return (), ()
         matches: list[_TermMatch] = []
         for item_index, item in enumerate(items):
-            item_matches: list[_TermMatch] = []
-            for term_index, entry in enumerate(term_version.entries):
-                if entry.language_pair != language_pair or entry.status not in {"publishable", "active"}:
+            matches.extend(
+                self._find_item_term_matches(
+                    item=item,
+                    item_index=item_index,
+                    term_version=term_version,
+                    language_pair=language_pair,
+                    encoded_batch=encoded_batch,
+                )
+            )
+        return self._build_terms_and_traces(
+            matches=matches,
+            term_version=term_version,
+            job_id=job_id,
+            batch_id=batch_id,
+        )
+
+    def _find_item_term_matches(
+        self,
+        *,
+        item: TranslationTextItem,
+        item_index: int,
+        term_version: TermVersionSnapshot | None,
+        language_pair: str,
+        encoded_batch: EncodedTokenBatch,
+    ) -> list[_TermMatch]:
+        if term_version is None:
+            return []
+        item_matches: list[_TermMatch] = []
+        for term_index, entry in enumerate(term_version.entries):
+            if entry.language_pair != language_pair or entry.status not in {"publishable", "active"}:
+                continue
+            pattern = self._build_term_pattern(entry)
+            if pattern is None:
+                continue
+            for match in pattern.finditer(item.text):
+                if any(
+                    token.item_id == item.id and match.start() < token.end and token.start < match.end()
+                    for token in encoded_batch.occurrences
+                ):
                     continue
-                pattern = self._build_term_pattern(entry)
-                if pattern is None:
-                    continue
-                for match in pattern.finditer(item.text):
-                    if any(
-                        token.item_id == item.id and match.start() < token.end and token.start < match.end()
-                        for token in encoded_batch.occurrences
-                    ):
-                        continue
-                    item_matches.append(
-                        _TermMatch(
-                            entry=entry,
-                            item_id=item.id,
-                            item_index=item_index,
-                            match_start=match.start(),
-                            match_end=match.end(),
-                            context_snippet=self._context_snippet(item.text, match.start(), match.end()),
-                            term_index=term_index,
-                        )
+                item_matches.append(
+                    _TermMatch(
+                        entry=entry,
+                        item_id=item.id,
+                        item_index=item_index,
+                        match_start=match.start(),
+                        match_end=match.end(),
+                        context_snippet=self._context_snippet(item.text, match.start(), match.end()),
+                        term_index=term_index,
                     )
-            matches.extend(self._select_non_overlapping_matches(item_matches))
-        if not matches:
+                )
+        return self._select_non_overlapping_matches(item_matches)
+
+    def _build_terms_and_traces(
+        self,
+        *,
+        matches: list[_TermMatch],
+        term_version: TermVersionSnapshot | None,
+        job_id: str,
+        batch_id: str,
+    ) -> tuple[tuple[TranslationTermEntry, ...], tuple[TranslationTermMatchTraceRecord, ...]]:
+        if not matches or term_version is None:
             return (), ()
 
         injected_matches = self._dedupe_injected_matches(matches)

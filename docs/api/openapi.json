@@ -8065,10 +8065,46 @@
           "summary": {
             "$ref": "#/components/schemas/DocumentQualitySummaryResponse"
           },
+          "table_semantics_actionable_findings_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Semantics Actionable Findings Count"
+          },
           "table_semantics_confirmation_required": {
             "default": false,
             "title": "Table Semantics Confirmation Required",
             "type": "boolean"
+          },
+          "table_semantics_findings_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Semantics Findings Count"
+          },
+          "table_semantics_readonly_findings_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Semantics Readonly Findings Count"
           }
         },
         "required": [
@@ -8457,6 +8493,11 @@
             "title": "Anchor Block Id",
             "type": "string"
           },
+          "detail_truncated": {
+            "default": false,
+            "title": "Detail Truncated",
+            "type": "boolean"
+          },
           "flags": {
             "items": {
               "$ref": "#/components/schemas/DocumentQualityTableFlagResponse"
@@ -8480,6 +8521,18 @@
             },
             "title": "Member Block Ids",
             "type": "array"
+          },
+          "omitted_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Omitted Findings Count",
+            "type": "integer"
+          },
+          "omitted_output_row_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Omitted Output Row Count",
+            "type": "integer"
           },
           "outputs": {
             "items": {
@@ -8738,6 +8791,12 @@
             ],
             "title": "Status"
           },
+          "table_semantics_actionable_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Table Semantics Actionable Findings Count",
+            "type": "integer"
+          },
           "table_semantics_confirmation_required": {
             "default": false,
             "title": "Table Semantics Confirmation Required",
@@ -8747,6 +8806,12 @@
             "default": 0,
             "minimum": 0.0,
             "title": "Table Semantics Findings Count",
+            "type": "integer"
+          },
+          "table_semantics_readonly_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Table Semantics Readonly Findings Count",
             "type": "integer"
           }
         },
@@ -9036,6 +9101,17 @@
             ],
             "title": "Availability",
             "type": "string"
+          },
+          "findings_next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Findings Next Cursor"
           },
           "items": {
             "items": {
@@ -9781,6 +9857,158 @@
         "title": "DocumentReviewBlockItemResponse",
         "type": "object"
       },
+      "DocumentReviewBlockLocateResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "available_source_pages": {
+            "items": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": "Available Source Pages",
+            "type": "array"
+          },
+          "block": {
+            "$ref": "#/components/schemas/DocumentReviewBlockItemResponse"
+          },
+          "content_snapshot": {
+            "$ref": "#/components/schemas/DocumentReviewContentSnapshotResponse"
+          },
+          "index_in_filtered": {
+            "minimum": 0.0,
+            "title": "Index In Filtered",
+            "type": "integer"
+          },
+          "job_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.:\\-]+$",
+            "title": "Job Id",
+            "type": "string"
+          },
+          "next_block_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:\\-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Block Id"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "page_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Cursor"
+          },
+          "prev_block_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:\\-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prev Block Id"
+          },
+          "problem_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "flagged",
+                    "blocker",
+                    "warning",
+                    "info"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem Counts"
+          },
+          "review_manifest_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Manifest Sha256"
+          },
+          "source": {
+            "$ref": "#/components/schemas/DocumentQualitySourceResponse"
+          },
+          "total": {
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "window_items": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentReviewBlockItemResponse"
+            },
+            "title": "Window Items",
+            "type": "array"
+          },
+          "window_start": {
+            "minimum": 0.0,
+            "title": "Window Start",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id",
+          "source",
+          "content_snapshot",
+          "block",
+          "index_in_filtered",
+          "total",
+          "window_start",
+          "page_cursor",
+          "next_cursor",
+          "prev_block_id",
+          "next_block_id",
+          "window_items"
+        ],
+        "title": "DocumentReviewBlockLocateResponse",
+        "type": "object"
+      },
       "DocumentReviewBlocksResponse": {
         "additionalProperties": false,
         "properties": {
@@ -9792,6 +10020,14 @@
             ],
             "title": "Availability",
             "type": "string"
+          },
+          "available_source_pages": {
+            "items": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": "Available Source Pages",
+            "type": "array"
           },
           "content_snapshot": {
             "$ref": "#/components/schemas/DocumentReviewContentSnapshotResponse"
@@ -9821,6 +10057,29 @@
             ],
             "title": "Next Cursor"
           },
+          "problem_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "flagged",
+                    "blocker",
+                    "warning",
+                    "info"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem Counts"
+          },
           "reason_code": {
             "anyOf": [
               {
@@ -9831,6 +10090,18 @@
               }
             ],
             "title": "Reason Code"
+          },
+          "review_manifest_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Manifest Sha256"
           },
           "source": {
             "$ref": "#/components/schemas/DocumentQualitySourceResponse"
@@ -30175,7 +30446,7 @@
     },
     "/api/v1/document-jobs/{job_id}/quality/tables": {
       "get": {
-        "description": "分页读取严格认证后、经过白名单投影的表格证据。",
+        "description": "分页读取严格认证后、经过白名单投影的表格证据；支持按可核定/问题码/单表过滤与网格折叠。",
         "operationId": "get_document_job_quality_tables_api_v1_document_jobs__job_id__quality_tables_get",
         "parameters": [
           {
@@ -30213,6 +30484,95 @@
                 }
               ],
               "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "actionable",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Actionable",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "finding_code",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Finding Code"
+            }
+          },
+          {
+            "in": "query",
+            "name": "table_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_cell_grid",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Cell Grid",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "findings_limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Findings Limit"
+            }
+          },
+          {
+            "in": "query",
+            "name": "findings_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Findings Cursor"
             }
           },
           {
@@ -31283,6 +31643,40 @@
             }
           },
           {
+            "in": "query",
+            "name": "table_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
             "in": "header",
             "name": "Authorization",
             "required": false,
@@ -31558,6 +31952,435 @@
           }
         },
         "summary": "List Document Job Review Blocks",
+        "tags": [
+          "document-jobs"
+        ]
+      }
+    },
+    "/api/v1/document-jobs/{job_id}/review/blocks/locate": {
+      "get": {
+        "description": "大文档复核直达定位：按 block_id/table_id/source_page_index/q 返回目标块及其分页窗口。",
+        "operationId": "locate_document_job_review_block_api_v1_document_jobs__job_id__review_blocks_locate_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "block_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Block Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "table_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source_page_index",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Page Index"
+            }
+          },
+          {
+            "in": "query",
+            "name": "block_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "image",
+                    "list",
+                    "formula"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Block Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "problem",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "flagged"
+              ],
+              "title": "Problem",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "blocker",
+                "warning",
+                "info"
+              ],
+              "title": "Severity",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentReviewBlockLocateResponse"
+                }
+              }
+            },
+            "description": "已授权的当前观察或本次复核提交结果。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "游标无效。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "需要有效用户 JWT。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "任务归属或角色不允许访问。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "任务或已声明质量实物不存在。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "来源、证据或复核状态冲突；请刷新后核对。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "服务内部错误，请凭 trace_id 联系管理员。",
+                  "error": {
+                    "code": "internal_error",
+                    "message": "服务内部错误，请凭 trace_id 联系管理员。",
+                    "request_id": "trace-example",
+                    "status_code": 500,
+                    "trace_id": "trace-example"
+                  },
+                  "error_code": "internal_error",
+                  "request_id": "trace-example",
+                  "trace_id": "trace-example"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误；复核可能已提交，请用 GET /review 与 /review/history 对账，勿自动重试批准。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "已知存储或预览服务不可用。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Locate Document Job Review Block",
         "tags": [
           "document-jobs"
         ]

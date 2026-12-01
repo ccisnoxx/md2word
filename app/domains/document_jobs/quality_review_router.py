@@ -35,6 +35,7 @@ from app.domains.document_jobs.views.quality_review import (
     DocumentReviewHistoryResponse,
     DocumentReviewUpdateResponse,
     DocumentReviewBlocksResponse,
+    DocumentReviewBlockLocateResponse,
     DocumentReviewBlockDetailResponse,
 )
 from app.services.auth.models import AuthenticatedUser
@@ -61,11 +62,28 @@ def get_document_job_quality_tables(
     job_id: str,
     limit: int = Query(default=50, ge=1, le=100),
     cursor: str | None = Query(default=None),
+    actionable: bool = Query(default=False),
+    finding_code: str | None = Query(default=None, max_length=120),
+    table_id: str | None = Query(default=None, max_length=160),
+    include_cell_grid: bool = Query(default=True),
+    findings_limit: int | None = Query(default=None, ge=1, le=200),
+    findings_cursor: str | None = Query(default=None, max_length=2048),
     runtime: AppRuntime = Depends(get_runtime),
     user: AuthenticatedUser = Depends(require_current_user),
 ) -> DocumentQualityTablesResponse:
-    """分页读取严格认证后、经过白名单投影的表格证据。"""
-    return runtime.document_job_use_cases.quality_review.get_document_quality_tables(job_id, user=user, limit=limit, cursor=cursor)
+    """分页读取严格认证后、经过白名单投影的表格证据；支持按可核定/问题码/单表过滤与网格折叠。"""
+    return runtime.document_job_use_cases.quality_review.get_document_quality_tables(
+        job_id,
+        user=user,
+        limit=limit,
+        cursor=cursor,
+        actionable=actionable,
+        finding_code=finding_code,
+        table_id=table_id,
+        include_cell_grid=include_cell_grid,
+        findings_limit=findings_limit,
+        findings_cursor=findings_cursor,
+    )
 
 
 @quality_review_router.get("/{job_id}/quality/pages", response_model=DocumentQualityPagesResponse,
@@ -150,16 +168,46 @@ def list_document_job_review_blocks(
     block_type: Literal["heading", "paragraph", "table", "image", "list", "formula"] | None = None,
     problem: Literal["all", "flagged"] = "all",
     severity: Literal["all", "blocker", "warning", "info"] = "all",
+    table_id: str | None = Query(default=None, max_length=160),
+    q: str | None = Query(default=None, max_length=120),
     runtime: AppRuntime = Depends(get_runtime),
     user: AuthenticatedUser = Depends(require_current_user),
     trace_id: str = Depends(get_trace_id),
 ) -> DocumentReviewBlocksResponse:
     """有限读取当前 IR 的内容导航；筛选不把页级候选当块级缺陷。"""
     result = runtime.document_job_use_cases.quality_review.list_document_review_blocks(job_id, user=user, limit=limit,
-        cursor=cursor, source_page_index=source_page_index, block_type=block_type, problem=problem, severity=severity)
+        cursor=cursor, source_page_index=source_page_index, block_type=block_type, problem=problem,
+        severity=severity, table_id=table_id, q=q)
     runtime.audit_service.record(actor=actor_from_user(user), action="document_job.review_blocks",
         target_type="document_job", target_id=job_id, trace_id=trace_id,
         details={"generation": result.source.generation, "item_count": len(result.items), "outcome": result.availability})
+    return result
+
+
+@quality_review_router.get("/{job_id}/review/blocks/locate", response_model=DocumentReviewBlockLocateResponse,
+                           responses=QUALITY_REVIEW_RESPONSES)
+def locate_document_job_review_block(
+    job_id: str,
+    block_id: str | None = Query(default=None, max_length=160),
+    table_id: str | None = Query(default=None, max_length=160),
+    source_page_index: int | None = Query(default=None, ge=0),
+    block_type: Literal["heading", "paragraph", "table", "image", "list", "formula"] | None = None,
+    problem: Literal["all", "flagged"] = "all",
+    severity: Literal["all", "blocker", "warning", "info"] = "all",
+    q: str | None = Query(default=None, max_length=120),
+    limit: int = Query(default=50, ge=1, le=100),
+    runtime: AppRuntime = Depends(get_runtime),
+    user: AuthenticatedUser = Depends(require_current_user),
+    trace_id: str = Depends(get_trace_id),
+) -> DocumentReviewBlockLocateResponse:
+    """大文档复核直达定位：按 block_id/table_id/source_page_index/q 返回目标块及其分页窗口。"""
+    result = runtime.document_job_use_cases.quality_review.locate_document_review_block(
+        job_id, user=user, block_id=block_id, table_id=table_id, source_page_index=source_page_index,
+        block_type=block_type, problem=problem, severity=severity, q=q, limit=limit,
+    )
+    runtime.audit_service.record(actor=actor_from_user(user), action="document_job.review_block_locate",
+        target_type="document_job", target_id=job_id, trace_id=trace_id,
+        details={"generation": result.source.generation, "item_count": len(result.window_items), "outcome": "succeeded"})
     return result
 
 
