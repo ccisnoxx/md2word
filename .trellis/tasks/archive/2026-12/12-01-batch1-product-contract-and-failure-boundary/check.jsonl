@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "校验 strict_single_column/v1 OOXML 零双栏不变量与历史单栏/双栏兼容。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "校验异常白名单失败关闭边界、checksum 篡改拒降级与错误消息脱敏。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "校验 file/sqlite/mysql 三后端代次计数原子性与历史 payload 兼容。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "校验定向回归范围、OpenAPI --check 与无越界修改。"}
+{"file": ".trellis/tasks/12-01-batch1-product-contract-and-failure-boundary/prd.md", "reason": "逐条核对 AC1~AC5 与范围内/外边界。"}
+{"file": ".trellis/tasks/12-01-batch1-product-contract-and-failure-boundary/design.md", "reason": "核对实现与设计契约、不变量及回滚点一致。"}
