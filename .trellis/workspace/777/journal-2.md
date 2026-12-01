@@ -201,3 +201,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 68: 第一批稳定化：产品契约与失败边界（P1-01~P1-04）
+
+**Date**: 2026-12-01
+**Task**: 第一批稳定化：产品契约与失败边界（P1-01~P1-04）
+**Branch**: `main`
+
+### Summary
+
+完成第一批四项 P1 稳定化改造并定向验收：新增 strict_single_column/v1 默认策略与 OOXML 零双栏硬校验；建立可恢复渲染异常白名单并让内部缺陷与图片校验和篡改失败关闭；新增单遍只读对象预检单跳批量降级与写期动态有界兜底；拆分失败重试与人工新代配额（零 DDL 迁移、三后端历史账本一致水化）；同步 OpenAPI、前端类型/文案、接口文档与后端 Spec。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `43af7e85` | (see git log) |
+
+### Status
+
+[OK] **Completed**
