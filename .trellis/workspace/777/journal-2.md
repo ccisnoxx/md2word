@@ -333,3 +333,42 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 完成第五批（P2-09 语料巡检扩建与固定组合回归矩阵）Trellis 规划并等待确认
+
+
+## Session 72: 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09）
+
+**Date**: 2026-12-02
+**Task**: 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09）
+**Branch**: `main`
+
+### Summary
+
+完成第五批（12-02-batch5-corpus-audit-and-regression-matrix）全部 Phase A-D 实施、验收、跨批次回归修复、本地提交与 Trellis 归档；严格遵循 AGENTS.md 不配置 GitHub Actions/CI（显式排除 P1-10）。
+
+### Main Changes
+
+- 新增 scripts/dev/docx_physical_audit.py，统一实现 9 项 DOCX 实物 XML 自动校验（ZIP/库可打开、XML 良构、书签唯一配对、图片关系完整、tblGrid 一致、无丢块、严格单栏无双栏与断栏、宽表横向节纵向恢复、缺失提示/转录一致）
+- 扩展 scripts/dev/formal_mineru_conversion.py 与 scripts/dev/run_corpus_audit.py，支持 legacy/v2/v2_premerged 多格式发现、离线五模式（direct+四翻译方向）与表格上下文模式巡检及向后兼容旧基线 Diff
+- 新增 tests/test_combination_regression_matrix.py 与 tests/test_fault_injection_regression_matrix.py，固化审计第 8 节输入结构、长度档（1/20/100/200 页）、五模式及全部 11 类故障注入跨层回归矩阵
+- 新增按需本地回归运行器 scripts/dev/run_regression_matrix.py（含 Git SHA 与未覆盖外部/人工验收声明），同步更新多品牌巡检文档与后端质量规范
+- 修复回归矩阵首次运行捕获的跨批次缺陷：收敛 mineru_execution.py::_invoke_download_result_zip 仅对显式声明 should_cancel 的客户端透传参数
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `efc30c9b` | (see git log) |
+| `f994d9b1` | (see git log) |
+
+### Testing
+
+- [OK] tests.test_docx_physical_audit、tests.test_datasheet_semantics_and_corpus_audit（15/15）、tests.test_combination_regression_matrix、tests.test_fault_injection_regression_matrix（12/12）与 tests.test_regression_matrix_runner（4/4）全部通过
+- [OK] scripts/dev/run_regression_matrix.py --profile quick 全项通过（4/4，含 17 组共 102 项第 1-5 批单测及 15 项 3 格式×5 模式合成语料严格巡检）且仓库卫生检查 0 违规
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 五批系统化稳定化治理已全部在本地 main 完成提交与归档；待按需执行仓外真实语料 --profile full 跑批、在线环境联调与 Word/WPS 逐页视觉签收后再推送
