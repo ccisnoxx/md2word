@@ -6,6 +6,16 @@
         <p class="page-kicker">任务详情</p>
         <el-tag v-if="job" size="small" effect="plain">{{ jobModeText[job.mode] || job.mode }}</el-tag>
         <el-tag v-if="job?.archived_at" size="small" type="info" effect="plain">已归档</el-tag>
+        <el-tag v-if="job?.deletion_state === 'delete_failed'" size="small" type="danger" effect="plain">删除失败（可重试）</el-tag>
+        <el-tag v-else-if="job?.deletion_state === 'deleting'" size="small" type="warning" effect="plain">删除中</el-tag>
+        <el-tag
+          v-if="job?.status === 'canceled' && job.cancellation_settlement"
+          size="small"
+          :type="job.cancellation_settlement.external_work_may_continue ? 'warning' : 'success'"
+          effect="plain"
+        >
+          {{ job.cancellation_settlement.external_work_may_continue ? "外部工作可能仍在继续（待对账）" : "取消已对账完成" }}
+        </el-tag>
       </div>
       <h1 class="section-title page-title detail-filename" :title="displayTitle">{{ displayTitle }}</h1>
       <div class="detail-meta-row">

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from fastapi import FastAPI
@@ -113,17 +113,36 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        recovery_task = asyncio.create_task(
-            asyncio.to_thread(
-                app.state.runtime.document_job_recovery_service.run_startup_recovery,
+        recovery_service = app.state.runtime.document_job_recovery_service
+        recovery_mode = app.state.runtime.settings.startup_recovery_mode
+        recovery_task: asyncio.Task[Any] | None = None
+
+        if recovery_mode == "disabled":
+            recovery_service.startup_recovery_tracker.mark_skipped(
+                "startup_recovery_disabled", mode="disabled"
+            )
+        elif recovery_mode == "blocking":
+            await asyncio.to_thread(
+                recovery_service.run_startup_recovery,
                 trace_id="startup",
             )
-        )
+        else:
+            async def _run_background_recovery() -> None:
+                await asyncio.to_thread(
+                    recovery_service.run_startup_recovery,
+                    trace_id="startup",
+                )
+
+            recovery_task = asyncio.create_task(_run_background_recovery())
+            app.state.startup_recovery_task = recovery_task
+
         try:
             yield
         finally:
-            if not recovery_task.done():
+            if recovery_task is not None and not recovery_task.done():
                 recovery_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await recovery_task
 
     app = FastAPI(title=app_runtime.settings.app_name, lifespan=lifespan)
     app.state.runtime = app_runtime

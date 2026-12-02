@@ -177,12 +177,7 @@ class OpsS3DeleteAdapterContractService:
                 "metadata_mutation_requires_provider_success": True,
                 "idempotency_key_required_for_real_adapter": True,
             },
-            blocking_reasons=[
-                "real_s3_delete_adapter_not_implemented",
-                "localstack_contract_not_executed_in_runtime",
-                "live_s3_delete_disabled_by_default",
-                "cleanup_scheduler_execute_deferred",
-            ],
+            blocking_reasons=self._build_blocking_reasons(),
             safety={
                 "read_only": True,
                 "provider_calls_executed": False,
@@ -197,6 +192,19 @@ class OpsS3DeleteAdapterContractService:
                 "secret_values_exposed": False,
             },
         )
+
+    def _build_blocking_reasons(self) -> list[str]:
+        """按当前运行时安全开关如实汇总 S3 物理删除的剩余门控阻断项。"""
+
+        reasons: list[str] = ["localstack_contract_not_executed_in_runtime"]
+        if self.settings.integration_s3_deletion_kill_switch:
+            reasons.append("integration_s3_deletion_kill_switch_active")
+        if not self.settings.integration_s3_deletion_enabled:
+            reasons.append("live_s3_delete_disabled_by_default")
+        elif self.settings.integration_s3_deletion_dry_run:
+            reasons.append("integration_s3_deletion_dry_run_only")
+        reasons.append("cleanup_scheduler_execute_deferred")
+        return reasons
 
     def _storage_config_summary(self) -> dict[str, str | bool]:
         """返回 S3 配置的非敏感摘要，不暴露 access key、secret 或 endpoint 凭据。"""

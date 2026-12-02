@@ -82,16 +82,40 @@ def build_document_job_response(
             "failure_retry_count": counters.failure_retry_count,
             "current_generation_retry_count": counters.current_generation_retry_count,
             "manual_generation_count": counters.manual_generation_count,
+            "deletion_state": job.effective_deletion_state,
+            "deletion_summary": _project_deletion_summary(job),
         },
         translation_mode=translation_mode_for_document_job_mode(job.mode),
         available_actions=available_actions,
     )
 
 
+def _project_deletion_summary(job: DocumentJobRecord) -> dict[str, Any] | None:
+    """将持久化 deletion_plan 投影为脱敏摘要，绝不泄露 object_key。"""
+
+    plan = job.deletion_plan
+    if plan is None:
+        return None
+    return {
+        "plan_id": plan.plan_id,
+        "attempt_count": plan.attempt_count,
+        "started_at": plan.started_at,
+        "updated_at": plan.updated_at,
+        "completed_at": plan.completed_at,
+        "last_error_code": plan.last_error_code,
+        "total_files": len(plan.items),
+        "pending_count": sum(1 for item in plan.items if item.delete_status in {"pending", "deleting"}),
+        "deleted_count": sum(1 for item in plan.items if item.delete_status in {"deleted", "already_missing"}),
+        "kept_count": sum(1 for item in plan.items if item.delete_status == "kept"),
+        "failed_count": sum(1 for item in plan.items if item.delete_status == "failed"),
+    }
+
+
 def build_document_job_delete_preview_response(plan: Any) -> DocumentJobDeletePreviewResponse:
     return DocumentJobDeletePreviewResponse(
         job_id=plan.job.id,
         action_mode="delete_preview",
+        deletion_state=plan.job.effective_deletion_state,
         confirmation_phrase=plan.confirmation_phrase,
         preview_hash=plan.preview_hash,
         totals=plan.totals,
@@ -108,6 +132,7 @@ def build_document_job_delete_execute_response(
     return DocumentJobDeleteExecuteResponse(
         job_id=plan.job.id,
         action_mode="delete_execute",
+        deletion_state=plan.job.effective_deletion_state,
         confirmation_phrase=plan.confirmation_phrase,
         preview_hash=plan.preview_hash,
         totals=plan.totals,

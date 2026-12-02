@@ -540,6 +540,7 @@ def build_test_runtime(
         document_job_translation_batch_repository=document_job_translation_batch_repository,
         file_upload_service=file_upload_service,
         translation_generation_summarizer=document_job_execution_service.translation_batches,
+        translation_batch_task_queue=document_translation_batch_task_queue,
     )
     document_job_incident_service = DocumentJobIncidentService(
         file_repository=document_file_repository,
@@ -560,6 +561,7 @@ def build_test_runtime(
         default_template_id_getter=template_read_service.get_default_template_id,
         ai_provider_config_service=ai_provider_config_service,
         mineru_config_service=mineru_config_service,
+        startup_recovery_tracker=document_job_recovery_service.startup_recovery_tracker,
     )
     term_rule_repository = FileTermRuleRepository(settings.term_rules_store_file)
     term_rule_service = TermRuleService(
@@ -3791,7 +3793,7 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertTrue(payload["parity_checks"]["fake_file_retention_contract_version_linked"])
         self.assertTrue(payload["parity_checks"]["fake_preserves_version_id"])
         self.assertTrue(payload["parity_checks"]["metadata_mutation_requires_provider_success"])
-        self.assertIn("real_s3_delete_adapter_not_implemented", payload["blocking_reasons"])
+        self.assertNotIn("real_s3_delete_adapter_not_implemented", payload["blocking_reasons"])
         self.assertIn("localstack_contract_not_executed_in_runtime", payload["blocking_reasons"])
         self.assertTrue(payload["safety"]["read_only"])
         self.assertFalse(payload["safety"]["provider_calls_executed"])
@@ -3817,12 +3819,12 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertFalse(s3_deletion["dry_run_only"])
         self.assertTrue(s3_deletion["configured"])
         self.assertFalse(s3_deletion["ready"])
-        self.assertIn("real_s3_delete_adapter_not_implemented", s3_deletion["blocking_reasons"])
+        self.assertNotIn("real_s3_delete_adapter_not_implemented", s3_deletion["blocking_reasons"])
         self.assertIn("localstack_contract_not_executed_in_runtime", s3_deletion["blocking_reasons"])
         self.assertEqual(s3_deletion["safe_config"]["s3_delete_adapter_contract_version"], "ops-s3-delete-adapter-v1")
         self.assertEqual(s3_deletion["safe_config"]["fake_file_retention_contract_version"], "s3-delete-fake-v1")
         self.assertTrue(s3_deletion["safe_config"]["localstack_fake_parity_contract"])
-        self.assertFalse(s3_deletion["safe_config"]["real_s3_delete_adapter_implemented"])
+        self.assertTrue(s3_deletion["safe_config"]["real_s3_delete_adapter_implemented"])
 
     def test_ops_integration_capabilities_are_admin_only_and_disabled_by_default(self):
         """验证 integration control plane 默认全部阻断、Admin-only 且无副作用。"""
@@ -3868,7 +3870,8 @@ class FastAPIJobsBackendTests(TestCase):
             "real_provider_cancellation_adapter_not_implemented",
             capabilities["provider_cancellation"]["blocking_reasons"],
         )
-        self.assertIn("real_s3_delete_adapter_not_implemented", capabilities["s3_deletion"]["blocking_reasons"])
+        self.assertIn("integration_s3_deletion_disabled", capabilities["s3_deletion"]["blocking_reasons"])
+        self.assertTrue(capabilities["s3_deletion"]["safe_config"]["real_s3_delete_adapter_implemented"])
         self.assertIn(
             "cleanup_scheduler_execute_loop_not_implemented",
             capabilities["cleanup_scheduler_execute"]["blocking_reasons"],

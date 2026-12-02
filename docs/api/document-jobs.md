@@ -280,7 +280,7 @@ direct：uploaded → parsing → parsed → ir_converting
 ### `GET /api/v1/document-jobs/{job_id}`
 
 - 用途：读取任务详情。
-- 响应：`DocumentJobResponse`，包括状态、阶段、进度、中间产物 file id、失败诊断字段、`retry_count`（全仓单调递增总代次号）、只读分账计数 `failure_retry_count`（累计技术失败重试次数）/`current_generation_retry_count`（当前人工代次内技术失败重试次数）/`manual_generation_count`（人工新代次数）、`source_job_id`、删除元数据 `deleted_at` / `deleted_by` / `delete_reason`、request snapshot 和 `available_actions`。
+- 响应：`DocumentJobResponse`，包括状态、阶段、进度、中间产物 file id、失败诊断字段、`retry_count`（全仓单调递增总代次号）、只读分账计数 `failure_retry_count`（累计技术失败重试次数）/`current_generation_retry_count`（当前人工代次内技术失败重试次数）/`manual_generation_count`（人工新代次数）、`source_job_id`、取消对账 `cancellation_settlement`、删除元数据 `deleted_at` / `deleted_by` / `delete_reason` / `deletion_state` / `deletion_summary`（不含 `object_key`）、request snapshot 和 `available_actions`。
 - 已删除任务仍可通过详情读取 metadata、事件和审计证据，但所有任务动作都会被禁用；默认列表不会返回已删除任务。
 - `available_actions` 是服务端对当前用户和任务状态的操作可用性判断，键包括原有七项以及 additive 的 `publish`。每个 action 返回：
 
@@ -441,7 +441,12 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 
 ### `POST /api/v1/document-jobs/{job_id}/cancel`
 
-- 用途：取消可取消任务。
+- 用途：取消可取消任务并向队列与翻译批次主动传播取消。
+- 行为：
+  - CAS 置 `status=canceled` / `stage=canceled` 后，自动软撤回队列任务（`terminate=False`）并取消本代尚未启动的 `pending`/`queued` 翻译批次。
+  - 若无在途外部工作，立即落盘 `cancellation_settlement.state="settled"`（`external_work_may_continue=false`）并写 `job_cancellation_settled` 事件；
+  - 若存在在途 MinerU 解析（MinerU 公开接口不支持远端取消，不伪造上游 cancel）或 `running` 翻译批次，落盘 `cancellation_settlement.state="pending_settlement"`（`external_work_may_continue=true`）并写 `job_cancel_external_work_may_continue` 告警事件；后续 MinerU 轮询、流式下载分块、超长单单元分片翻译或迟到回调到达时将协作中止/忽略结果并自动收敛至 `settled`。
+  - 超期未收敛（`CANCELLATION_SETTLEMENT_ALERT_AFTER_SECONDS`，默认 600s）会在 `GET /api/v1/health/ops-alerts` 中暴露 `canceled_job_external_work_unsettled` 告警。
 - 成功动作写入 `document_job.cancel` audit event。
 
 ### `POST /api/v1/document-jobs/bulk-cancel`
@@ -478,15 +483,16 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 - 行为：只读，不修改任务、文件、事件或审计。
 - 限制：仅 `admin` 可调用，且仅 `succeeded` / `failed` / `canceled` 终态任务允许删除；`pending` / `queued` / `running` 返回 `409 conflict`。Operator 返回 `403 role_forbidden`，前端应隐藏任务级删除入口。
 - 响应：
+  - `deletion_state`：任务删除状态机当前态（`active` / `delete_requested` / `deleting` / `delete_failed` / `deleted`）。
   - `confirmation_phrase`：兼容旧前端的确认短语，例如 `DELETE docjob_xxx`；当前 admin UI 不再要求输入该短语。
   - `preview_hash`：执行删除时必须提交，任务或文件状态变化后会失效。
-  - `totals`：文件总数、将删除数、保留数、已删除数、跳过数等。
-  - `files`：逐文件决策；可安全删除的本地文件返回 `action=delete`，被其他任务引用、已删除、pending upload、缺少 object key 或暂不支持的存储返回 `action=keep`。
+  - `totals`：文件总数、将删除数、保留数、已删除数、跳过数、失败数等。
+  - `files`：覆盖同 `tenant_id + company_id` 下全部 16 类 `DocumentFileType` 的历史关联文件（含多代旧 IR、降级 IR、图片、质检报告、翻译批次结果、预览历史、AI 日志/调试包及终态内部 `pending_upload` 候选），按 `keep_category` 前置区分 `publication_protected` / `shared_resource` / `already_deleted` 等保留项；响应不包含 `object_key` 或本地绝对路径。
   - `safety`：预览阶段 `physical_delete_executed=false`、`metadata_mutated=false`、`audit_events_written=false`。
 
 ### `POST /api/v1/document-jobs/{job_id}/delete`
 
-- 用途：Admin-only 执行任务删除；这是显式删除端点，不复用 `DELETE /api/v1/document-jobs/{job_id}` 的归档语义。
+- 用途：Admin-only 按可恢复状态机执行任务删除；这是显式删除端点，不复用 `DELETE /api/v1/document-jobs/{job_id}` 的归档语义。
 - 前端约束：operator 不展示该入口；admin 必须先完成 preview 并在确认弹窗中确认删除，执行请求必须携带最新 `preview_hash`。`reason` 和 `confirmation` 仅为兼容旧客户端保留。
 - 请求体：
 
@@ -497,13 +503,19 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 | `preview_hash` | 是 | 必须等于最新预览返回的 `preview_hash`。 |
 
 - 行为：
-  - 将任务标记为 `deleted_at` / `deleted_by` / `delete_reason`，默认列表隐藏该任务。
-  - 保留任务 metadata、事件和 audit evidence；详情接口仍可读取。
-  - 清理只属于该任务且可安全删除的 `local_file` / `local_object` 文件，并把成功项 metadata 标记为 `deleted`。
-  - 被其他任务引用的 source PDF 会保留。
-  - 第一版不执行真实 S3 删除；S3 文件会保留并在响应中暴露 fake/safety contract。
-- 成功动作写入 `document_job.delete` audit event，并写入 `job_deleted` 任务事件。
-- 删除后的任务不能再下载、重试、clone、取消、归档、取消归档或再次删除；这些接口返回 `409 conflict`。
+  - 状态机先原子进入 `deletion_state="deleting"`（此时 `deleted_at=null`，但立即对默认列表及下载/重试/克隆/归档/发布/新代隔离），再以 50 文件分块执行全历史关联产物物理删除（不受手工 retention 50 条批限拦截）。
+  - **部分失败可恢复**：若任一文件物理删除或 S3 二次 `HeadObject` 缺席核验失败，任务落盘 `deletion_state="delete_failed"`（保持 `deleted_at=null`）、写 `job_delete_failed` 事件并返回 HTTP `200` 及逐文件脱敏 `error_code` 与 `totals.failed`；Admin 排查后可继续复用原 `delete-preview` → `delete` 断点续删并自动接管同 `claim_id` 或超租约悬挂 `deletion_claim`。
+  - **全部收敛终态**：所有 `action=delete` 项均收敛为 `deleted`/`already_missing` 后，才置 `deletion_state="deleted"` 并写入 `deleted_at` / `deleted_by` / `delete_reason` 及 `job_deleted` 事件。
+  - **S3 真实物理删除门控**：默认保持 `INTEGRATION_S3_DELETION_ENABLED=false`、`INTEGRATION_S3_DELETION_DRY_RUN=true`、`INTEGRATION_S3_DELETION_KILL_SWITCH=false` 安全关闭；仅在显式开启真实模式时执行幂等 `HeadObject → DeleteObject(VersionId) → HeadObject` 缺失核验并留存脱敏 `s3_delete_receipt`。
+  - 受发布保护（`publication_protected`）或被其他任务共享（`shared_resource`）的文件始终保留；任务 metadata、事件和 audit evidence 始终保留。
+- 每次执行写入 `document_job.delete` audit event（含 `deletion_state` 摘要）。
+- 进入 `deleting`/`delete_failed`/`deleted` 的任务不能再下载、重试、clone、取消、归档、取消归档或发布；已收敛 `deleted` 后再次删除返回 `409 conflict`。
+
+### 孤儿产物对账与启动恢复就绪态（运维接口）
+
+- `POST /api/v1/files/orphans/scan`（Admin-only）：只读扫描 6 类孤儿产物（`storage_object_without_metadata`、`metadata_without_storage_object`、`stale_pending_upload`、`stale_deletion_claim`、`non_authoritative_obsolete`、`stale_multipart_uploads`），受 `ORPHAN_RECONCILIATION_GRACE_SECONDS`（默认 3600s）宽限期保护并返回确定性 `preview_hash`。
+- `POST /api/v1/files/orphans/reconcile`（Admin-only）：双阶段受控对账，默认 `dry_run=true`；真实执行（`dry_run=false`）须核对 `preview_hash`、`reason` 与确认短语 `RECONCILE ORPHAN ARTIFACTS` 并写 `file_orphan.reconcile` 审计；`non_authoritative_obsolete` 默认仅上报，仅在 `categories` 中显式指定且满足终态/非保护/非共享红线时才清理。CLI 入口：`scripts/ops/reconcile_orphan_artifacts.py`。
+- `GET /api/v1/health/ready` 与 `GET /api/v1/health/ops-alerts`：透出 `startup_recovery_mode` / `startup_recovery_status` / `startup_recovery_ready` / `startup_recovery_gate_ready` 与 `startup_recovery` 脱敏摘要；`degraded`/`failed` 在告警接口可见；当 `STARTUP_RECOVERY_GATE_READY=true` 时，未就绪或失败会进入 `readiness_blockers` / `p0_document_jobs_blockers` 并在 `p0_document_jobs_required=true` 下阻断 `POST /document-jobs`（503）。`GET /api/v1/health/live` 恒返回 200。
 
 ### 批量请求校验
 

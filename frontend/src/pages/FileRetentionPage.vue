@@ -85,8 +85,57 @@
           :closable="false"
           show-icon
         >
-          标记 expired 仍是 metadata-only。物理删除和 manual cleanup run 都必须先预览、选择精确文件、填写 reason 并输入确认短语；scheduler dry-run 只生成只读计划和 lock/history 证据。所有这些操作都不会调用 provider，也不会执行 S3 delete。
+          标记 expired 仍是 metadata-only。物理删除和 manual cleanup run 都必须先预览、选择精确文件、填写 reason 并输入确认短语；S3 真实物理删除受服务端三层门控（ENABLED / DRY_RUN / KILL_SWITCH）保护，默认关闭并仅在二次核验确认缺失后才标记 deleted。
             </el-alert>
+
+        <el-card shadow="never" class="orphan-reconcile-card">
+          <template #header>
+            <div class="orphan-card-header">
+              <div>
+                <strong>孤儿与非权威产物扫描（P2-10）</strong>
+                <span class="orphan-card-subtitle">只读识别 6 类存储/元数据孤儿；non_authoritative_obsolete 默认仅上报不自动清理。</span>
+              </div>
+              <div class="heading-actions">
+                <el-button size="small" :loading="orphanScanning" @click="runOrphanScan">只读扫描孤儿产物</el-button>
+                <el-button
+                  size="small"
+                  type="warning"
+                  plain
+                  :disabled="!orphanScanReport"
+                  :loading="orphanReconciling"
+                  @click="runOrphanReconcileDryRun"
+                >
+                  预演对账（dry-run）
+                </el-button>
+              </div>
+            </div>
+          </template>
+          <div v-if="orphanScanReport" class="orphan-summary">
+            <el-descriptions :column="3" border size="small">
+              <el-descriptions-item label="宽限期">{{ orphanScanReport.grace_seconds }} 秒</el-descriptions-item>
+              <el-descriptions-item label="候选总数">{{ orphanScanReport.candidates.length }}</el-descriptions-item>
+              <el-descriptions-item label="preview_hash">
+                <span class="mono">{{ orphanScanReport.preview_hash.slice(0, 16) }}</span>
+              </el-descriptions-item>
+              <el-descriptions-item
+                v-for="(count, category) in orphanScanReport.counts_by_category"
+                :key="category"
+                :label="category"
+              >
+                {{ count }}
+              </el-descriptions-item>
+            </el-descriptions>
+            <el-alert
+              v-if="orphanReconcileReport"
+              class="orphan-reconcile-result"
+              type="info"
+              :closable="false"
+              show-icon
+              :title="`预演对账完成（dry_run=${orphanReconcileReport.dry_run}）：候选 ${orphanReconcileReport.totals.candidates ?? 0}，拟对账 ${orphanReconcileReport.totals.would_reconcile ?? 0}，跳过 ${orphanReconcileReport.totals.skipped ?? 0}`"
+            />
+          </div>
+          <el-empty v-else description="点击“只读扫描孤儿产物”查看当前宽限期外的孤儿与历史非权威产物统计。" :image-size="48" />
+        </el-card>
 
         <RetentionCandidatesPanel
           v-bind="{
@@ -153,8 +202,10 @@ import { useRetentionCleanup } from "@/features/file-retention/useRetentionClean
 import { useRetentionHistory } from "@/features/file-retention/useRetentionHistory";
 import { useRetentionLibrary } from "@/features/file-retention/useRetentionLibrary";
 import { useRetentionPolicy } from "@/features/file-retention/useRetentionPolicy";
+import { filesApi } from "@/api/files";
+import type { FileOrphanReconcileResponse, FileOrphanScanResponse } from "@/api/types";
 import { formatBytes } from "@/utils/format";
-import { type ApiClientError } from "@/utils/errors";
+import { normalizeApiError, type ApiClientError } from "@/utils/errors";
 
 type FileManagementTab = "library" | "capacity" | "cleanup";
 
@@ -196,6 +247,42 @@ const {
   totalDeleteValue, cleanupTotalValue, loadPlan,
 } = cleanup;
 const activeFileManagementTab = ref<FileManagementTab>(readFileManagementTab(route.query.tab));
+const orphanScanning = ref(false);
+const orphanReconciling = ref(false);
+const orphanScanReport = ref<FileOrphanScanResponse | null>(null);
+const orphanReconcileReport = ref<FileOrphanReconcileResponse | null>(null);
+
+async function runOrphanScan(): Promise<void> {
+  orphanScanning.value = true;
+  error.value = null;
+  try {
+    orphanScanReport.value = await filesApi.scanOrphanArtifacts({});
+    orphanReconcileReport.value = null;
+  } catch (caught) {
+    error.value = normalizeApiError(caught);
+  } finally {
+    orphanScanning.value = false;
+  }
+}
+
+async function runOrphanReconcileDryRun(): Promise<void> {
+  if (!orphanScanReport.value) {
+    return;
+  }
+  orphanReconciling.value = true;
+  error.value = null;
+  try {
+    orphanReconcileReport.value = await filesApi.reconcileOrphanArtifacts({
+      dry_run: true,
+      grace_seconds: orphanScanReport.value.grace_seconds,
+      include_s3: orphanScanReport.value.include_s3,
+    });
+  } catch (caught) {
+    error.value = normalizeApiError(caught);
+  } finally {
+    orphanReconciling.value = false;
+  }
+}
 const fileWorkspaceTabs = computed<Array<{ key: FileManagementTab; label: string; value: string; helper: string }>>(() => [
   {
     key: "library",

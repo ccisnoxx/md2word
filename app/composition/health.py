@@ -41,6 +41,7 @@ def build_observability_services(
             default_template_id_getter=pipeline.template_read_service.get_default_template_id,
             ai_provider_config_service=pipeline.ai_provider_config_service,
             mineru_config_service=pipeline.mineru_config_service,
+            startup_recovery_tracker=pipeline.document_job_recovery_service.startup_recovery_tracker,
         ),
         alert_delivery_provider=SlackWebhookAlertDeliveryProvider(),
         secret_resolver=EnvironmentSecretResolver(),

@@ -72,7 +72,7 @@ class DocumentJobQualityReview:
         fields = {"tenant_id", "company_id", "created_by", "source_file_id", "retry_count", "document_ir_file_id",
             "result_file_id", "prepared_result", "status", "stage", "quality_status", "quality_summary",
             "review_status", "delivery_status", "current_review_record_id", "current_review_binding", "review_sequence",
-            "deleted_at", "archived_at", "template_version_id", "mode", "document_language"}
+            "deleted_at", "deletion_state", "archived_at", "template_version_id", "mode", "document_language"}
         if preview:
             fields.update({"word_preview_state", "request_snapshot"})
         return digest(job.model_dump(mode="json", include=fields))

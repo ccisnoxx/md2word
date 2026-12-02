@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import secrets
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from app.clients.mineru_client import MinerUClient, MinerUError
+from app.clients.mineru_client import MinerUClient, MinerUDownloadCanceledError, MinerUError
 from app.core.config import Settings
 from app.domains.document_jobs.execution_support import DocumentJobLifecycle, require_uploaded_file
 from app.domains.document_jobs.models import DocumentJobCallbackMessage, DocumentJobMinerUUpload, DocumentJobRecord
@@ -254,6 +255,16 @@ class MinerUExecution:
                     updated_at=utc_now(),
                 )
             self._record_callback_ignored_event(job, stored_message, trace_id=trace_id)
+            if job.status == "canceled":
+                settled = self.lifecycle.settle_cancellation_if_ready(
+                    job.id,
+                    generation=job.retry_count,
+                    completed_source="mineru_parse",
+                    reason="mineru_callback_ignored_after_cancel",
+                    trace_id=trace_id,
+                )
+                if settled is not None:
+                    job = settled
             return job, stored_message, created, False
 
         self.lifecycle.record_event(
@@ -310,6 +321,16 @@ class MinerUExecution:
                 updated_at=utc_now(),
             )
             self._record_callback_ignored_event(job, ignored, trace_id=trace_id)
+            if job.status == "canceled":
+                settled = self.lifecycle.settle_cancellation_if_ready(
+                    job.id,
+                    generation=job.retry_count,
+                    completed_source="mineru_parse",
+                    reason="mineru_callback_ignored_after_cancel",
+                    trace_id=trace_id,
+                )
+                if settled is not None:
+                    job = settled
             return job
         if job.retry_count != running_message.job_retry_count:
             ignored = self.callback_message_store.mark_callback_message_ignored(
@@ -548,7 +569,22 @@ class MinerUExecution:
             )
             return updated or self.job_repository.get_document_job(job.id) or latest
         raw_zip_path = temp_dir / "mineru_raw_result.zip"
-        client.download_result_zip(full_zip_url, raw_zip_path)
+        try:
+            self._invoke_download_result_zip(
+                client,
+                full_zip_url,
+                raw_zip_path,
+                should_cancel=lambda: self._is_parse_attempt_canceled(latest),
+            )
+        except MinerUDownloadCanceledError:
+            settled = self.lifecycle.settle_cancellation_if_ready(
+                latest.id,
+                generation=latest.retry_count,
+                completed_source="mineru_parse",
+                reason="mineru_download_aborted",
+                trace_id=trace_id,
+            )
+            return settled or self.job_repository.get_document_job(latest.id) or latest
         if raw_zip_path.stat().st_size > self.settings.mineru_result_max_bytes:
             raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.settings.mineru_result_max_bytes} bytes")
         latest, can_continue = self._refresh_mineru_parse_attempt(job, trace_id=trace_id)
@@ -639,6 +675,16 @@ class MinerUExecution:
             return job, False
         if (latest.retry_count != job.retry_count or latest.status != "running" or latest.stage != "parsing"
                 or latest.mineru_batch_id != job.mineru_batch_id or latest.mineru_data_id != job.mineru_data_id):
+            if latest.status == "canceled" and latest.retry_count == job.retry_count:
+                settled = self.lifecycle.settle_cancellation_if_ready(
+                    latest.id,
+                    generation=latest.retry_count,
+                    completed_source="mineru_parse",
+                    reason="mineru_poll_observed_canceled",
+                    trace_id=trace_id,
+                )
+                if settled is not None:
+                    latest = settled
             return latest, False
         if latest.timeout_at is None:
             # 旧新代可能已提交批次却未保存期限；只能沿本代稳定起点补齐，不能从每轮 now 续期。
@@ -682,6 +728,38 @@ class MinerUExecution:
 
         alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
         return "".join(secrets.choice(alphabet) for _ in range(length))
+
+    def _is_parse_attempt_canceled(self, job: DocumentJobRecord) -> bool:
+        """供流式下载分块间检查当前任务是否已取消或失效。"""
+        latest = self.job_repository.get_document_job(job.id)
+        return (
+            latest is None
+            or latest.status == "canceled"
+            or latest.is_deleting_or_deleted
+            or latest.retry_count != job.retry_count
+        )
+
+    @staticmethod
+    def _invoke_download_result_zip(
+        client: Any,
+        full_zip_url: str,
+        raw_zip_path: Path,
+        *,
+        should_cancel: Callable[[], bool],
+    ) -> None:
+        """仅当客户端支持 should_cancel 参数时透传，保持兼容既有测试桩。"""
+        download_fn = client.download_result_zip
+        try:
+            params = inspect.signature(download_fn).parameters
+            supports_cancel = "should_cancel" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_cancel = False
+        if supports_cancel:
+            download_fn(full_zip_url, raw_zip_path, should_cancel=should_cancel)
+        else:
+            download_fn(full_zip_url, raw_zip_path)
 
     def build_mineru_client(self) -> MinerUClient:
         config = self.mineru_config_resolver()

@@ -26,7 +26,10 @@ from app.domains.document_jobs.translation_execution.integrity_binding import Tr
 from app.domains.document_jobs.translation_execution.planning import TranslationPlanner
 from app.domains.resources.models import utc_now
 from app.domains.translation.audit import TranslationCallAuditRecorder
-from app.domains.translation.document_ir_translator import DocumentIRTranslationError
+from app.domains.translation.document_ir_translator import (
+    DocumentIRTranslationError,
+    TranslationCanceledError,
+)
 from app.domains.translation.integrity import TranslationIntegrityError
 from app.domains.translation.models import TranslationProviderResult
 from app.domains.translation.protected_tokens import encode as encode_protected_tokens
@@ -147,6 +150,15 @@ class TranslationBatchRunner:
                     max_chars=profile_max_chars,
                 )
             )
+            def _is_batch_job_canceled() -> bool:
+                latest_job = self.deps.job_repository.get_document_job(job.id)
+                return (
+                    latest_job is None
+                    or latest_job.status == "canceled"
+                    or latest_job.is_deleting_or_deleted
+                    or latest_job.retry_count != claimed.generation
+                )
+
             if use_chunked_path:
                 binding = self.binder.binding(job, claimed, source_file, translation_profile, term_version)
                 chunk_path_used = True
@@ -172,6 +184,7 @@ class TranslationBatchRunner:
                     call_recorder=recorder,
                     binding=binding,
                     normalize_provider_error=True,
+                    should_cancel=_is_batch_job_canceled,
                 )
                 result = outcome.result
                 validated = outcome.validated
@@ -229,6 +242,17 @@ class TranslationBatchRunner:
                     audit_completed = True
             current = self.deps.job_repository.get_document_job(job.id)
             if current is None or current.retry_count != claimed.generation or current.status != "running" or current.stage != "translating":
+                if current is not None and current.status == "canceled" and current.retry_count == claimed.generation:
+                    canceled_batch = self.generation.cancel_batch(claimed, trace_id=trace_id)
+                    self.deps.lifecycle.settle_cancellation_if_ready(
+                        current.id,
+                        generation=claimed.generation,
+                        completed_source="translation_batch",
+                        reason="translation_in_flight_batch_finished_after_cancel",
+                        trace_id=trace_id,
+                        translation_batch_repository=self.deps.translation_batch_repository,
+                    )
+                    return canceled_batch
                 return self.deps.translation_batch_repository.get_translation_batch(claimed.id)
             current_summary = self.generation.summarize(current)
             if current_summary is not None and current_summary.outcome in {
@@ -319,6 +343,17 @@ class TranslationBatchRunner:
             )
             self.generation.finalize(job.id, generation=succeeded.generation, trace_id=trace_id)
             return succeeded
+        except TranslationCanceledError:
+            canceled_batch = self.generation.cancel_batch(claimed, trace_id=trace_id)
+            self.deps.lifecycle.settle_cancellation_if_ready(
+                job.id,
+                generation=claimed.generation,
+                completed_source="translation_batch",
+                reason="translation_chunk_aborted",
+                trace_id=trace_id,
+                translation_batch_repository=self.deps.translation_batch_repository,
+            )
+            return canceled_batch
         except TranslationBatchTreeInvalidError:
             # 权威 source/config 与持久化批次树不一致时，不能把它伪装成 Provider 失败。
             current = self.deps.job_repository.get_document_job(claimed.job_id)

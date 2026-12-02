@@ -170,8 +170,8 @@ def build_document_pipeline(
     )
     document_job_task_queue = _build_document_job_task_queue(settings, document_job_execution_service)
     # 批次队列依赖已构造的执行服务，执行服务又持有翻译协作者，因此在两者都就绪后回填。
-    document_job_execution_service.translation_batches.set_translation_batch_task_queue(
-        _build_document_translation_batch_task_queue(settings, document_job_execution_service))
+    translation_batch_task_queue = _build_document_translation_batch_task_queue(settings, document_job_execution_service)
+    document_job_execution_service.translation_batches.set_translation_batch_task_queue(translation_batch_task_queue)
     document_job_recovery_service = DocumentJobRecoveryService(
         settings,
         adapters.document_job_repository,
@@ -193,6 +193,7 @@ def build_document_pipeline(
         word_preview_service=word_preview_service,
         audit_service=audit_service,
         translation_generation_summarizer=document_job_execution_service.translation_batches,
+        translation_batch_task_queue=translation_batch_task_queue,
     )
     return DocumentPipeline(
         document_ir_service=document_ir_service,

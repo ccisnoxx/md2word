@@ -99,6 +99,12 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
   - `TRANSLATION_TABLE_CONTEXT_MODE`（默认 `"best_effort"`，可选 `"off"` / `"strict"`）：表格翻译上下文三态总开关；未显式覆盖时兼容旧 `TRANSLATION_TABLE_CONTEXT_ENABLED`（`false -> "off"`，`true -> "best_effort"`），统一通过 `Settings.effective_translation_table_context_mode` 解析。
   - `TRANSLATION_TABLE_CONTEXT_MAX_TABLE_CHARS`（默认 `64_000`，范围 `1024..2_000_000`）：单张表格完整上下文字符预算上限，`best_effort` 下超限逐表回退。
   - `REVIEW_MANIFEST_CACHE_SIZE`（默认 `16`，范围 `0..128`）：进程内 `ReviewManifestCache` 有界 LRU 槽位数；设为 `0` 即刻关闭缓存退回逐次构建。
+- **第四批删除、孤儿对账、取消对账与启动恢复配置**（`app/core/config.py`）：
+  - `INTEGRATION_S3_DELETION_ENABLED`（默认 `false`）、`INTEGRATION_S3_DELETION_DRY_RUN`（默认 `true`）、`INTEGRATION_S3_DELETION_KILL_SWITCH`（默认 `false`）：S3 物理删除与 Multipart 中止三层安全门控，默认安全关闭，仅 `ENABLED=true && DRY_RUN=false && !KILL_SWITCH` 时进入真实删除模式。
+  - `FILE_DELETION_CLAIM_LEASE_SECONDS`（默认 `300`，范围 `10..86400`）与 `DOCUMENT_JOB_DELETION_LEASE_SECONDS`（默认 `300`，范围 `10..86400`）：单文件与任务级删除状态机租约超时阈值，超期允许 Admin 续删或孤儿对账接管。
+  - `ORPHAN_RECONCILIATION_GRACE_SECONDS`（默认 `3600`，范围 `0..31536000`）：孤儿扫描与对账默认宽限期，防误删正在写入的临时产物。
+  - `CANCELLATION_SETTLEMENT_ALERT_AFTER_SECONDS`（默认 `600`，范围 `10..86400`）：取消任务停留在 `pending_settlement` 超期触发 `/health/ops-alerts` 告警阈值。
+  - `STARTUP_RECOVERY_MODE`（默认 `"background"`，可选 `"background" | "blocking" | "disabled"`）与 `STARTUP_RECOVERY_GATE_READY`（默认 `false`）：控制 API 启动恢复执行方式及是否把未完成/失败纳入 `/health/ready` 与新建任务阻断门禁；`/health/live` 恒返回 200。
 
 ## API 初始化和 Worker 装配
 
@@ -116,6 +122,7 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
 - API 依次准备存储目录和 schema、装配服务、导入配置内部用户、执行验收记录、翻译术语、术语规则、翻译 Profile 和模板的现有 bootstrap。保持后端适用条件和现有默认指针规则。
 - Worker 子进程首次执行文档或翻译批次任务时构造 Runtime，成功后以当前 PID 复用。MinerU 和 AI Provider 的有效配置仍在实际调用时解析。file/SQLite 路径每次读取最新模板清单，MySQL 继续使用模板目录仓储和资源版本。
 - Worker 主进程仅在轮询模式执行 `worker_ready` 恢复，使用独立装配得到的运行时调用 `run_startup_recovery(trace_id="worker_startup", polling_only=True)`。该业务恢复可以写事件并续投，子进程任务也可正常写入业务状态。
+- API `lifespan` 按 `STARTUP_RECOVERY_MODE`（`background`/`blocking`/`disabled`）驱动 `DocumentJobRecoveryService.run_startup_recovery` 并统一经线程安全 `StartupRecoveryStateTracker` 暴露至 `/health/ready`（`startup_recovery_status` / `startup_recovery_ready` / `startup_recovery`）与 `/health/ops-alerts`；顶层异常在 tracker 记为脱敏 `failed`，绝不丢弃后台任务异常。测试：`tests/test_startup_recovery_readiness.py`、`tests/test_worker_template_bootstrap.py`。
 
 ### 4. 失败处理
 

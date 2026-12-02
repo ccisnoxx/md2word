@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, JsonValue, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, JsonValue, ValidationInfo, field_validator, model_validator
 
 from app.domains.document_jobs.models import (
     DocumentJobDeliveryStatus,
@@ -66,6 +66,50 @@ class DocumentJobFailureDiagnosticResponse(BaseModel):
         default=None, description="content_blocks 时空白页可能未计入，总页数只能当下限。")
 
 
+class DocumentJobDeletionSummaryResponse(BaseModel):
+    """脱敏任务删除状态机进度摘要，不暴露 object_key 或本地路径。"""
+
+    plan_id: str
+    attempt_count: int = 0
+    started_at: datetime | None = None
+    updated_at: datetime | None = None
+    completed_at: datetime | None = None
+    last_error_code: str | None = None
+    total_files: int = 0
+    pending_count: int = 0
+    deleted_count: int = 0
+    kept_count: int = 0
+    failed_count: int = 0
+
+
+class DocumentJobCancellationPropagationActionResponse(BaseModel):
+    """取消任务时各传播目标的执行摘要。"""
+
+    target_type: Literal["job_queue", "translation_batch", "mineru_provider", "translation_provider"]
+    target_id: str | None = None
+    outcome: Literal[
+        "revoked",
+        "canceled",
+        "cooperative_abort_scheduled",
+        "unsupported_by_provider",
+        "not_applicable",
+        "failed",
+    ]
+    detail: str = ""
+
+
+class DocumentJobCancellationSettlementResponse(BaseModel):
+    """任务取消对账视图：诚实标明外部在途解析/翻译是否可能仍在继续。"""
+
+    state: Literal["settled", "pending_settlement"] = "settled"
+    external_work_may_continue: bool = False
+    requested_at: datetime
+    settled_at: datetime | None = None
+    settlement_reason: str | None = None
+    pending_external_sources: list[Literal["mineru_parse", "translation_batch"]] = Field(default_factory=list)
+    propagation_actions: list[DocumentJobCancellationPropagationActionResponse] = Field(default_factory=list)
+
+
 class DocumentJobResponse(BaseModel):
     id: str
     tenant_id: str
@@ -109,11 +153,30 @@ class DocumentJobResponse(BaseModel):
     started_at: datetime | None = None
     completed_at: datetime | None = None
     canceled_at: datetime | None = None
+    cancellation_settlement: DocumentJobCancellationSettlementResponse | None = Field(
+        default=None, json_schema_extra={"readOnly": True}, description="任务取消传播与外部在途工作对账状态。",
+    )
     archived_at: datetime | None = None
     archived_by: str | None = None
     deleted_at: datetime | None = None
     deleted_by: str | None = None
     delete_reason: str | None = None
+    deletion_state: Literal["active", "delete_requested", "deleting", "delete_failed", "deleted"] = Field(
+        default="active", json_schema_extra={"readOnly": True}, description="任务删除状态机当前态。",
+    )
+    deletion_summary: DocumentJobDeletionSummaryResponse | None = Field(
+        default=None, json_schema_extra={"readOnly": True}, description="任务删除状态机脱敏进度摘要，不含 object_key。",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_deletion_state(cls, value: Any) -> Any:
+        """兼容历史或未显式传入 deletion_state 的任务字典，避免 None 触发字面量校验失败。"""
+        if isinstance(value, dict) and value.get("deletion_state") is None:
+            normalized = dict(value)
+            normalized["deletion_state"] = "deleted" if normalized.get("deleted_at") is not None else "active"
+            return normalized
+        return value
     quality_status: DocumentJobQualityStatus = Field(
         default="pending", json_schema_extra={"readOnly": True}, description="当前任务的系统质量结论。"
     )

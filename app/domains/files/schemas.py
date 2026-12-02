@@ -167,17 +167,30 @@ class FileRetentionDeleteExecuteRequest(BaseModel):
 
 
 class FileRetentionS3DeleteContractResponse(BaseModel):
-    """返回 S3 fake deletion safety contract，不代表真实删除授权。"""
+    """返回 S3 删除安全合同或真实删除回执摘要。"""
 
-    contract_version: Literal["s3-delete-fake-v1"]
-    adapter_mode: Literal["fake"]
+    contract_version: Literal["s3-delete-fake-v1", "s3-delete-v1"]
+    adapter_mode: Literal["fake", "dry_run", "real"]
     bucket: str
     object_key: str
     version_id: str | None = None
     target_exact: bool
     missing_target_fields: list[str] = Field(default_factory=list)
-    expected_outcome: Literal["fake_skipped"]
+    expected_outcome: Literal[
+        "fake_skipped",
+        "dry_run_verified",
+        "dry_run_missing",
+        "deleted",
+        "already_missing",
+        "skipped_kill_switch",
+        "failed",
+    ]
     safety: dict[str, bool] = Field(default_factory=dict)
+    delete_marker: bool | None = None
+    provider_request_id: str | None = None
+    verified_absent: bool | None = None
+    error_code: str | None = None
+    retryable: bool | None = None
 
 
 class FileRetentionDeleteItemResponse(BaseModel):
@@ -195,11 +208,15 @@ class FileRetentionDeleteItemResponse(BaseModel):
         "deletable",
         "deleted",
         "already_missing",
+        "dry_run_verified",
+        "dry_run_missing",
         "skipped_not_found",
         "skipped_not_expired_status",
         "skipped_not_expired_time",
         "skipped_already_deleted",
+        "skipped_pending_upload",
         "skipped_unsupported_storage",
+        "skipped_s3_kill_switch",
         "skipped_missing_object_key",
         "skipped_publication_protected",
         "skipped_deletion_reserved",
@@ -609,3 +626,99 @@ class FileQuotaPolicyOpsSummaryResponse(BaseModel):
     audit_replay_limit: int
     audit_replay_truncated: bool
     safety: FileQuotaPolicyOpsSafetyResponse
+
+
+FileOrphanCategoryLiteral = Literal[
+    "storage_object_without_metadata",
+    "metadata_without_storage_object",
+    "stale_pending_upload",
+    "stale_deletion_claim",
+    "non_authoritative_obsolete",
+    "stale_multipart_uploads",
+]
+
+
+class FileOrphanScanRequest(BaseModel):
+    """Admin-only 只读孤儿产物扫描请求。"""
+
+    categories: list[FileOrphanCategoryLiteral] | None = None
+    grace_seconds: int | None = Field(default=None, ge=0, le=31_536_000)
+    limit_per_category: int = Field(default=200, ge=1, le=1000)
+    include_s3: bool = False
+
+
+class FileOrphanCandidateResponse(BaseModel):
+    """单条孤儿/非权威产物候选项（不含本地绝对文件系统路径）。"""
+
+    category: FileOrphanCategoryLiteral
+    candidate_id: str
+    storage_provider: str
+    file_id: str | None = None
+    job_id: str | None = None
+    file_type: str | None = None
+    status: str | None = None
+    object_key_fingerprint: str | None = None
+    size_bytes: int | None = None
+    observed_at: datetime | None = None
+    age_seconds: int
+    actionable_by_default: bool = True
+    reason: str
+
+
+class FileOrphanScanResponse(BaseModel):
+    """返回只读孤儿扫描报告与确定性 preview_hash。"""
+
+    generated_at: datetime
+    grace_seconds: int
+    include_s3: bool
+    categories: list[FileOrphanCategoryLiteral] = Field(default_factory=list)
+    limit_per_category: int
+    preview_hash: str
+    confirmation_phrase: str
+    counts_by_category: dict[str, int] = Field(default_factory=dict)
+    truncated_categories: list[FileOrphanCategoryLiteral] = Field(default_factory=list)
+    candidates: list[FileOrphanCandidateResponse] = Field(default_factory=list)
+    safety: dict[str, bool] = Field(default_factory=dict)
+
+
+class FileOrphanReconcileRequest(BaseModel):
+    """Admin-only 孤儿对账请求；默认 dry_run=True，执行需 preview_hash + reason + 确认短语。"""
+
+    dry_run: bool = True
+    categories: list[FileOrphanCategoryLiteral] | None = None
+    grace_seconds: int | None = Field(default=None, ge=0, le=31_536_000)
+    limit_per_category: int = Field(default=200, ge=1, le=1000)
+    max_items: int = Field(default=50, ge=1, le=500)
+    include_s3: bool = False
+    preview_hash: str | None = None
+    reason: str | None = None
+    confirmation: str | None = None
+
+
+class FileOrphanReconcileItemResponse(BaseModel):
+    """单条孤儿对账执行或预演明细。"""
+
+    category: FileOrphanCategoryLiteral
+    candidate_id: str
+    file_id: str | None = None
+    storage_provider: str
+    outcome: str
+    reason: str
+    deleted: bool = False
+    metadata_updated: bool = False
+    error_code: str | None = None
+
+
+class FileOrphanReconcileResponse(BaseModel):
+    """返回孤儿对账 dry-run 或 execute 汇总报告。"""
+
+    generated_at: datetime
+    dry_run: bool
+    grace_seconds: int
+    include_s3: bool
+    categories: list[FileOrphanCategoryLiteral] = Field(default_factory=list)
+    preview_hash: str
+    confirmation_phrase: str
+    totals: dict[str, int] = Field(default_factory=dict)
+    items: list[FileOrphanReconcileItemResponse] = Field(default_factory=list)
+    safety: dict[str, bool] = Field(default_factory=dict)

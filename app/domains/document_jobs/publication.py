@@ -142,7 +142,7 @@ def commit_publication(job: Any, submission: PublicationSubmission, *, prior: li
         raise PublicationConflict("publication_source_changed")
     if digest(job.model_dump(mode="json")) != submission.expected_job_sha256:
         raise PublicationConflict("publication_source_changed")
-    if (job.status != "succeeded" or job.stage != "completed" or job.deleted_at is not None
+    if (job.status != "succeeded" or job.stage != "completed" or job.is_deleting_or_deleted
             or job.archived_at is not None or job.delivery_status == "published" or job.current_publication_id is not None):
         raise PublicationConflict("publication_state_conflict")
     quality = effective_quality_status(job)

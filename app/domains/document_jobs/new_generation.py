@@ -352,7 +352,7 @@ def new_generation_eligibility_reason(
 ) -> str | None:
     if job.delivery_status == "published" or job.current_publication_id is not None:
         return "publication_immutable"
-    if job.status != "succeeded" or job.archived_at is not None or job.deleted_at is not None:
+    if job.status != "succeeded" or job.archived_at is not None or job.is_deleting_or_deleted:
         return "new_generation_state_invalid"
     counters = derive_generation_counters(job, generation_payload=generation_payload)
     if counters.manual_generation_count >= max_manual_generations:

@@ -3,7 +3,7 @@ from __future__ import annotations
 # app/clients/mineru_client.py: 封装 MinerU 外部集成协议，包括上传和结果 zip 下载。
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,10 @@ from app.clients.mineru_result_url import validate_mineru_result_url
 
 class MinerUError(RuntimeError):
     pass
+
+
+class MinerUDownloadCanceledError(MinerUError):
+    """任务在流式下载 MinerU 结果包期间被取消，已协作中止并清理临时文件。"""
 
 
 DEFAULT_MAX_RESULT_BYTES = 256 * 1024 * 1024
@@ -141,11 +145,21 @@ class MinerUClient:
         self.logger.info("MinerU upload_files_batch submitted batch_id=%s files=%s", batch_id, len(file_urls))
         return str(batch_id), [str(url) for url in file_urls]
 
-    def download_result_zip(self, result_url: str, output_path: Path) -> Path:
-        """下载 MinerU 结果 zip 到本地路径。
+    def download_result_zip(
+        self,
+        result_url: str,
+        output_path: Path,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> Path:
+        """下载 MinerU 结果 zip 到本地路径；支持分块间协作取消并即时清理临时文件。
 
         这里把远端 HTTP 获取职责放在 provider 层；stage 只负责决定何时下载、下载到哪里以及何时登记 artifact。
         """
+
+        if should_cancel is not None and should_cancel():
+            output_path.unlink(missing_ok=True)
+            raise MinerUDownloadCanceledError("文档任务已取消，未启动 MinerU 结果包下载。")
 
         try:
             validate_mineru_result_url(result_url, self.result_host_allowlist)
@@ -164,9 +178,13 @@ class MinerUClient:
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 downloaded_bytes = 0
                 exceeded = False
+                canceled = False
                 chunk_size = min(1024 * 1024, self.max_result_bytes + 1)
                 with output_path.open("wb") as handle:
                     for chunk in response.iter_content(chunk_size=chunk_size):
+                        if should_cancel is not None and should_cancel():
+                            canceled = True
+                            break
                         if not chunk:
                             continue
                         if downloaded_bytes + len(chunk) > self.max_result_bytes:
@@ -174,9 +192,15 @@ class MinerUClient:
                             break
                         handle.write(chunk)
                         downloaded_bytes += len(chunk)
+                if canceled:
+                    output_path.unlink(missing_ok=True)
+                    raise MinerUDownloadCanceledError("文档任务已取消，已中止 MinerU 结果包流式下载并清理临时文件。")
                 if exceeded:
                     output_path.unlink(missing_ok=True)
                     raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.max_result_bytes} bytes")
+        except MinerUDownloadCanceledError:
+            output_path.unlink(missing_ok=True)
+            raise
         except requests.RequestException as exc:
             if exc.response is not None:
                 exc.response.close()

@@ -185,6 +185,18 @@ class Settings(BaseSettings):
     translation_table_context_max_table_chars: int = Field(default=64_000, ge=1024, le=2_000_000)
     # 进程内大文档复核不可变 ReviewManifest 有界 LRU 缓存容量；设为 0 时立即旁路缓存。
     review_manifest_cache_size: int = Field(default=16, ge=0, le=128)
+    # 单文件删除预留（deletion_claim）租约时长（秒），超期后允许接管续删以恢复中断删除。
+    file_deletion_claim_lease_seconds: int = Field(default=300, ge=10, le=86_400)
+    # 任务级 deleting 状态租约时长（秒），超期后允许管理员经原接口接管续删。
+    document_job_deletion_lease_seconds: int = Field(default=300, ge=10, le=86_400)
+    # 孤儿产物扫描与对账最小宽限期（秒），避免误伤正在上传或执行中的活跃对象。
+    orphan_reconciliation_grace_seconds: int = Field(default=3600, ge=0, le=2_592_000)
+    # 已取消任务外部工作未对账完成（pending_settlement）的告警阈值（秒）。
+    cancellation_settlement_alert_after_seconds: int = Field(default=600, ge=30, le=86_400)
+    # API 进程启动恢复执行模式：background（默认后台追踪）、blocking（监听前同步完成）、disabled（禁用）。
+    startup_recovery_mode: Literal["background", "blocking", "disabled"] = "background"
+    # 是否将启动恢复未就绪纳入 /health/ready 阻断项（默认关闭保兼容，生产可按需开启）。
+    startup_recovery_gate_ready: bool = False
     # 物理上不可安全拆分的单个超限受保护翻译单元策略：默认原样保留并记录非阻断警告，strict 则失败关闭。
     translation_oversized_item_policy: Literal["split_or_preserve", "strict"] = "split_or_preserve"
     # 单个超长翻译单元允许内部拆分的最大分片数硬上限。

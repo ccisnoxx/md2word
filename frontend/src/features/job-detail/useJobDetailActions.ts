@@ -292,7 +292,11 @@ export function useJobDetailActions(
     try {
       const response = await documentJobsApi.cancel(target.id);
       job.value = response.job;
-      ElMessage.success("任务已取消。");
+      if (response.cancellation_settlement?.external_work_may_continue) {
+        ElMessage.warning("任务已取消；外部解析或在途翻译可能仍在继续，系统将在检查点或回调到达时自动完成对账。");
+      } else {
+        ElMessage.success("任务已取消并完成对账。");
+      }
       await loadAll();
     } catch (caught) {
       error.value = normalizeApiError(caught);
@@ -375,18 +379,28 @@ export function useJobDetailActions(
       const preview = await documentJobsApi.previewDelete(target.id);
       const deleteCount = preview.totals.delete || 0;
       const keepCount = preview.totals.keep || 0;
+      const isRetryDelete = target.deletion_state === "delete_failed" || preview.deletion_state === "delete_failed";
       await ElMessageBox.confirm(
-        `删除任务会隐藏该任务并清理可安全删除的关联文件。将删除 ${deleteCount} 个文件，保留 ${keepCount} 个文件；任务元数据（metadata）、事件和审计记录（audit）会保留。`,
-        "删除任务",
+        isRetryDelete
+          ? `该任务处于删除失败待重试状态。本次将继续删除剩余 ${deleteCount} 个文件，保留 ${keepCount} 个文件；任务元数据、事件和审计记录会保留。`
+          : `删除任务会隐藏该任务并清理可安全删除的全历史关联文件。将删除 ${deleteCount} 个文件，保留 ${keepCount} 个文件；任务元数据（metadata）、事件和审计记录（audit）会保留。`,
+        isRetryDelete ? "重试删除任务" : "删除任务",
         {
-          confirmButtonText: "确认删除",
+          confirmButtonText: isRetryDelete ? "确认重试删除" : "确认删除",
           cancelButtonText: "返回",
           type: "warning",
         },
       );
-      await documentJobsApi.delete(target.id, {
+      const executed = await documentJobsApi.delete(target.id, {
         preview_hash: preview.preview_hash,
       });
+      if (executed.deletion_state === "delete_failed" || (executed.totals.failed || 0) > 0) {
+        job.value = executed.job;
+        ElMessage.warning(
+          `部分文件物理删除失败（失败 ${executed.totals.failed || 0} 项），任务已进入 delete_failed 隔离态，排查后可点击“重试删除”继续清理。`,
+        );
+        return;
+      }
       ElMessage.success("任务已删除。");
       await router.push({ name: "jobs" });
     } catch (caught) {

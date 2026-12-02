@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import tempfile
 from botocore.exceptions import ClientError
@@ -21,6 +22,12 @@ from app.core.errors import ApplicationError
 from app.domains.files.result_registration import is_result_candidate, is_preview_candidate
 from app.domains.files.models import DocumentFileRecord, DocumentFileStorageProvider, DocumentFileType, WORD_PREVIEW_FILE_TYPES
 from app.domains.files.repository import DocumentFileRepositoryProtocol
+from app.domains.files.s3_deletion import (
+    S3_DELETE_REAL_CONTRACT_VERSION,
+    S3DeleteMode,
+    S3DeleteReceipt,
+    S3ObjectDeleter,
+)
 from app.domains.files.validation import validate_pdf_metadata, validate_pdf_upload
 from app.domains.resources.models import utc_now
 
@@ -28,6 +35,7 @@ RETENTION_DELETE_BATCH_LIMIT = 50
 RETENTION_DELETE_CONFIRMATION_PHRASE = "DELETE EXPIRED FILES"
 RETENTION_DELETE_SUPPORTED_LOCAL_PROVIDERS = {"local_file", "local_object"}
 S3_DELETE_FAKE_CONTRACT_VERSION = "s3-delete-fake-v1"
+logger = logging.getLogger(__name__)
 
 
 class GeneratedArtifactWriteError(RuntimeError):
@@ -36,22 +44,35 @@ class GeneratedArtifactWriteError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class FileRetentionS3DeleteContract:
-    """描述 S3 删除 fake adapter 的精确目标和安全边界，不代表真实删除授权。"""
+    """描述 S3 删除适配器的精确目标、安全边界及可选真实回执摘要。"""
 
-    contract_version: str
-    adapter_mode: Literal["fake"]
+    contract_version: Literal["s3-delete-fake-v1", "s3-delete-v1"]
+    adapter_mode: Literal["fake", "dry_run", "real"]
     bucket: str
     object_key: str
     version_id: str | None
     target_exact: bool
     missing_target_fields: list[str]
-    expected_outcome: Literal["fake_skipped"]
+    expected_outcome: Literal[
+        "fake_skipped",
+        "dry_run_verified",
+        "dry_run_missing",
+        "deleted",
+        "already_missing",
+        "skipped_kill_switch",
+        "failed",
+    ]
     safety: dict[str, bool]
+    delete_marker: bool | None = None
+    provider_request_id: str | None = None
+    verified_absent: bool | None = None
+    error_code: str | None = None
+    retryable: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换为 API 响应和 cleanup hash 可复用的稳定字典。"""
 
-        return {
+        payload: dict[str, Any] = {
             "contract_version": self.contract_version,
             "adapter_mode": self.adapter_mode,
             "bucket": self.bucket,
@@ -62,6 +83,17 @@ class FileRetentionS3DeleteContract:
             "expected_outcome": self.expected_outcome,
             "safety": self.safety,
         }
+        if self.delete_marker is not None:
+            payload["delete_marker"] = self.delete_marker
+        if self.provider_request_id is not None:
+            payload["provider_request_id"] = self.provider_request_id
+        if self.verified_absent is not None:
+            payload["verified_absent"] = self.verified_absent
+        if self.error_code is not None:
+            payload["error_code"] = self.error_code
+        if self.retryable is not None:
+            payload["retryable"] = self.retryable
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +124,9 @@ class FileRetentionDeleteItem:
     deleted: bool = False
     metadata_updated: bool = False
     s3_delete_contract: FileRetentionS3DeleteContract | None = None
+    claim_id: str | None = None
+    error_code: str | None = None
+    s3_receipt: S3DeleteReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换为 API schema 可直接校验的 dict。"""
@@ -137,6 +172,12 @@ class FileUploadService:
         self.settings = settings
         self.repository = repository
         self.retention_days_resolver = retention_days_resolver or (lambda _file_type: settings.oss_file_retention_days)
+        self.s3_deleter = S3ObjectDeleter(settings, lambda: self._s3_client())
+
+    def s3_deletion_mode(self) -> S3DeleteMode:
+        """返回当前运行时 S3 物理删除安全模式（kill_switch/disabled/dry_run/real）。"""
+
+        return self.s3_deleter.evaluate_mode()
 
     def create_upload_authorization(
         self,
@@ -386,13 +427,28 @@ class FileUploadService:
         file_ids: list[str],
         *,
         now: datetime | None = None,
+        claim_ids_by_file_id: dict[str, str] | None = None,
+        allow_pending_upload_file_ids: set[str] | None = None,
+        allow_reclaim: bool = True,
+        enforce_batch_limit: bool = False,
     ) -> FileRetentionDeleteReport:
-        """执行任务删除需要清理的 document_file，并把成功项 metadata 标记为 deleted。"""
+        """执行任务删除需要清理的 document_file（支持分块、S3 真实删除与悬挂预留接管）。"""
 
         generated_at = self._normalize_datetime(now or utc_now())
-        requested_file_ids = self._validate_retention_delete_file_ids(file_ids)
+        requested_file_ids = self._validate_retention_delete_file_ids(
+            file_ids,
+            enforce_batch_limit=enforce_batch_limit,
+        )
+        claim_map = claim_ids_by_file_id or {}
+        pending_set = allow_pending_upload_file_ids or set()
         items = [
-            self._execute_document_job_delete_item(file_id, now=generated_at)
+            self._execute_document_job_delete_item(
+                file_id,
+                now=generated_at,
+                expected_claim_id=claim_map.get(file_id),
+                allow_pending_upload=file_id in pending_set,
+                allow_reclaim=allow_reclaim,
+            )
             for file_id in requested_file_ids
         ]
         return self._build_retention_delete_report(
@@ -464,25 +520,74 @@ class FileUploadService:
             created_at=now,
             updated_at=now,
         )
+        written_object = False
+        written_etag: str | None = None
         try:
             if preview:
                 # 插入失败时尚无对象；对象或确认失败时保留 metadata 与独立 key 供恢复/清理。
                 self.repository.create_document_file(record)
             if source_path is not None:
-                etag = self._write_object_from_path(record, source_path, checksum=checksum_sha256)
+                written_etag = self._write_object_from_path(record, source_path, checksum=checksum_sha256)
             else:
                 assert content is not None
-                etag = self._write_object(record, content)
+                written_etag = self._write_object(record, content)
+            written_object = True
             if preview:
-                return self.repository.update_document_file(record.id, status="uploaded", etag=etag, updated_at=utc_now())
-            stored = record.model_copy(update={"etag": etag, "updated_at": utc_now()})
+                return self.repository.update_document_file(record.id, status="uploaded", etag=written_etag, updated_at=utc_now())
+            stored = record.model_copy(update={"etag": written_etag, "updated_at": utc_now()})
             self.repository.create_document_file(stored)
         except Exception:
+            if written_object and not preview:
+                self._best_effort_cleanup_unregistered_object(record, expected_etag=written_etag)
             if object_version is None:
                 raise
             # 存储/仓储异常可能含对象路径；本版审核证据失败不能进入公开错误或 traceback。
             raise GeneratedArtifactWriteError("审核证据文件保存失败，请重试或联系管理员。") from None
         return stored
+
+    def _best_effort_cleanup_unregistered_object(
+        self,
+        record: DocumentFileRecord,
+        *,
+        expected_etag: str | None = None,
+    ) -> str:
+        """元数据入库失败时立即尝试回收本次新写的唯一物理对象，避免留下无主孤儿。"""
+
+        rollback_outcome = "skipped"
+        try:
+            if record.storage_provider in RETENTION_DELETE_SUPPORTED_LOCAL_PROVIDERS:
+                target_path = self.resolve_file_object_path(record)
+                target_path.unlink(missing_ok=True)
+                rollback_outcome = "deleted"
+            elif record.storage_provider == "s3":
+                if self.s3_deletion_mode() == "real":
+                    receipt = self.s3_deleter.delete_object(
+                        bucket=record.bucket,
+                        object_key=record.object_key,
+                        expected_etag=expected_etag,
+                        dry_run=False,
+                    )
+                    rollback_outcome = receipt.outcome
+                else:
+                    rollback_outcome = f"deferred_s3_{self.s3_deletion_mode()}"
+        except Exception as cleanup_exc:
+            rollback_outcome = f"cleanup_error:{type(cleanup_exc).__name__}"
+        logger.warning(
+            "产物元数据登记失败，已触发新写物理对象回滚 file_id=%s job_id=%s file_type=%s storage_provider=%s rollback_outcome=%s",
+            record.id,
+            record.job_id or "",
+            record.file_type,
+            record.storage_provider,
+            rollback_outcome,
+        )
+        return rollback_outcome
+
+    def local_storage_roots(self) -> dict[DocumentFileStorageProvider, Path]:
+        """返回两类本地存储根目录（用于孤儿对象扫描，不泄露到公开接口）。"""
+        return {
+            "local_object": self.settings.jobs_artifact_object_store_dir.resolve(),
+            "local_file": (self.settings.data_path / "document_file_objects").resolve(),
+        }
 
     def register_result_candidate(
         self, *, tenant_id: str, company_id: str, job_id: str, created_by: str,
@@ -511,12 +616,17 @@ class FileUploadService:
         # 对象写入后的描述只进入 receipt，落选候选保持 pending，不能被扫描晋升。
         return pending.model_copy(update={"status": "uploaded", "etag": etag})
 
-    def _validate_retention_delete_file_ids(self, file_ids: list[str]) -> list[str]:
-        """校验物理删除批量 file_id，避免空值、重复和过大批次。"""
+    def _validate_retention_delete_file_ids(
+        self,
+        file_ids: list[str],
+        *,
+        enforce_batch_limit: bool = True,
+    ) -> list[str]:
+        """校验物理删除批量 file_id，避免空值、重复和手工批超限。"""
 
         if not file_ids:
             raise ApplicationError("invalid_request", "file_ids 不能为空。")
-        if len(file_ids) > RETENTION_DELETE_BATCH_LIMIT:
+        if enforce_batch_limit and len(file_ids) > RETENTION_DELETE_BATCH_LIMIT:
             raise ApplicationError(
                 "invalid_request",
                 f"单次最多允许处理 {RETENTION_DELETE_BATCH_LIMIT} 个文件。",
@@ -578,7 +688,7 @@ class FileUploadService:
                 reason=reason,
                 status_after=record.status,
             )
-        return self._delete_retention_local_object(record, now=now)
+        return self._delete_retention_object(record, now=now)
 
     def _preview_document_job_delete_item(self, file_id: str, *, now: datetime) -> FileRetentionDeleteItem:
         """构建任务删除流程的单文件清理预览，不要求 retention 过期。"""
@@ -597,7 +707,7 @@ class FileUploadService:
                 outcome="skipped_not_found",
                 reason="文件 metadata 不存在。",
             )
-        outcome, reason = self._document_job_delete_eligibility(record)
+        outcome, reason = self._document_job_delete_eligibility(record, now=now)
         if outcome != "deletable":
             return self._build_retention_delete_item(
                 record,
@@ -612,7 +722,15 @@ class FileUploadService:
             status_after=record.status,
         )
 
-    def _execute_document_job_delete_item(self, file_id: str, *, now: datetime) -> FileRetentionDeleteItem:
+    def _execute_document_job_delete_item(
+        self,
+        file_id: str,
+        *,
+        now: datetime,
+        expected_claim_id: str | None = None,
+        allow_pending_upload: bool = False,
+        allow_reclaim: bool = True,
+    ) -> FileRetentionDeleteItem:
         """执行任务删除流程的单文件清理；底层删除逻辑与 retention 删除共用。"""
 
         record = self.repository.get_document_file(file_id)
@@ -629,7 +747,13 @@ class FileUploadService:
                 outcome="skipped_not_found",
                 reason="文件 metadata 不存在。",
             )
-        outcome, reason = self._document_job_delete_eligibility(record)
+        outcome, reason = self._document_job_delete_eligibility(
+            record,
+            now=now,
+            expected_claim_id=expected_claim_id,
+            allow_pending_upload=allow_pending_upload,
+            allow_reclaim=allow_reclaim,
+        )
         if outcome != "deletable":
             return self._build_retention_delete_item(
                 record,
@@ -637,34 +761,83 @@ class FileUploadService:
                 reason=reason,
                 status_after=record.status,
             )
-        return self._delete_retention_local_object(record, now=now)
+        return self._delete_retention_object(
+            record,
+            now=now,
+            expected_claim_id=expected_claim_id,
+            allow_reclaim=allow_reclaim,
+            allow_pending_upload=allow_pending_upload,
+        )
 
-    def _document_job_delete_eligibility(self, record: DocumentFileRecord) -> tuple[str, str]:
+    def _is_deletion_claim_reclaimable(
+        self,
+        record: DocumentFileRecord,
+        *,
+        now: datetime,
+        expected_claim_id: str | None = None,
+    ) -> bool:
+        """判断已有 deletion_claim 是否属于本次同 ID 重试或已超租约可接管。"""
+
+        if record.deletion_claim is None:
+            return True
+        if expected_claim_id is not None and record.deletion_claim == expected_claim_id:
+            return True
+        updated = self._normalize_datetime(record.updated_at)
+        now_utc = self._normalize_datetime(now)
+        return (now_utc - updated).total_seconds() >= self.settings.file_deletion_claim_lease_seconds
+
+    def _check_storage_delete_eligibility(self, record: DocumentFileRecord) -> tuple[str, str] | None:
+        """统一校验本地与 S3 存储的删除前置条件与三层安全开关。"""
+
+        if record.storage_provider in RETENTION_DELETE_SUPPORTED_LOCAL_PROVIDERS:
+            if not record.object_key.strip():
+                return "skipped_missing_object_key", "文件缺少 object_key，不能物理删除。"
+            return None
+        if record.storage_provider == "s3":
+            mode = self.s3_deletion_mode()
+            if mode == "kill_switch":
+                return "skipped_s3_kill_switch", "S3 删除熔断开关（kill_switch）已启用，已跳过物理删除。"
+            if mode == "disabled":
+                return "skipped_unsupported_storage", f"暂不支持物理删除 storage_provider={record.storage_provider}。"
+            if not record.bucket.strip() or not record.object_key.strip():
+                return "skipped_missing_object_key", "S3 文件缺少 bucket 或 object_key，不能物理删除。"
+            return None
+        return "skipped_unsupported_storage", f"暂不支持物理删除 storage_provider={record.storage_provider}。"
+
+    def _document_job_delete_eligibility(
+        self,
+        record: DocumentFileRecord,
+        *,
+        now: datetime | None = None,
+        expected_claim_id: str | None = None,
+        allow_pending_upload: bool = False,
+        allow_reclaim: bool = False,
+    ) -> tuple[str, str]:
         """判断任务删除流程是否可直接清理该文件，不要求 retention 过期。"""
 
         if self.is_publication_retained(record):
             return "skipped_publication_protected", "文件已被发布记录永久引用。"
         # deleted 只能由与预留匹配的收尾写入，故已删除记录即便仍带预留也属已完成删除；
-        # 预留检查只拦截“已预留但未收尾”的中间态。
+        # 预留检查只拦截“已预留但未收尾且不可接管”的中间态。
         if record.status == "deleted":
             return "skipped_already_deleted", "文件 metadata 已是 deleted。"
         if record.deletion_claim is not None:
-            return "skipped_deletion_reserved", "文件已预留删除，需核对原删除结果。"
-        if record.status == "pending_upload":
+            if not (allow_reclaim and self._is_deletion_claim_reclaimable(
+                record, now=now or utc_now(), expected_claim_id=expected_claim_id
+            )):
+                return "skipped_deletion_reserved", "文件已预留删除，需核对原删除结果。"
+        if record.status == "pending_upload" and not allow_pending_upload:
             return "skipped_pending_upload", "文件仍处于 pending_upload，未执行物理删除。"
-        if record.storage_provider not in RETENTION_DELETE_SUPPORTED_LOCAL_PROVIDERS:
-            return "skipped_unsupported_storage", f"暂不支持物理删除 storage_provider={record.storage_provider}。"
-        if not record.object_key.strip():
-            return "skipped_missing_object_key", "文件缺少 object_key，不能物理删除。"
+        storage_issue = self._check_storage_delete_eligibility(record)
+        if storage_issue is not None:
+            return storage_issue
         return "deletable", "eligible_document_job_file"
 
     def _retention_delete_eligibility(self, record: DocumentFileRecord, *, now: datetime) -> tuple[str, str]:
-        """判断文件是否满足第一版物理删除条件。"""
+        """判断文件是否满足保留期物理删除条件。"""
 
         if self.is_publication_retained(record):
             return "skipped_publication_protected", "文件已被发布记录永久引用。"
-        # deleted 只能由与预留匹配的收尾写入，故已删除记录即便仍带预留也属已完成删除；
-        # 预留检查只拦截“已预留但未收尾”的中间态。
         if record.status == "deleted":
             return "skipped_already_deleted", "文件 metadata 已是 deleted。"
         if record.deletion_claim is not None:
@@ -676,20 +849,196 @@ class FileUploadService:
         expires_at = self._normalize_datetime(record.expires_at)
         if expires_at > now:
             return "skipped_not_expired_time", "文件尚未超过 expires_at。"
-        if record.storage_provider not in RETENTION_DELETE_SUPPORTED_LOCAL_PROVIDERS:
-            return "skipped_unsupported_storage", f"暂不支持物理删除 storage_provider={record.storage_provider}。"
-        if not record.object_key.strip():
-            return "skipped_missing_object_key", "文件缺少 object_key，不能物理删除。"
+        storage_issue = self._check_storage_delete_eligibility(record)
+        if storage_issue is not None:
+            return storage_issue
         return "deletable", "eligible_expired_file"
 
-    def _delete_retention_local_object(self, record: DocumentFileRecord, *, now: datetime) -> FileRetentionDeleteItem:
+    def _delete_retention_object(
+        self,
+        record: DocumentFileRecord,
+        *,
+        now: datetime,
+        expected_claim_id: str | None = None,
+        allow_reclaim: bool = False,
+        allow_pending_upload: bool = False,
+    ) -> FileRetentionDeleteItem:
+        """统一分派本地与 S3 对象物理删除；仅验证删除成功后才标记 metadata 为 deleted。"""
+
+        if record.storage_provider == "s3":
+            return self._delete_retention_s3_object(
+                record,
+                now=now,
+                expected_claim_id=expected_claim_id,
+                allow_reclaim=allow_reclaim,
+                allow_pending_upload=allow_pending_upload,
+            )
+        return self._delete_retention_local_object(
+            record,
+            now=now,
+            expected_claim_id=expected_claim_id,
+            allow_reclaim=allow_reclaim,
+            allow_pending_upload=allow_pending_upload,
+        )
+
+    def _reserve_or_reclaim_deletion_claim(
+        self,
+        record: DocumentFileRecord,
+        *,
+        claim_id: str,
+        now: datetime,
+        expected_claim_id: str | None,
+        allow_reclaim: bool,
+        allow_pending_upload: bool,
+    ) -> DocumentFileRecord:
+        if allow_reclaim or allow_pending_upload:
+            return self.repository.reclaim_document_file_deletion(
+                record.id,
+                new_claim_id=claim_id,
+                now=now,
+                expected_claim_id=expected_claim_id,
+                lease_seconds=self.settings.file_deletion_claim_lease_seconds,
+                allow_pending_upload=allow_pending_upload,
+            )
+        return self.repository.reserve_document_file_deletion(record.id, claim_id=claim_id, now=now)
+
+    def _delete_retention_s3_object(
+        self,
+        record: DocumentFileRecord,
+        *,
+        now: datetime,
+        expected_claim_id: str | None = None,
+        allow_reclaim: bool = False,
+        allow_pending_upload: bool = False,
+    ) -> FileRetentionDeleteItem:
+        """执行 S3 物理删除（支持 dry-run 只读核验与真实删除+二次 HeadObject 闭环）。"""
+
+        mode = self.s3_deletion_mode()
+        raw_version = record.metadata.get("s3_version_id")
+        version_id = raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
+
+        if mode == "dry_run":
+            receipt = self.s3_deleter.delete_object_idempotent(
+                bucket=record.bucket,
+                object_key=record.object_key,
+                version_id=version_id,
+                expected_etag=record.etag,
+            )
+            reason = (
+                "S3 dry-run 核验对象存在，未执行物理删除。"
+                if receipt.outcome == "dry_run_verified"
+                else "S3 dry-run 核验对象已不存在，未变更 metadata。"
+                if receipt.outcome == "dry_run_missing"
+                else f"S3 dry-run 预检失败: {receipt.error_code or 'unknown'}"
+            )
+            return self._build_retention_delete_item(
+                record,
+                outcome=receipt.outcome,
+                reason=reason,
+                status_after=record.status,
+                deleted=False,
+                metadata_updated=False,
+                error_code=receipt.error_code,
+                s3_receipt=receipt,
+            )
+
+        claimed = None
+        claim_id = "deletion_" + uuid4().hex
+        try:
+            claimed = self._reserve_or_reclaim_deletion_claim(
+                record,
+                claim_id=claim_id,
+                now=now,
+                expected_claim_id=expected_claim_id,
+                allow_reclaim=allow_reclaim,
+                allow_pending_upload=allow_pending_upload,
+            )
+        except (OSError, ValueError) as exc:
+            return self._build_retention_delete_item(
+                record,
+                outcome="failed",
+                reason=f"S3 删除预留失败: {exc.__class__.__name__}",
+                status_after=record.status,
+                deleted=False,
+                metadata_updated=False,
+                error_code="file_deletion_reserve_failed",
+            )
+
+        receipt = self.s3_deleter.delete_object_idempotent(
+            bucket=claimed.bucket,
+            object_key=claimed.object_key,
+            version_id=version_id,
+            expected_etag=claimed.etag,
+        )
+        if receipt.outcome not in {"deleted", "already_missing"} or not receipt.verified_absent:
+            return self._build_retention_delete_item(
+                record,
+                outcome="failed",
+                reason=f"S3 物理删除未确认完成（{receipt.error_code or receipt.outcome}），已保留删除预留以支持重试。",
+                status_after=claimed.status,
+                deleted=False,
+                metadata_updated=True,
+                claim_id=claim_id,
+                error_code=receipt.error_code or "s3_delete_failed",
+                s3_receipt=receipt,
+            )
+
+        try:
+            updated = self.repository.finish_document_file_deletion(
+                record.id,
+                claim_id=claim_id,
+                now=now,
+                metadata_patch={
+                    "s3_delete_receipt": receipt.to_dict(),
+                    "artifact_lifecycle": "deleted",
+                },
+            )
+        except (OSError, ValueError) as exc:
+            return self._build_retention_delete_item(
+                record,
+                outcome="failed",
+                reason=f"S3 对象已确认清理，但 metadata 收尾失败，已保留删除预留: {exc.__class__.__name__}",
+                status_after=claimed.status,
+                deleted=receipt.outcome == "deleted",
+                metadata_updated=True,
+                claim_id=claim_id,
+                error_code="file_deletion_finish_failed",
+                s3_receipt=receipt,
+            )
+        return self._build_retention_delete_item(
+            record,
+            outcome=receipt.outcome,
+            reason="S3 对象已删除并通过二次核验。" if receipt.outcome == "deleted" else "S3 对象已不存在，按幂等清理处理。",
+            status_after=updated.status,
+            deleted=receipt.outcome == "deleted",
+            metadata_updated=True,
+            claim_id=claim_id,
+            s3_receipt=receipt,
+        )
+
+    def _delete_retention_local_object(
+        self,
+        record: DocumentFileRecord,
+        *,
+        now: datetime,
+        expected_claim_id: str | None = None,
+        allow_reclaim: bool = False,
+        allow_pending_upload: bool = False,
+    ) -> FileRetentionDeleteItem:
         """删除本地 document_file 二进制，并在成功或已缺失时保留 metadata 但标记 deleted。"""
 
         claimed = None
         deleted = False
+        claim_id = "deletion_" + uuid4().hex
         try:
-            claim_id = "deletion_" + uuid4().hex
-            claimed = self.repository.reserve_document_file_deletion(record.id, claim_id=claim_id, now=now)
+            claimed = self._reserve_or_reclaim_deletion_claim(
+                record,
+                claim_id=claim_id,
+                now=now,
+                expected_claim_id=expected_claim_id,
+                allow_reclaim=allow_reclaim,
+                allow_pending_upload=allow_pending_upload,
+            )
             object_path = self.resolve_file_object_path(claimed)
             if object_path.exists():
                 object_path.unlink()
@@ -700,7 +1049,12 @@ class FileUploadService:
                 outcome = "already_missing"
                 reason = "本地文件已不存在，按幂等清理处理。"
                 deleted = False
-            updated = self.repository.finish_document_file_deletion(record.id, claim_id=claim_id, now=now)
+            updated = self.repository.finish_document_file_deletion(
+                record.id,
+                claim_id=claim_id,
+                now=now,
+                metadata_patch={"artifact_lifecycle": "deleted"},
+            )
         except (OSError, ValueError) as exc:
             # 预留与 unlink 是分别已确认的事实，后续失败不能把它们报告为未发生。
             reason = (f"删除预留已保留，需核对本地对象及 metadata: {exc.__class__.__name__}"
@@ -709,6 +1063,8 @@ class FileUploadService:
                 record, outcome="failed", reason=reason,
                 status_after=claimed.status if claimed is not None else record.status,
                 deleted=deleted, metadata_updated=claimed is not None,
+                claim_id=claim_id if claimed is not None else None,
+                error_code="local_delete_failed" if claimed is not None else "file_deletion_reserve_failed",
             )
         return self._build_retention_delete_item(
             record,
@@ -717,6 +1073,7 @@ class FileUploadService:
             status_after=updated.status,
             deleted=deleted,
             metadata_updated=True,
+            claim_id=claim_id,
         )
 
     def _build_retention_delete_item(
@@ -728,6 +1085,9 @@ class FileUploadService:
         status_after: str,
         deleted: bool = False,
         metadata_updated: bool = False,
+        claim_id: str | None = None,
+        error_code: str | None = None,
+        s3_receipt: S3DeleteReceipt | None = None,
     ) -> FileRetentionDeleteItem:
         """把 document_file metadata 和 outcome 组合为稳定删除结果项。"""
 
@@ -744,11 +1104,19 @@ class FileUploadService:
             reason=reason,
             deleted=deleted,
             metadata_updated=metadata_updated,
-            s3_delete_contract=self._build_s3_delete_contract(record),
+            s3_delete_contract=self._build_s3_delete_contract(record, receipt=s3_receipt),
+            claim_id=claim_id,
+            error_code=error_code,
+            s3_receipt=s3_receipt,
         )
 
-    def _build_s3_delete_contract(self, record: DocumentFileRecord) -> FileRetentionS3DeleteContract | None:
-        """为 S3 文件生成 fake deletion safety contract，不读取 secret 或调用 S3。"""
+    def _build_s3_delete_contract(
+        self,
+        record: DocumentFileRecord,
+        *,
+        receipt: S3DeleteReceipt | None = None,
+    ) -> FileRetentionS3DeleteContract | None:
+        """为 S3 文件生成安全合同或真实回执摘要，不读取 secret。"""
 
         if record.storage_provider != "s3":
             return None
@@ -761,21 +1129,86 @@ class FileUploadService:
             missing_target_fields.append("object_key")
         version_id = record.metadata.get("s3_version_id")
         normalized_version_id = version_id.strip() if isinstance(version_id, str) and version_id.strip() else None
+
+        if receipt is not None:
+            real_executed = receipt.adapter_mode == "real" and receipt.outcome in {"deleted", "already_missing"}
+            return FileRetentionS3DeleteContract(
+                contract_version=S3_DELETE_REAL_CONTRACT_VERSION,
+                adapter_mode=receipt.adapter_mode,
+                bucket=receipt.bucket,
+                object_key=receipt.object_key,
+                version_id=receipt.version_id,
+                target_exact=not missing_target_fields,
+                missing_target_fields=missing_target_fields,
+                expected_outcome=(
+                    receipt.outcome if receipt.outcome != "skipped_disabled" else "fake_skipped"
+                ),
+                safety={
+                    "real_s3_delete_executed": real_executed,
+                    "fake_s3_delete_executed": receipt.adapter_mode == "fake",
+                    "metadata_mutated": real_executed and receipt.verified_absent,
+                    "audit_events_written": False,
+                    "requires_future_real_adapter": False,
+                },
+                delete_marker=receipt.delete_marker,
+                provider_request_id=receipt.provider_request_id,
+                verified_absent=receipt.verified_absent,
+                error_code=receipt.error_code,
+                retryable=receipt.retryable,
+            )
+
+        mode = self.s3_deletion_mode()
+        if mode == "disabled":
+            return FileRetentionS3DeleteContract(
+                contract_version=S3_DELETE_FAKE_CONTRACT_VERSION,
+                adapter_mode="fake",
+                bucket=bucket,
+                object_key=object_key,
+                version_id=normalized_version_id,
+                target_exact=not missing_target_fields,
+                missing_target_fields=missing_target_fields,
+                expected_outcome="fake_skipped",
+                safety={
+                    "real_s3_delete_executed": False,
+                    "fake_s3_delete_executed": True,
+                    "metadata_mutated": False,
+                    "audit_events_written": False,
+                    "requires_future_real_adapter": False,
+                },
+            )
+        if mode == "kill_switch":
+            return FileRetentionS3DeleteContract(
+                contract_version=S3_DELETE_REAL_CONTRACT_VERSION,
+                adapter_mode="real",
+                bucket=bucket,
+                object_key=object_key,
+                version_id=normalized_version_id,
+                target_exact=not missing_target_fields,
+                missing_target_fields=missing_target_fields,
+                expected_outcome="skipped_kill_switch",
+                safety={
+                    "real_s3_delete_executed": False,
+                    "fake_s3_delete_executed": False,
+                    "metadata_mutated": False,
+                    "audit_events_written": False,
+                    "requires_future_real_adapter": False,
+                },
+            )
         return FileRetentionS3DeleteContract(
-            contract_version=S3_DELETE_FAKE_CONTRACT_VERSION,
-            adapter_mode="fake",
+            contract_version=S3_DELETE_REAL_CONTRACT_VERSION,
+            adapter_mode="dry_run" if mode == "dry_run" else "real",
             bucket=bucket,
             object_key=object_key,
             version_id=normalized_version_id,
             target_exact=not missing_target_fields,
             missing_target_fields=missing_target_fields,
-            expected_outcome="fake_skipped",
+            expected_outcome="dry_run_verified" if mode == "dry_run" else "deleted",
             safety={
                 "real_s3_delete_executed": False,
-                "fake_s3_delete_executed": True,
+                "fake_s3_delete_executed": False,
                 "metadata_mutated": False,
                 "audit_events_written": False,
-                "requires_future_real_adapter": True,
+                "requires_future_real_adapter": False,
             },
         )
 

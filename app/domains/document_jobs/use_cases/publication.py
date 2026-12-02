@@ -372,7 +372,7 @@ class DocumentJobPublication:
             record = next((item for item in records if item.id == publication_id), None)
             if record is None:
                 raise ApplicationError("not_found", "发布记录不存在。", reason_code="publication_result_unavailable")
-            if (job.deleted_at is not None or job.delivery_status != "published" or job.current_publication_id != record.id
+            if (job.is_deleting_or_deleted or job.delivery_status != "published" or job.current_publication_id != record.id
                     or job.result_file_id != record.result_file_id or job.retry_count != record.generation):
                 raise ApplicationError("conflict", "发布记录与任务来源不一致。", reason_code="publication_download_source_changed")
             if expected_result is not None and expected_result != (record.result_file_id, record.result_sha256):
@@ -415,7 +415,7 @@ class DocumentJobPublication:
         """字节读取和 presign I/O 之后重查同一记录与保留身份；归档不影响读取。"""
         current = self.job_repository.get_document_job(job.id)
         if (current is None or current.current_publication_id != record.id or current.result_file_id != file.id
-                or current.retry_count != record.generation or current.delivery_status != "published" or current.deleted_at is not None
+                or current.retry_count != record.generation or current.delivery_status != "published" or current.is_deleting_or_deleted
                 or (current.tenant_id, current.company_id) != (record.tenant_id, record.company_id)
                 or self.file_repository.get_document_file(file.id) != file
                 or self.job_repository.list_document_job_publications(job.id) != [record]
@@ -513,7 +513,7 @@ class DocumentJobPublication:
                 raise PublicationConflict("publication_already_exists")
             if not self.settings.document_publication_enabled:
                 raise ApplicationError("service_unavailable", "文档发布写入当前已停用。", reason_code="publication_disabled")
-            if job.deleted_at is not None or job.archived_at is not None or job.status != "succeeded" or job.stage != "completed":
+            if job.is_deleting_or_deleted or job.archived_at is not None or job.status != "succeeded" or job.stage != "completed":
                 raise PublicationConflict("publication_state_conflict")
             quality = effective_quality_status(job)
             if quality not in {"passed", "warning"}:

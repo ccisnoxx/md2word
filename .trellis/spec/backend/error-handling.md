@@ -297,3 +297,9 @@ Do not add broad silent `except Exception` blocks that hide errors. If an except
 ## CON-103/104 交付错误
 
 复核批准必须满足成功任务、当前主 DOCX 和非阻断质量，并在同任务锁内比较 generation/result ID；不授予发布权限。`published` 记录在文件副作用前拒绝删除或内容变更。下载拒绝的 `ApiError` 可通过 keyword-only `reason_code` 透传到嵌套 `error.reason_code`，保留既有 HTTP、`error_code`、`detail` 和权限边界；未明确原因的错误不补空字段。下载动作与签发接口共用 metadata guard，真实存储/审计错误继续显式传播。
+
+## 删除部分失败、取消协作中止与启动恢复异常脱敏（第四批 P1-07 / P2-11 / P2-12）
+
+- **任务删除部分失败**：`DocumentJobLifecycleCommands.delete_job` 捕获物理删除逐项失败或分块中途异常后，必须落盘 `deletion_state="delete_failed"`（保持 `deleted_at=None`）并记录 `job_delete_failed` 事件；HTTP 返回 `200` 与脱敏 `error_code`（绝不泄露底层路径、凭据或原始异常正文），允许 Admin 复用原 `delete-preview` → `delete` 接口断点续删。
+- **取消协作中止异常**：`MinerUDownloadCanceledError`（流式下载分块间触发并立即 `unlink` 临时文件）与 `TranslationCanceledError`（超长单单元分片间触发并立即停止后续 Provider 调用）均为预期协作中止信号，执行层捕获后按正常取消收敛并调用 `DocumentJobLifecycle.settle_cancellation_if_ready` 推进 `cancellation_settlement.state="settled"`，绝不能记为 `mineru_failed` 或 `translation_failed`。
+- **启动恢复失败脱敏**：`DocumentJobRecoveryService.run_startup_recovery` 顶层异常仅提取 `type(exc).__name__` 记入 `StartupRecoverySnapshot.error_code`，不得将数据库连接串、密钥或原始堆栈写入 `/health/ready` 与 `/health/ops-alerts`。

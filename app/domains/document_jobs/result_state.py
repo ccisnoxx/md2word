@@ -1,11 +1,15 @@
 """三个主记录 adapter 共用的纯结果条件；序列化由各 adapter 提供。"""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from app.domains.document_jobs.base_quality import current_base, derive_base_quality, fresh_quality_summary
 from app.domains.document_jobs.delivery_state import delivery_state_patch
-from app.domains.document_jobs.models import DocumentJobPreparedResult, DocumentJobRecord
+from app.domains.document_jobs.models import (
+    DocumentJobDeletionPlanRecord,
+    DocumentJobPreparedResult,
+    DocumentJobRecord,
+)
 from app.domains.document_jobs.new_generation import (
     NewGenerationConflict,
     derive_generation_counters,
@@ -24,7 +28,7 @@ def matches_current(
 ) -> bool:
     if require_no_prepared_result and expected_prepared_result_file_id is not None:
         raise ValueError("结果空槽条件不能与凭据 ID 条件并用。")
-    if job.status in {"succeeded", "failed", "canceled"} or job.deleted_at is not None or job.archived_at is not None:
+    if job.status in {"succeeded", "failed", "canceled"} or job.is_deleting_or_deleted or job.archived_at is not None:
         return False
     return (
         job.status in allowed_statuses and job.stage in allowed_stages
@@ -37,27 +41,103 @@ def matches_current(
     )
 
 
-def lifecycle_job(
-    job: DocumentJobRecord, *, expected_retry_count: int, action: Literal["archive", "delete"],
-    actor_id: str, occurred_at: datetime, delete_reason: str | None = None,
-) -> DocumentJobRecord | None:
-    """在原 job 串行点预留生命周期变更；只改元数据，不重新合成冻结质量。"""
+DocumentJobLifecycleAction = Literal[
+    "archive",
+    "delete",
+    "delete_start",
+    "delete_progress",
+    "delete_fail",
+    "delete_complete",
+]
 
-    if (job.retry_count != expected_retry_count or job.status not in {"succeeded", "failed", "canceled"}
-            or job.deleted_at is not None):
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def lifecycle_job(
+    job: DocumentJobRecord,
+    *,
+    expected_retry_count: int,
+    action: DocumentJobLifecycleAction,
+    actor_id: str,
+    occurred_at: datetime,
+    delete_reason: str | None = None,
+    deletion_plan: DocumentJobDeletionPlanRecord | None = None,
+    deletion_lease_seconds: int = 300,
+) -> DocumentJobRecord | None:
+    """在原 job 串行点推进归档或可恢复删除状态机；只改元数据，不重新合成冻结质量。"""
+
+    if job.retry_count != expected_retry_count or job.status not in {"succeeded", "failed", "canceled"}:
         return None
+    state = job.effective_deletion_state
     if action == "archive":
+        if job.is_deleting_or_deleted:
+            return None
         if job.archived_at is not None:
             return job
         patch = {"archived_at": occurred_at, "archived_by": actor_id, "updated_at": occurred_at}
     elif action == "delete":
+        if job.is_deleting_or_deleted or job.delivery_status == "published" or job.current_publication_id is not None:
+            return None
+        patch = {
+            "deleted_at": occurred_at,
+            "deleted_by": actor_id,
+            "delete_reason": delete_reason,
+            "deletion_state": "deleted",
+            "deletion_plan": deletion_plan,
+            "updated_at": occurred_at,
+        }
+    elif action == "delete_start":
         if job.delivery_status == "published" or job.current_publication_id is not None:
             return None
-        # deleted_* 是既有持久预留；只有确认提交后，调用方才能开始物理删除。
-        patch = {"deleted_at": occurred_at, "deleted_by": actor_id, "delete_reason": delete_reason,
-            "updated_at": occurred_at}
+        if state == "deleted":
+            return None
+        if state == "deleting":
+            elapsed = (_normalize_utc(occurred_at) - _normalize_utc(job.updated_at)).total_seconds()
+            if elapsed < max(0, deletion_lease_seconds):
+                return None
+        elif state not in {"active", "delete_requested", "delete_failed"}:
+            return None
+        patch = {
+            "deleted_at": None,
+            "deleted_by": actor_id,
+            "delete_reason": delete_reason or job.delete_reason,
+            "deletion_state": "deleting",
+            "deletion_plan": deletion_plan,
+            "updated_at": occurred_at,
+        }
+    elif action == "delete_progress":
+        if state != "deleting":
+            return None
+        patch = {
+            "deletion_plan": deletion_plan,
+            "updated_at": occurred_at,
+        }
+    elif action == "delete_fail":
+        if state != "deleting":
+            return None
+        patch = {
+            "deleted_at": None,
+            "deletion_state": "delete_failed",
+            "deletion_plan": deletion_plan,
+            "updated_at": occurred_at,
+        }
+    elif action == "delete_complete":
+        if state != "deleting":
+            return None
+        patch = {
+            "deleted_at": occurred_at,
+            "deleted_by": job.deleted_by or actor_id,
+            "delete_reason": delete_reason or job.delete_reason,
+            "deletion_state": "deleted",
+            "deletion_plan": deletion_plan,
+            "updated_at": occurred_at,
+        }
     else:
-        raise ValueError("文档任务生命周期动作必须为 archive 或 delete。")
+        raise ValueError("文档任务生命周期动作不支持。")
     return DocumentJobRecord.model_validate({**job.model_dump(mode="python"), **patch})
 
 
@@ -185,7 +265,7 @@ def retry_job(
         or counters.current_generation_retry_count >= max_retries
         or (max_total_generations is not None and job.retry_count >= max_total_generations)
         or job.archived_at is not None
-        or job.deleted_at is not None
+        or job.is_deleting_or_deleted
     ):
         return None
     if patch.get("retry_count") != expected_retry_count + 1 or patch.get("status") not in {"pending", "queued", "running"}:
@@ -195,6 +275,7 @@ def retry_job(
         {
             **patch,
             "prepared_result": None,
+            "cancellation_settlement": None,
             "failure_retry_count": counters.failure_retry_count + 1,
             "current_generation_retry_count": counters.current_generation_retry_count + 1,
             "manual_generation_count": counters.manual_generation_count,

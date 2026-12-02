@@ -92,7 +92,7 @@ def raise_projection_rule_error(code: str) -> None:
 def document_job_list_projection(job: DocumentJobRecord) -> dict[str, Any]:
     projection = {name: getattr(job, name) for name in (
         "id", "tenant_id", "company_id", "created_by", "status", "mode", "review_status", "stage", "delivery_status")}
-    projection.update(version=2, deleted=int(job.deleted_at is not None), archived=int(job.archived_at is not None),
+    projection.update(version=2, deleted=int(job.is_deleting_or_deleted), archived=int(job.archived_at is not None),
         search=[value.casefold() for value in document_job_search_values(job)],
         result_present=int(job.result_file_id is not None), result_id=job.result_file_id or "",
         quality_error="", binding_error="", review_path="unbound", binding_revision="",
@@ -205,7 +205,7 @@ def query_document_job_records(jobs: list[DocumentJobRecord], query: DocumentJob
     """file 后端只观察一次当前主件；页内服务复用观察，不新增跨全表锁。"""
     visible = [job for job in jobs if job.tenant_id == query.tenant_id and job.company_id == query.company_id
                and (query.created_by is None or job.created_by == query.created_by)
-               and job.deleted_at is None and (query.include_archived or job.archived_at is None)]
+               and not job.is_deleting_or_deleted and (query.include_archived or job.archived_at is None)]
     observations = {}
     views = []
     for job in visible:

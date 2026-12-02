@@ -127,10 +127,50 @@ def reserved_file_deletion(existing: DocumentFileRecord, *, claim_id: str, now: 
     return existing.model_copy(update={"deletion_claim": claim_id, "updated_at": now})
 
 
-def finished_file_deletion(existing: DocumentFileRecord, *, claim_id: str, now: datetime) -> DocumentFileRecord:
+def reclaimed_file_deletion(
+    existing: DocumentFileRecord,
+    *,
+    new_claim_id: str,
+    now: datetime,
+    expected_claim_id: str | None = None,
+    lease_seconds: int = 300,
+    allow_pending_upload: bool = False,
+) -> DocumentFileRecord:
+    """预留或接管超租约/同 ID 的悬挂删除预留；不触碰已 deleted 文件。"""
+
+    allowed_statuses = {"uploaded", "expired"}
+    if allow_pending_upload:
+        allowed_statuses.add("pending_upload")
+    if not new_claim_id or existing.status not in allowed_statuses:
+        raise ValueError("当前文件状态不能预留删除。")
+    if existing.deletion_claim is None:
+        return existing.model_copy(update={"deletion_claim": new_claim_id, "updated_at": now})
+    if existing.deletion_claim == new_claim_id:
+        return existing
+    if expected_claim_id is not None and existing.deletion_claim == expected_claim_id:
+        return existing.model_copy(update={"deletion_claim": new_claim_id, "updated_at": now})
+    existing_updated = existing.updated_at
+    if existing_updated.tzinfo is None:
+        existing_updated = existing_updated.replace(tzinfo=timezone.utc)
+    now_utc = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    if (now_utc - existing_updated).total_seconds() >= max(0, lease_seconds):
+        return existing.model_copy(update={"deletion_claim": new_claim_id, "updated_at": now})
+    raise ValueError("文件已由其他活跃删除请求预留，租约未到期。")
+
+
+def finished_file_deletion(
+    existing: DocumentFileRecord,
+    *,
+    claim_id: str,
+    now: datetime,
+    metadata_patch: dict[str, Any] | None = None,
+) -> DocumentFileRecord:
     if existing.deletion_claim != claim_id:
         raise ValueError("删除收尾与当前预留不一致。")
-    return revised_file(existing, existing.model_copy(update={"status": "deleted", "updated_at": now}))
+    patch: dict[str, Any] = {"status": "deleted", "updated_at": now}
+    if metadata_patch:
+        patch["metadata"] = {**existing.metadata, **metadata_patch}
+    return revised_file(existing, existing.model_copy(update=patch))
 
 
 def ensure_new_file_identity(file: DocumentFileRecord) -> None:

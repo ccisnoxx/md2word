@@ -33,6 +33,7 @@ WORD_PREVIEW_FILE_TYPES = frozenset({"word_preview_pdf", "word_preview_page", "w
 
 DocumentFileStatus = Literal["pending_upload", "uploaded", "expired", "deleted"]
 DocumentFileStorageProvider = Literal["local_file", "local_object", "s3"]
+DocumentFileArtifactLifecycle = Literal["staging", "registered", "expired", "deleting", "deleted"]
 
 
 class DocumentFileRecord(BaseModel):
@@ -59,3 +60,16 @@ class DocumentFileRecord(BaseModel):
     created_by: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def artifact_lifecycle(self) -> DocumentFileArtifactLifecycle:
+        """只读派生对象生命周期态，不污染既有 metadata 字典契约。"""
+        if self.status == "deleted":
+            return "deleted"
+        if self.deletion_claim is not None:
+            return "deleting"
+        if self.status == "pending_upload":
+            return "staging"
+        if self.status == "expired":
+            return "expired"
+        return "registered"

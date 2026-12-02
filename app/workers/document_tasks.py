@@ -65,9 +65,15 @@ def recover_mineru_polling_jobs(sender=None, **_kwargs) -> None:
         return
     runtime = build_runtime(settings)
     result = runtime.document_job_recovery_service.run_startup_recovery(
-        trace_id="worker_startup", polling_only=True,
+        trace_id="worker_startup",
+        polling_only=True,
     )
+    snapshot = runtime.document_job_recovery_service.startup_recovery_tracker.snapshot()
     runtime.document_job_recovery_service.logger.info(
-        "[document_jobs_recovery=worker_startup scanned_jobs=%s queued_jobs=%s failed_jobs=%s] 已完成已知 MinerU 批次恢复。",
-        result.scanned_jobs, result.queued_jobs, result.failed_jobs,
+        "[document_jobs_recovery=worker_startup status=%s scanned_jobs=%s queued_jobs=%s failed_jobs=%s duration_ms=%s] 已完成已知 MinerU 批次恢复。",
+        snapshot.status,
+        result.scanned_jobs,
+        result.queued_jobs,
+        result.failed_jobs,
+        snapshot.duration_ms,
     )

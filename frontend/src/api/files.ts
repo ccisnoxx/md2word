@@ -5,6 +5,10 @@ import type {
   DocumentFileResponse,
   FileLibrarySearchQuery,
   FileLibrarySearchResponse,
+  FileOrphanReconcileRequest,
+  FileOrphanReconcileResponse,
+  FileOrphanScanRequest,
+  FileOrphanScanResponse,
   FileQuotaPolicyDryRunRequest,
   FileQuotaPolicyDryRunResponse,
   FileQuotaPolicyOpsSummaryResponse,
@@ -72,6 +76,24 @@ export const filesApi = {
     return apiRequest<FileStorageUsageResponse>({
       url: "/api/v1/files/storage/usage",
       method: "GET",
+    });
+  },
+
+  // Admin-only 只读扫描 6 类孤儿及非权威历史产物。
+  scanOrphanArtifacts(payload: FileOrphanScanRequest = {}): Promise<FileOrphanScanResponse> {
+    return apiRequest<FileOrphanScanResponse>({
+      url: "/api/v1/files/orphans/scan",
+      method: "POST",
+      data: payload,
+    });
+  },
+
+  // Admin-only 孤儿产物对账（默认 dry_run=true；执行需 preview_hash、reason 与确认短语）。
+  reconcileOrphanArtifacts(payload: FileOrphanReconcileRequest): Promise<FileOrphanReconcileResponse> {
+    return apiRequest<FileOrphanReconcileResponse>({
+      url: "/api/v1/files/orphans/reconcile",
+      method: "POST",
+      data: payload,
     });
   },
 

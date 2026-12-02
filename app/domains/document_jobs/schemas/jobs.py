@@ -7,7 +7,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.domains.document_jobs.views.jobs import DocumentJobDownloadClassification, DocumentJobResponse
+from app.domains.document_jobs.views.jobs import (
+    DocumentJobCancellationSettlementResponse,
+    DocumentJobDownloadClassification,
+    DocumentJobResponse,
+)
 from app.domains.files.schemas import DocumentFileSummaryResponse
 from app.domains.translation.modes import (
     DocumentJobMode,
@@ -97,6 +101,8 @@ class DocumentJobDeleteFileResponse(BaseModel):
     deleted: bool = False
     metadata_updated: bool = False
     s3_delete_contract: dict[str, Any] | None = None
+    keep_category: str | None = None
+    error_code: str | None = None
 
 
 class DocumentJobDeleteSafetyResponse(BaseModel):
@@ -110,6 +116,7 @@ class DocumentJobDeleteSafetyResponse(BaseModel):
 class DocumentJobDeletePreviewResponse(BaseModel):
     job_id: str
     action_mode: Literal["delete_preview"]
+    deletion_state: Literal["active", "delete_requested", "deleting", "delete_failed", "deleted"] = "active"
     confirmation_phrase: str
     preview_hash: str
     totals: dict[str, int] = Field(default_factory=dict)
@@ -120,6 +127,7 @@ class DocumentJobDeletePreviewResponse(BaseModel):
 class DocumentJobDeleteExecuteResponse(BaseModel):
     job_id: str
     action_mode: Literal["delete_execute"]
+    deletion_state: Literal["active", "delete_requested", "deleting", "delete_failed", "deleted"] = "deleted"
     confirmation_phrase: str
     preview_hash: str
     totals: dict[str, int] = Field(default_factory=dict)
@@ -133,6 +141,7 @@ class DocumentJobCancelResponse(BaseModel):
     status: str
     stage: str
     canceled_at: datetime
+    cancellation_settlement: DocumentJobCancellationSettlementResponse | None = None
     job: DocumentJobResponse
 
 

@@ -101,7 +101,7 @@ def _job_identity(job):
     return digest(job.model_dump(mode="json", include={
         "id", "tenant_id", "company_id", "created_by", "retry_count", "source_file_id",
         "source_document_ir_file_id", "document_ir_file_id", "result_file_id", "prepared_result",
-        "word_preview_state", "request_snapshot", "mode", "status", "stage", "deleted_at",
+        "word_preview_state", "request_snapshot", "mode", "status", "stage", "deleted_at", "deletion_state",
     }))
 
 

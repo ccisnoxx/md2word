@@ -197,8 +197,16 @@ class DocumentJobRepositoryProtocol(Protocol):
     ) -> TableValueColumnReplay | None: ...
 
     def update_document_job_lifecycle_if_current(
-        self, job_id: str, *, expected_retry_count: int, action: Literal["archive", "delete"],
-        actor_id: str, occurred_at: datetime, delete_reason: str | None = None,
+        self,
+        job_id: str,
+        *,
+        expected_retry_count: int,
+        action: Literal["archive", "delete", "delete_start", "delete_progress", "delete_fail", "delete_complete"],
+        actor_id: str,
+        occurred_at: datetime,
+        delete_reason: str | None = None,
+        deletion_plan: Any | None = None,
+        deletion_lease_seconds: int = 300,
     ) -> DocumentJobRecord | None: ...
 
     def publish_document_job(self, job_id: str, *, submission: PublicationSubmission) -> tuple[PublicationRecord, bool]: ...

@@ -6,7 +6,7 @@ import hashlib
 import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import Literal, Protocol
+from typing import Callable, Literal, Protocol
 
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
@@ -75,6 +75,10 @@ DEFAULT_MAX_ITEMS_PER_PROVIDER_REQUEST = 300
 DEFAULT_MAX_CHARS_PER_PROVIDER_REQUEST = 8000
 _FORMULA_BOUNDARY_ERROR = "translation_formula_boundary_unprotected"
 _FORMULA_BOUNDARY_MESSAGE = "公式翻译保护边界无法完整闭合，已停止翻译。"
+
+
+class TranslationCanceledError(RuntimeError):
+    """任务在超长单单元分片翻译片间检测到取消，协作中止后续 Provider 调用。"""
 
 
 class DocumentIRTranslationError(RuntimeError):
@@ -291,6 +295,7 @@ class DocumentIRTranslationService:
         call_recorder: TranslationCallRecorder | None = None,
         binding: TranslationIntegrityBinding | None = None,
         normalize_provider_error: bool = False,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> SingleItemChunkExecutionResult:
         """对单条超限逻辑单元执行内部安全分片翻译（或受控保留原文）并完成整项级完整性复核。"""
         max_chars = max_chars_per_request if max_chars_per_request is not None else self.max_chars_per_request
@@ -334,6 +339,8 @@ class DocumentIRTranslationService:
         total_item_budget_fallbacks = 0
 
         for chunk in split_plan.chunks:
+            if should_cancel is not None and should_cancel():
+                raise TranslationCanceledError("文档任务已取消，已于分片间协作中止翻译。")
             chunk_item = TranslationTextItem(id=chunk.chunk_id, text=chunk.text)
             chunk_encoded = self.validator.prepare((chunk_item,), max_chars=chunk_limit)
             self._validate_formula_protection((chunk_item,), chunk_encoded)

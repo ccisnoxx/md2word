@@ -136,7 +136,7 @@ class FileDocumentJobRepository:
     def is_document_job_table_evidence_snapshot_current(self, expected: DocumentJobRecord) -> bool:
         """每次沿原读取入口校验历史与当前字段，不缓存上次的重核结论。"""
         current = self.get_document_job(expected.id)
-        return (current is not None and current.deleted_at is None
+        return (current is not None and not current.is_deleting_or_deleted
             and table_evidence_snapshot_values(current) == table_evidence_snapshot_values(expected))
 
     def update_document_job_if_current(
@@ -261,12 +261,28 @@ class FileDocumentJobRepository:
 
 
     def update_document_job_lifecycle_if_current(
-        self, job_id: str, *, expected_retry_count: int, action: Literal["archive", "delete"],
-        actor_id: str, occurred_at: datetime, delete_reason: str | None = None,
+        self,
+        job_id: str,
+        *,
+        expected_retry_count: int,
+        action: Literal["archive", "delete", "delete_start", "delete_progress", "delete_fail", "delete_complete"],
+        actor_id: str,
+        occurred_at: datetime,
+        delete_reason: str | None = None,
+        deletion_plan: Any | None = None,
+        deletion_lease_seconds: int = 300,
     ) -> DocumentJobRecord | None:
         with self._locked_job(job_id) as (connection, existing):
-            updated = lifecycle_job(existing, expected_retry_count=expected_retry_count, action=action,
-                actor_id=actor_id, occurred_at=occurred_at, delete_reason=delete_reason)
+            updated = lifecycle_job(
+                existing,
+                expected_retry_count=expected_retry_count,
+                action=action,
+                actor_id=actor_id,
+                occurred_at=occurred_at,
+                delete_reason=delete_reason,
+                deletion_plan=deletion_plan,
+                deletion_lease_seconds=deletion_lease_seconds,
+            )
             if updated is not None and updated != existing:
                 self._write_job(connection, updated)
         return updated
