@@ -95,14 +95,35 @@ class DocumentJobResultPersistenceTests(TestCase):
     _files = stages.DocumentJobExecutionStageTests._files
     _pause_after_ir = stages.DocumentJobExecutionStageTests._pause_after_ir
 
-    def _install_formula_ir(self, runtime, execution, job, source=r"$\unknown{VOUT}$"):
-        """登记新的合成最终 IR，保留源清单与现有结构，不覆写历史文件。"""
+    def _install_formula_ir(self, runtime, execution, job, source=r"$\unknown{VOUT}$", *, legacy_history: bool = False):
+        """登记新的合成最终 IR，保留源清单与现有结构，不覆写历史文件；legacy_history=True 时构造无 v2 账本的真实历史 IR。"""
         original = execution.rendering.results.get_document_ir_file(job)
         ir = DocumentIR.model_validate_json(runtime.file_upload_service.read_file_content(original))
         block = next(block for block in ir.blocks if block.type == "paragraph")
-        ir = ir.model_copy(update={"blocks": [
+        blocks = [
             item.model_copy(update={"text": source}) if item.id == block.id else item for item in ir.blocks
-        ]})
+        ]
+        metadata = ir.metadata
+        if legacy_history:
+            metadata = metadata.model_copy(update={"source_item_ledger_scope": None})
+            blocks = [
+                item.model_copy(
+                    update={
+                        "metadata": {
+                            key: value
+                            for key, value in item.metadata.items()
+                            if key not in {
+                                "list_item_ledger",
+                                "annotation_ledger",
+                                "caption_text_alias_index",
+                                "table_annotation_source",
+                            }
+                        }
+                    }
+                )
+                for item in blocks
+            ]
+        ir = ir.model_copy(update={"metadata": metadata, "blocks": blocks})
         ir_file = runtime.file_upload_service.register_generated_content(
             tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
             file_type="document_ir", filename="formula.document-ir.json", mime_type="application/json",
@@ -333,7 +354,7 @@ class DocumentJobResultPersistenceTests(TestCase):
         for entry in ("legacy", "explicit", "receipt"):
             for corrupt in (False, True):
                 with self.subTest(entry=entry, corrupt=corrupt), self._runtime() as (root, runtime, execution, job, client, headers):
-                    job, ir = self._install_formula_ir(runtime, execution, job, source="$x^2+3$")
+                    job, ir = self._install_formula_ir(runtime, execution, job, source="$x^2+3$", legacy_history=True)
                     template = execution.rendering.template_read_service.resolve_template_version(job.template_version_id)
                     rendered = execution.rendering.word_renderer.render_to_result(
                         ir, template_path=template.template_path, config_path=template.layout_config_path,
@@ -419,7 +440,8 @@ class DocumentJobResultPersistenceTests(TestCase):
         ir = DocumentIR.model_validate_json(runtime.file_upload_service.read_file_content(ir_file))
         # 不带 render_result 重建时无法复原渲染 trace；与产品持久化校验一致，trace 相关字段不参与逐项比较。
         trace_keys = {"render_trace_status", "render_plan", "block_render_evidence", "block_anchor_evidence", "block_anchor_summary"}
-        self.assertTrue(all(file.metadata[key] == value for key, value in build_renderer_evidence(ir, content).items()
+        self.assertTrue(all(file.metadata[key] == value for key, value in build_renderer_evidence(
+                            ir, content, _layout_strategy=file.metadata.get("layout_strategy")).items()
                             if key not in trace_keys))
         self.assertEqual(len({file.object_key for file in files}), len(files))
         return files
@@ -839,7 +861,12 @@ class DocumentJobResultPersistenceTests(TestCase):
                         "retry_count": 0, "document_ir_file_id": job.document_ir_file_id})
                 with patch.object(execution.rendering.word_renderer, "render_to_result") as render:
                     failed = execution.execute_job(job.id)
-                self.assertEqual((failed.status, failed.failed_stage, failed.error_code), ("failed", "uploading", "oss_failed"))
+                expected_failure = (
+                    ("failed", "quality_checking", "render_failed")
+                    if failure == "evidence"
+                    else ("failed", "uploading", "oss_failed")
+                )
+                self.assertEqual((failed.status, failed.failed_stage, failed.error_code), expected_failure)
                 self.assertIsNone(failed.prepared_result)
                 render.assert_not_called()
 

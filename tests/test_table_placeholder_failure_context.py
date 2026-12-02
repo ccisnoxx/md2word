@@ -143,13 +143,22 @@ class TablePlaceholderFailureApiTests(TestCase):
                 Path(directory), auth_jwt_secret_key="test-jwt-secret",
                 auth_internal_users_json=fixtures.build_auth_users_json(), document_jobs_worker_backend="eager",
             )
+            # 显式使用 legacy_source_layout/v1 + 翻译模式验证空表缺少页面几何时仍按整任务占位失败上报诊断。
+            runtime.settings.default_render_layout_strategy = "legacy_source_layout/v1"
+            from app.domains.translation.document_ir_translator import DocumentIRTranslationService
+            runtime.document_job_execution_service.translation_batches.deps.document_ir_translation_service = (
+                DocumentIRTranslationService(fixtures.FakeDocumentJobTranslationProvider())
+            )
             runtime.document_job_execution_service.fake_mineru_client.result_zip_bytes = _zip(blocks)
             crop = Mock()
             runtime.document_job_execution_service.document_ir_service.pdf_crop_provider = crop
             with TestClient(create_app(runtime)) as client:
                 headers = fixtures.build_auth_header(client)
                 source = fixtures.FastAPIJobsBackendTests._upload_source_pdf(self, client, headers)
-                created = client.post("/api/v1/document-jobs", headers=headers, json={"source_file_id": source["id"]})
+                created = client.post(
+                    "/api/v1/document-jobs", headers=headers,
+                    json={"source_file_id": source["id"], "translation_mode": "en2zh"},
+                )
                 self.assertEqual(created.status_code, 201, created.text)
                 job_id = created.json()["job_id"]
                 detail = client.get(f"/api/v1/document-jobs/{job_id}", headers=headers).json()

@@ -632,6 +632,9 @@ class ImageGroupWriterTests(unittest.TestCase):
     def test_missing_corrupt_or_wrong_checksum_never_drops_annotations(self):
         for content in (None, b'invalid-image'):
             ir = image_ir()
+            if content is not None:
+                # 损坏图片分支单独验证解码回退，不与下方校验和失配用例混测。
+                ir.assets[1].checksum_sha256 = None
             result = render(ir, image_loader=lambda a: image_loader(a) if a.id=='asset_0' else content)
             doc = Document(io.BytesIO(result.content))
             self.assertEqual(len(doc.tables),0)
@@ -640,8 +643,9 @@ class ImageGroupWriterTests(unittest.TestCase):
             self.assertIn('Figure 2',texts)
             self.assertIn('图片缺失或无效',texts)
             with self.assertRaises(ValueError): evidence(ir,result)
+        from app.services.document_ir.integrity import DocumentIntegrityError
         ir=image_ir(); ir.assets[0].checksum_sha256='sha256:'+'0'*64
-        with self.assertRaisesRegex(ValueError,'checksum'): render(ir)
+        with self.assertRaisesRegex((ValueError, DocumentIntegrityError), 'checksum'): render(ir)
 
     def test_source_annotations_not_report_expected_hash_determine_validation(self):
         ir=image_ir(); result=render(ir)

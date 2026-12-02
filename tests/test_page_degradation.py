@@ -175,12 +175,21 @@ class PageDegradationPipelineTests(TestCase):
                 Path(directory), auth_jwt_secret_key="test-jwt-secret",
                 auth_internal_users_json=fixtures.build_auth_users_json(), document_jobs_worker_backend="eager",
             )
+            # 显式使用 legacy_source_layout/v1 + 翻译模式验证未开启表格结构恢复时的整页图像降级路径。
+            runtime.settings.default_render_layout_strategy = "legacy_source_layout/v1"
+            from app.domains.translation.document_ir_translator import DocumentIRTranslationService
+            runtime.document_job_execution_service.translation_batches.deps.document_ir_translation_service = (
+                DocumentIRTranslationService(fixtures.FakeDocumentJobTranslationProvider())
+            )
             runtime.document_job_execution_service.fake_mineru_client.result_zip_bytes = buffer.getvalue()
             runtime.document_job_execution_service.document_ir_service.page_rasterizer = _FakeRasterizer()
             with TestClient(create_app(runtime)) as client:
                 headers = fixtures.build_auth_header(client)
                 source = fixtures.FastAPIJobsBackendTests._upload_source_pdf(self, client, headers)
-                job_id = client.post("/api/v1/document-jobs", headers=headers, json={"source_file_id": source["id"]}).json()["job_id"]
+                job_id = client.post(
+                    "/api/v1/document-jobs", headers=headers,
+                    json={"source_file_id": source["id"], "translation_mode": "en2zh"},
+                ).json()["job_id"]
                 job = client.get(f"/api/v1/document-jobs/{job_id}", headers=headers).json()
                 review = client.get(f"/api/v1/document-jobs/{job_id}/review", headers=headers).json()
                 expected = {key: review["source"][key] for key in

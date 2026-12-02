@@ -145,10 +145,11 @@ class DocumentJobListQueryTests(TestCase):
     def test_sql_models_are_page_bounded_and_full_list_is_unused(self):
         self.seed([job(str(i)) for i in range(9)])
         with patch.object(self.sqlite, "list_document_jobs", side_effect=AssertionError("不得全量读取")), patch.object(
-            DocumentJobRecord, "model_validate_json", wraps=DocumentJobRecord.model_validate_json) as decode:
+            DocumentJobRecord, "model_validate_json", wraps=DocumentJobRecord.model_validate_json) as decode_json, patch.object(
+            DocumentJobRecord, "model_validate", wraps=DocumentJobRecord.model_validate) as decode:
             result = self.sqlite.query_document_jobs(replace(self.query, page_size=2))
         self.assertEqual(result.total, 9)
-        self.assertEqual(decode.call_count, 2)
+        self.assertEqual(decode_json.call_count + decode.call_count, 2)
 
     def test_projection_missing_or_old_version_fails_without_get_time_writes(self):
         self.seed([job()])

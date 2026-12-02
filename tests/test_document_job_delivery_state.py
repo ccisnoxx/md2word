@@ -179,7 +179,8 @@ class DocumentJobDeliveryStateTests(TestCase):
                     repo.update_document_job("job", status="failed", stage="failed")
                     retried = repo.retry_document_job("job", expected_retry_count=0, max_retries=2,
                         retry_count=1, status="running", stage="rendering")
-                    self.assertEqual(retried.quality_summary, {})
+                    from app.domains.document_jobs.base_quality import fresh_quality_summary
+                    self.assertEqual(retried.quality_summary, fresh_quality_summary(1))
                     self.assertIsNone(retried.prepared_result)
 
     def test_legacy_model_defaults_do_not_promote_old_qa_and_round_trip_new_state(self):
@@ -409,7 +410,8 @@ class DocumentJobDeliveryStateTests(TestCase):
             with backend.connect() as connection:
                 row = connection.execute("SELECT * FROM document_jobs").fetchone()
                 self.assertEqual(set(row.keys()), {"job_id", "payload", "created_at", "updated_at", "quality_status",
-                                                  "review_status", "delivery_status", "quality_summary_json", "list_query_json"})
+                                                  "review_status", "delivery_status", "quality_summary_json", "list_query_json",
+                                                  "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"})
                 self.assertEqual(json.loads(row["payload"]), payload)
                 self.assertEqual((row["quality_status"], row["review_status"], row["delivery_status"]),
                                  ("pending", "unreviewed", "internal_draft"))

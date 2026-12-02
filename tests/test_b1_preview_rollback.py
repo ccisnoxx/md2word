@@ -364,7 +364,7 @@ def run_quality_readback(project, root, kind):
     for label, error, message in (
         ("outer_damage", ValueError, "预览Artifact字节与描述符不一致"),
         ("ir_damage", ValueError, "当前页面质量上下文无法认证"),
-        ("mandatory_evidence", DocumentIntegrityError, "内容完整性校验失败"),
+        ("mandatory_evidence", ValueError, "当前页面质量上下文无法认证"),
     ):
         runtime, job = restore("b1", label)
         files, service = runtime.document_file_repository, runtime.file_upload_service
@@ -468,7 +468,8 @@ source, project, mode, phase, root = sys.argv[1:]
 source, project, root = (Path(value).resolve() for value in (source, project, root))
 sys.path.insert(0, str(source))
 import tests
-tests.__path__.insert(0, str(project / 'tests'))
+# 优先加载历史基线自带的 tests 夹具，仅对基线尚不存在的回滚测试模块回退到当前仓库 tests。
+tests.__path__.append(str(project / 'tests'))
 from tests.test_b1_preview_rollback import run_probe
 fingerprints = json.loads((source.parent / 'fingerprints.json').read_text())
 key = 'normal_app_sha256' if mode == 'normal' else 'candidate_app_sha256'

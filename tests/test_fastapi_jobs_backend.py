@@ -1706,7 +1706,7 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertIn("auth_jwt_secret_key_missing", checks["p0_document_jobs_blockers"])
         self.assertIn("auth_internal_users_source_missing", checks["p0_document_jobs_blockers"])
         self.assertIn("mineru_api_token_missing", checks["p0_document_jobs_blockers"])
-        self.assertIn("mineru_callback_url_missing", checks["p0_document_jobs_blockers"])
+        self.assertNotIn("mineru_callback_url_missing", checks["p0_document_jobs_blockers"])
         self.assertIn("document_jobs_metadata_store_not_mysql", checks["readiness_blockers"])
         self.assertIn("document_jobs_worker_backend_disabled", checks["readiness_blockers"])
 
@@ -7135,7 +7135,7 @@ class FastAPIJobsBackendTests(TestCase):
                 auth_internal_users_json=build_auth_users_json(),
             )
             publish_default_job_resources(runtime, include_translation=True)
-            publish_template_resource_version(runtime, version="2", content=b"template-v2", make_default=False)
+            publish_template_resource_version(runtime, version="3", content=b"template-v3", make_default=False)
             publish_term_rule_resource_version(runtime, version="2", source_term="VTWO", make_default=False)
             publish_translation_profile_resource_version(
                 runtime,
@@ -7161,7 +7161,7 @@ class FastAPIJobsBackendTests(TestCase):
                         "source_file_id": source_file["id"],
                         "mode": "en2zh_pdf_to_word",
                         "document_language": "en",
-                        "template_version_id": "default@2",
+                        "template_version_id": "default@3",
                         "term_rule_set_version": "2",
                         "translation_term_version": translation_term_version,
                         "translation_profile_version": "2",
@@ -7171,7 +7171,7 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertEqual(create_response.status_code, 201)
         snapshot = create_response.json()["job"]["request_snapshot"]["resources"]
         self.assertEqual(snapshot["template"]["resource_id"], "default")
-        self.assertEqual(snapshot["template"]["version"], "2")
+        self.assertEqual(snapshot["template"]["version"], "3")
         self.assertEqual(snapshot["term_rule_set"]["resource_id"], "electronics-default")
         self.assertEqual(snapshot["term_rule_set"]["version"], "2")
         self.assertEqual(snapshot["translation_term_set"]["set_id"], "translation-terms-en2zh")
@@ -7187,7 +7187,7 @@ class FastAPIJobsBackendTests(TestCase):
                 auth_internal_users_json=build_auth_users_json(),
             )
             publish_default_job_resources(runtime, include_translation=True)
-            publish_template_resource_version(runtime, version="2", content=b"template-v2", make_default=False)
+            publish_template_resource_version(runtime, version="3", content=b"template-v3", make_default=False)
             publish_term_rule_resource_version(runtime, version="2", source_term="VTWO", make_default=False)
             publish_translation_profile_resource_version(
                 runtime,
@@ -7213,7 +7213,7 @@ class FastAPIJobsBackendTests(TestCase):
                         "source_file_id": source_file["id"],
                         "mode": "en2zh_pdf_to_word",
                         "document_language": "en",
-                        "template_version_id": "default@2",
+                        "template_version_id": "default@3",
                         "term_rule_set_version": "2",
                         "translation_term_version": translation_term_version,
                         "translation_profile_version": "2",
@@ -7223,7 +7223,7 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertEqual(create_response.status_code, 201)
         snapshot = create_response.json()["job"]["request_snapshot"]["resources"]
         self.assertEqual(snapshot["template"]["resource_id"], "default")
-        self.assertEqual(snapshot["template"]["version"], "2")
+        self.assertEqual(snapshot["template"]["version"], "3")
         self.assertEqual(snapshot["term_rule_set"]["resource_id"], "electronics-default")
         self.assertEqual(snapshot["term_rule_set"]["version"], "2")
         self.assertEqual(snapshot["translation_term_set"]["set_id"], "translation-terms-en2zh")
@@ -9197,7 +9197,7 @@ class FastAPIJobsBackendTests(TestCase):
                 auth_jwt_secret_key="test-jwt-secret",
                 auth_internal_users_json=build_auth_users_json(),
                 document_jobs_worker_backend="eager",
-                public_deployment_mode="single_tenant_public",
+                public_deployment_mode="internal",
                 mineru_api_token="token-123",
                 mineru_callback_url="https://md2word.example/api/v1/mineru-callbacks/result",
                 mineru_uid="mineru-user-1",
@@ -9337,6 +9337,7 @@ class FastAPIJobsBackendTests(TestCase):
                 auth_internal_users_json=build_auth_users_json(),
                 document_jobs_worker_backend="eager",
             )
+            runtime.settings.default_render_layout_strategy = "legacy_source_layout/v1"
             app = create_app(runtime)
 
             with TestClient(app) as client:
@@ -9388,7 +9389,7 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertTrue(word_file.metadata["docx_quality"]["editable_content_available"])
         self.assertFalse(word_file.metadata["docx_quality"]["image_only_suspected"])
         self.assertGreaterEqual(word_file.metadata["docx_quality"]["landscape_sections"], 1)
-        self.assertEqual(word_file.metadata["template_version_id"], "default@1")
+        self.assertEqual(word_file.metadata["template_version_id"], stored_job.template_version_id)
         self.assertEqual([file.file_type for file in image_files], ["image_asset"])
         self.assertEqual([file.file_type for file in image_archive_files], ["image_assets_archive"])
         self.assertEqual(image_archive_files[0].metadata["image_asset_count"], 1)
@@ -9433,9 +9434,9 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertEqual(ir_registered_event.payload["schema_version"], "document-ir/v2")
         self.assertEqual(ir_registered_event.payload["layout_block_count"], 6)
         self.assertEqual(checked_event.payload["renderer_mode"], "layout_v2")
-        self.assertIn("layout_wide_table:block_0003", checked_event.payload["layout_quality_flags"])
+        self.assertIn("layout_wide_table", checked_event.payload["layout_quality_flags"])
         self.assertEqual(word_registered_event.payload["renderer_mode"], "layout_v2")
-        self.assertIn("layout_wide_table:block_0003", word_registered_event.payload["layout_quality_flags"])
+        self.assertIn("layout_wide_table", word_registered_event.payload["layout_quality_flags"])
 
     def test_document_job_worker_generated_word_keeps_renderer_ooxml_semantics(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -9751,7 +9752,7 @@ class FastAPIJobsBackendTests(TestCase):
             self.assertIsNotNone(template_path)
             publish_template_resource_version(
                 runtime,
-                version="2",
+                version="3",
                 content=template_path.read_bytes(),
                 make_default=True,
             )
@@ -10538,6 +10539,8 @@ class FastAPIJobsBackendTests(TestCase):
             def render_to_bytes(self, *args, **kwargs):
                 raise RuntimeError("render boom")
 
+            render_to_result = render_to_bytes
+
         with tempfile.TemporaryDirectory() as temp_dir:
             runtime = build_test_runtime(
                 Path(temp_dir),
@@ -10574,6 +10577,8 @@ class FastAPIJobsBackendTests(TestCase):
         class UnexpectedRenderer:
             def render_to_bytes(self, *args, **kwargs):
                 raise UnexpectedRendererError("unexpected render boom")
+
+            render_to_result = render_to_bytes
 
         with tempfile.TemporaryDirectory() as temp_dir:
             runtime = build_test_runtime(

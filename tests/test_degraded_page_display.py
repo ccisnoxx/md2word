@@ -32,19 +32,24 @@ class DegradedPageDisplayApiTests(TestCase):
                 Path(directory), auth_jwt_secret_key="test-jwt-secret",
                 auth_internal_users_json=fixtures.build_auth_users_json(), document_jobs_worker_backend="eager",
             )
+            # 显式切到 legacy_source_layout/v1 + 翻译模式，命中整页验证降级而非单栏对象级表格结构恢复。
+            runtime.settings.default_render_layout_strategy = "legacy_source_layout/v1"
             service = runtime.document_job_execution_service
+            service.translation_batches.deps.document_ir_translation_service = DocumentIRTranslationService(
+                fixtures.FakeDocumentJobTranslationProvider()
+            )
             service.document_ir_service.page_rasterizer = _FakeRasterizer()
             with TestClient(create_app(runtime)) as client:
                 headers = fixtures.build_auth_header(client)
                 source = fixtures.FastAPIJobsBackendTests._upload_source_pdf(self, client, headers)
                 service.fake_mineru_client.result_zip_bytes = _zip(_three_pages())
                 degraded_id = client.post("/api/v1/document-jobs", headers=headers,
-                                          json={"source_file_id": source["id"]}).json()["job_id"]
+                                          json={"source_file_id": source["id"], "translation_mode": "en2zh"}).json()["job_id"]
                 service.fake_mineru_client.result_zip_bytes = _zip(
                     [{"type": "text", "text": f"Page {index}", "page_idx": index} for index in range(3)])
                 second = fixtures.FastAPIJobsBackendTests._upload_source_pdf(self, client, headers)
                 clean_id = client.post("/api/v1/document-jobs", headers=headers,
-                                       json={"source_file_id": second["id"]}).json()["job_id"]
+                                       json={"source_file_id": second["id"], "translation_mode": "en2zh"}).json()["job_id"]
                 detail = client.get(f"/api/v1/document-jobs/{degraded_id}", headers=headers).json()
                 clean = client.get(f"/api/v1/document-jobs/{clean_id}", headers=headers).json()
                 queue = client.get("/api/v1/document-job-incidents", headers=headers).json()
@@ -95,6 +100,7 @@ class DegradedSourceTranslationTests(TestCase):
             document = execution.document_ir_service.convert_zip(
                 zip_path, job_id="job", source_file_id=source_pdf.id, document_language="en",
                 placeholder_source_loader=lambda: PdfCropSource(source_pdf.id, checksum(pdf), pdf),
+                translation_item_scope="annotations-v1",
             ).document
             job = execution._register_source_ir_and_enqueue_translation(
                 job, raw_file=raw, document_ir=document, image_file_ids=[], image_archive_file=None, trace_id=None)

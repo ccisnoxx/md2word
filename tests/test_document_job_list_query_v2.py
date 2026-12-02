@@ -256,10 +256,12 @@ class ListSqlV2Tests(TestCase):
     def test_missing_projection_identity_error_and_decode_bound(self):
         from app.domains.document_jobs.list_query import DocumentJobListProjectionUnavailable
         self.seed([bound_job(word("w", "a")), job("b"), job("c")], [word("w", "a")])
-        with patch.object(DocumentJobRecord, "model_validate_json", wraps=DocumentJobRecord.model_validate_json) as decode:
+        with patch.object(DocumentJobRecord, "model_validate_json", wraps=DocumentJobRecord.model_validate_json) as decode_json, patch.object(
+            DocumentJobRecord, "model_validate", wraps=DocumentJobRecord.model_validate) as decode:
             self.run_query(replace(self.query, page_size=1))
-            self.assertEqual(decode.call_count, 1)
-        with patch.object(DocumentJobRecord, "model_validate_json", side_effect=AssertionError("不应解码")):
+            self.assertEqual(decode_json.call_count + decode.call_count, 1)
+        with patch.object(DocumentJobRecord, "model_validate_json", side_effect=AssertionError("不应解码")), patch.object(
+            DocumentJobRecord, "model_validate", side_effect=AssertionError("不应解码")):
             self.assertEqual(self.run_query(replace(self.query, page=99)).items, [])
         projection = json.loads(document_file_review_storage_from_raw(word("wrong", "a").model_dump(mode="json"))[0])
         self.connection.execute("UPDATE document_files SET review_query_json=?", (json.dumps(projection),))
