@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "核验零 DDL、锁外对象 I/O、发布保护不可删及三后端仓储行为一致。"}
+{"file": ".trellis/spec/backend/document-job-mode-contract.md", "reason": "核验删除中/失败状态隔离与取消对账不破坏终态与发布保护。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "核验 S3 删除三层安全门控与 API/Worker 启动恢复职责边界。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核验 S3/取消/恢复脱敏摘要不泄露密钥、URL 或原始异常正文。"}
+{"file": ".trellis/spec/frontend/ui-quality-guidelines.md", "reason": "核验删除重试、取消对账与启动恢复前端展示及类型零错误。"}
+{"file": ".trellis/tasks/12-02-batch4-lifecycle-storage-and-readiness/prd.md", "reason": "逐条核对 R1~R6、AC1~AC7 与范围外边界。"}
+{"file": ".trellis/tasks/12-02-batch4-lifecycle-storage-and-readiness/design.md", "reason": "核对实现与设计契约、兼容策略及紧急回滚开关完全一致。"}
