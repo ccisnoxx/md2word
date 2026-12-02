@@ -294,3 +294,42 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 规划第四批（P1-07/P1-08/P1-09/P2-10/P2-11/P2-12）：删除状态机、历史产物全覆盖、S3 物理删除闭环、孤儿产物对账、外部取消传播与启动恢复就绪态。
+
+
+## Session 71: 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态
+
+**Date**: 2026-12-02
+**Task**: 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态
+**Branch**: `main`
+
+### Summary
+
+完成第四批（12-02-batch4-lifecycle-storage-and-readiness）全部 6 项问题（P1-07/P1-08/P1-09/P2-10/P2-11/P2-12）实施、定向验收、本地单笔提交与 Trellis 归档。
+
+### Main Changes
+
+- 实现任务删除状态机（active/deleting/delete_failed/deleted），支持失败重试、并发 409 保护与删除计划失败明细落库（P1-07）
+- 扩展任务删除与孤儿产物对账服务（OrphanReconciliationService），覆盖全历史多代产物与非权威落盘清扫，并新增运维 CLI 与 API（P1-08/P2-10）
+- 闭合 S3 物理删除链路（单对象、前缀列表/删除、陈旧分片上传清理）并移除 S3 物理删除拦截（P1-09）
+- 实现任务取消主动传播与终态并发结算审计（cancellation_settlement），新增启动恢复就绪态追踪与 /health/ready、/ops/overview 暴露（P2-11/P2-12）
+- 同步更新 OpenAPI 导出快照与前端任务详情/文件清理状态展示
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `daff60c3` | (see git log) |
+| `493cd092` | (see git log) |
+
+### Testing
+
+- [OK] 后端 compileall、34 项第四批专项单测、16 项存储/留存单测、7 项 FastAPI 集成测试与 10 项 OpenAPI 导出校验全部通过
+- [OK] 前端 28 项 Vitest 单测与 npm run build 通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 完成第五批（P2-09 语料巡检扩建与固定组合回归矩阵）Trellis 规划并等待确认
