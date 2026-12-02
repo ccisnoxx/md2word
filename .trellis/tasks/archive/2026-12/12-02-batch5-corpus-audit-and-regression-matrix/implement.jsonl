@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "后端质量标准、仓库卫生脱敏红线、DOCX 渲染验证与最小有效验证纪律。"}
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "Word 生成规则、严格单栏、宽表横向节、可编辑转录回退与持久化验真合同。"}
+{"file": ".trellis/spec/backend/translation-integrity-validator.md", "reason": "翻译占位符 {{MD2W_PT_v1_n_k}} 与技术 token 守恒规则，确保离线确定性翻译替身完全走通真实校验。"}
+{"file": ".trellis/spec/backend/document-job-mode-contract.md", "reason": "五种任务模式、生命周期状态、取消对账与删除状态机契约，用于故障注入组合矩阵断言。"}
+{"file": "docs/dev/multi-vendor-corpus-audit-and-semantics-workflow.md", "reason": "现有多品牌离线语料巡检文档，需与第五批多格式/多模式/9项实物检查同步更新。"}
+{"file": ".trellis/tasks/12-02-batch5-corpus-audit-and-regression-matrix/design.md", "reason": "第五批 P2-09 语料巡检扩建、9 项 DOCX 实物校验与固定离线组合回归矩阵设计方案。"}

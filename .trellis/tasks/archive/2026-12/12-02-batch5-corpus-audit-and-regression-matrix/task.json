@@ -1,0 +1,45 @@
+{
+  "id": "batch5-corpus-audit-and-regression-matrix",
+  "name": "batch5-corpus-audit-and-regression-matrix",
+  "title": "第五批稳定化：语料巡检扩建与固定离线组合回归矩阵（P2-09）",
+  "description": "解决 P2-09 并固化审计第 8 节离线回归矩阵：扩展 run_corpus_audit.py 覆盖 legacy/v2/premerged MinerU 输入、离线多翻译方向与表格上下文模式、9 项 DOCX 物理 XML 自动校验；新建跨模块组合回归与故障注入测试矩阵及按需本地回归矩阵运行器（严格遵守 AGENTS.md 不新增 GitHub Actions/CI/分支保护，显式排除 P1-10）。",
+  "status": "completed",
+  "dev_type": "backend",
+  "scope": "corpus-audit-and-regression-matrix",
+  "package": "scripts,tests,docs",
+  "priority": "P2",
+  "creator": "777",
+  "assignee": "777",
+  "createdAt": "2026-12-02",
+  "completedAt": "2026-12-02",
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "scripts/dev/docx_physical_audit.py",
+    "scripts/dev/formal_mineru_conversion.py",
+    "scripts/dev/run_corpus_audit.py",
+    "scripts/dev/run_regression_matrix.py",
+    "tests/test_docx_physical_audit.py",
+    "tests/test_datasheet_semantics_and_corpus_audit.py",
+    "tests/test_combination_regression_matrix.py",
+    "tests/test_fault_injection_regression_matrix.py",
+    "tests/test_regression_matrix_runner.py",
+    "docs/dev/multi-vendor-corpus-audit-and-semantics-workflow.md",
+    ".trellis/spec/backend/quality-guidelines.md"
+  ],
+  "notes": "待用户审阅确认 prd.md、design.md、implement.md 及四项策略确认点后再执行 task.py start。严格遵守 AGENTS.md 不新增 GitHub Actions/CI/分支保护（显式排除 P1-10）。",
+  "meta": {
+    "audit_items": [
+      "P2-09"
+    ],
+    "excluded_audit_items": [
+      "P1-10"
+    ]
+  }
+}
