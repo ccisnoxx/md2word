@@ -747,13 +747,11 @@ class MinerUExecution:
         *,
         should_cancel: Callable[[], bool],
     ) -> None:
-        """仅当客户端支持 should_cancel 参数时透传，保持兼容既有测试桩。"""
+        """仅当客户端显式声明 should_cancel 参数时透传，避免 MagicMock 等通配 **kwargs 包装器向旧 2 参数实现误传关键字。"""
         download_fn = client.download_result_zip
         try:
             params = inspect.signature(download_fn).parameters
-            supports_cancel = "should_cancel" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            supports_cancel = "should_cancel" in params
         except (TypeError, ValueError):
             supports_cancel = False
         if supports_cancel:
