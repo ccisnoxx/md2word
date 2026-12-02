@@ -316,14 +316,45 @@ class DocumentJobTranslationQa:
             return {}, {}, "ai_debug_archive_expired"
         source_texts: dict[str, str] = {}
         ai_translation_texts: dict[str, str] = {}
+        chunked_sources: dict[str, dict[int, tuple[str, str, str]]] = {}
+        chunked_translations: dict[str, dict[int, tuple[str, str, str]]] = {}
         for file in available_files:
             payload = self._read_json_file(file)
             if payload is None:
                 continue
             prompt = self._read_record(payload.get("prompt")) or {}
             response = self._read_record(payload.get("response")) or {}
+            chunk_meta = self._read_record(payload.get("chunk_execution"))
+            if chunk_meta is not None:
+                parent_item_id = self._read_string(chunk_meta.get("parent_item_id"))
+                chunk_index = self._read_optional_int(chunk_meta.get("chunk_index"))
+                leading_ws = self._read_string(chunk_meta.get("leading_ws")) or ""
+                trailing_ws = self._read_string(chunk_meta.get("trailing_ws")) or ""
+                if parent_item_id is not None and chunk_index is not None:
+                    chunk_id = f"{parent_item_id}#c{chunk_index:04d}"
+                    prompt_map = self._items_text_map(prompt.get("items"))
+                    response_map = self._items_text_map(response.get("items"))
+                    if chunk_id in prompt_map:
+                        chunked_sources.setdefault(parent_item_id, {})[chunk_index] = (
+                            leading_ws, prompt_map[chunk_id], trailing_ws,
+                        )
+                    if chunk_id in response_map:
+                        chunked_translations.setdefault(parent_item_id, {})[chunk_index] = (
+                            leading_ws, response_map[chunk_id], trailing_ws,
+                        )
+                    continue
             source_texts.update(self._items_text_map(prompt.get("items")))
             ai_translation_texts.update(self._items_text_map(response.get("items")))
+        for parent_item_id, parts_by_index in chunked_sources.items():
+            source_texts[parent_item_id] = "".join(
+                f"{leading}{text}{trailing}"
+                for _index, (leading, text, trailing) in sorted(parts_by_index.items())
+            )
+        for parent_item_id, parts_by_index in chunked_translations.items():
+            ai_translation_texts[parent_item_id] = "".join(
+                f"{leading}{text}{trailing}"
+                for _index, (leading, text, trailing) in sorted(parts_by_index.items())
+            )
         if not source_texts and not ai_translation_texts:
             return {}, {}, "ai_debug_archive_no_text"
         return source_texts, ai_translation_texts, None

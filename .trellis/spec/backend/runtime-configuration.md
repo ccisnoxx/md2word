@@ -72,12 +72,39 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
 
 只有 `FileNotFoundError` 表示配置中心尚未接管；其他读取或解析失败必须继续作为明确错误传播，禁止从运行时文件和环境变量拼接绑定。
 
-## Scenario: Poppler 门禁与页面降级策略
+## Scenario: Poppler 门禁、单栏渲染策略、降级预算与代次配额
 
 - 生产判断只有 `Settings.production_like` 一处：`APP_ENV` 不属于 `dev`、`local`、`test`，或 `PUBLIC_DEPLOYMENT_MODE=single_tenant_public`。
 - `pdf_crop.poppler_tools_available()` 是工具判断的唯一实现。生产环境缺失时 `/health/ready` 报阻断项 `pdf_crop_tools_missing`，`run_document_worker.main()` 在启动 Celery 前抛错；开发环境只告警。不得放进 `worker_ready` 信号：Celery 的 `Signal.send` 会捕获接收方异常，Worker 仍继续运行。
-- `PAGE_DEGRADATION_MAX_RATIO`（默认 0.5，范围 `(0, 1]`）、`PAGE_DEGRADATION_ALLOW_SINGLE_PAGE`（默认 false）由 `build_runtime` 经 `app/composition/document_pipeline.py` 构造为 `PageDegradationPolicy` 并注入 converter，Worker 读取同一实例。单页文档只看开关，不看比例。
-- `RENDER_DEGRADATION_MAX_ATTEMPTS`（默认 5，范围 `0..20`）限制渲染阶段降级轮数；非法值在 `Settings` 构造时被拒绝。
+- `DEFAULT_RENDER_LAYOUT_STRATEGY`（默认 `"strict_single_column/v1"`，可选 `"single_column_flow/v1"` / `"legacy_source_layout/v1"`）控制新任务默认冻结的 Word 输出排版策略；历史已冻结任务继续按其 `request_snapshot.layout_strategy`（缺失为 `legacy_source_layout/v1`）执行与验真。
+- `RENDER_WIDE_TABLE_LANDSCAPE_ENABLED`（默认 `true`）控制新建任务在 `strict_single_column/v1` 下是否冻结启用超宽表自动单表横向单栏节（`request_snapshot.wide_table_landscape_enabled`；历史无此键的任务默认 `false` 保持零漂移，且在 `single_column_flow/v1` / `legacy_source_layout/v1` 下不生效）。
+- 图片双层资源预算配置（全部在 `Settings` 构造时强校验，经 `Settings.image_resource_budget()` 封装为不可变 `ImageResourceBudget` 并同步注入入库 `MinerUToDocumentIRService` 与渲染 `DocumentIRRenderOptions`）：
+  - `IMAGE_MAX_PIXELS`（默认 `25_000_000`，范围 `100_000..100_000_000`）：单图像素软上限（入库超限触发确定性等比缩放；硬解压炸弹红线仍为 `89_478_485`，超红线在 `load()` 前直接拒收）。
+  - `IMAGE_MAX_WIDTH` / `IMAGE_MAX_HEIGHT`（默认各 `12_000`，范围 `256..32_768`）：单图单边像素上限。
+  - `IMAGE_MAX_DECODED_BYTES`（默认 `64 MiB`，范围 `1 MiB..512 MiB`）：单图及并排图片组估算解码内存上限。
+  - `IMAGE_MAX_GROUP_BYTES`（默认 `32 MiB`，范围 `1 MiB..256 MiB`）：并排图片组原始字节总上限，超限时在 `single_column_readable/v2` 下退回流式顺序单图（`image_group_budget_exceeded`）。
+  - `DOCX_MAX_MEDIA_BYTES`（默认 `128 MiB`，范围 `4 MiB..512 MiB`）：单份 DOCX 累计嵌入媒体字节硬上限（含正文图、占位图、页眉 Logo），超限以 `ir_docx_integrity:docx_media_budget_exceeded` 失败关闭。
+- `PAGE_DEGRADATION_MAX_RATIO`（默认 `0.5`，范围 `(0, 1]`）、`PAGE_DEGRADATION_ALLOW_SINGLE_PAGE`（默认 `false`）由 `build_runtime` 经 `app/composition/document_pipeline.py` 构造为 `PageDegradationPolicy` 并注入 converter，Worker 读取同一实例。单页文档只看开关，不看比例。
+- 渲染降级预算配置（均在 `Settings` 构造时强校验）：
+  - `RENDER_DEGRADATION_MAX_ATTEMPTS`（默认 `5`，范围 `0..20`）：设为 `0` 时关闭全部渲染阶段降级（含单栏对象预检与写期对象/页级降级）；非零时约束页级降级轮数上限。
+  - `RENDER_OBJECT_DEGRADATION_MAX_ROUNDS`（默认 `32`，范围 `1..32`）：约束单栏策略族写期对象级降级的动态轮数硬上限，与 `review_content.py::MAX_DEGRADATION_CHAIN_HOPS = 32` 对齐。
+  - `RENDER_DEGRADATION_TIME_BUDGET_SECONDS`（默认 `120.0`，范围 `1.0..600.0`）：约束单次任务渲染对象预检与写期降级重渲染的累计耗时预算；超预算时失败关闭，不输出未经验真的残缺 DOCX。
+- 任务失败重试与人工新代配额配置（零 DDL 迁移，新计数存入 `DocumentJobRecord` JSON `payload`，`retry_count` 保持单调总代次号）：
+  - `P0_DOCUMENT_JOB_MAX_RETRIES`（默认 `2`）：约束单个任务在**当前人工代次内**的技术失败重试上限（`current_generation_retry_count`）；人工新代接纳后归零，不因技术重试耗尽人工新代机会。
+  - `DOCUMENT_JOB_MAX_MANUAL_GENERATIONS`（默认 `5`，范围 `0..20`）：约束任务允许的人工新代上限（`manual_generation_count`，覆盖普通新代与 `replay_table_value_columns` 同包重放）。
+  - `DOCUMENT_JOB_MAX_TOTAL_GENERATIONS`（默认 `20`，范围 `1..50`）：约束任务 `retry_count` 单调总代次的安全硬上限，同时保护失败重试与人工新代。
+- 翻译超长单元、表格上下文三态与大文档复核索引缓存配置（均在 `Settings` 构造时强校验，零 DDL，均可按需即时回滚）：
+  - `TRANSLATION_OVERSIZED_ITEM_POLICY`（默认 `"split_or_preserve"`，可选 `"strict"`）：控制不可安全拆分的超长受保护翻译单元策略；设为 `"strict"` 即刻退回失败关闭（`translation_request_budget_exceeded`）。
+  - `TRANSLATION_MAX_CHUNKS_PER_ITEM`（默认 `32`，范围 `2..256`）：单个超长翻译单元允许拆分的最大分片数上限。
+  - `TRANSLATION_TABLE_CONTEXT_MODE`（默认 `"best_effort"`，可选 `"off"` / `"strict"`）：表格翻译上下文三态总开关；未显式覆盖时兼容旧 `TRANSLATION_TABLE_CONTEXT_ENABLED`（`false -> "off"`，`true -> "best_effort"`），统一通过 `Settings.effective_translation_table_context_mode` 解析。
+  - `TRANSLATION_TABLE_CONTEXT_MAX_TABLE_CHARS`（默认 `64_000`，范围 `1024..2_000_000`）：单张表格完整上下文字符预算上限，`best_effort` 下超限逐表回退。
+  - `REVIEW_MANIFEST_CACHE_SIZE`（默认 `16`，范围 `0..128`）：进程内 `ReviewManifestCache` 有界 LRU 槽位数；设为 `0` 即刻关闭缓存退回逐次构建。
+- **第四批删除、孤儿对账、取消对账与启动恢复配置**（`app/core/config.py`）：
+  - `INTEGRATION_S3_DELETION_ENABLED`（默认 `false`）、`INTEGRATION_S3_DELETION_DRY_RUN`（默认 `true`）、`INTEGRATION_S3_DELETION_KILL_SWITCH`（默认 `false`）：S3 物理删除与 Multipart 中止三层安全门控，默认安全关闭，仅 `ENABLED=true && DRY_RUN=false && !KILL_SWITCH` 时进入真实删除模式。
+  - `FILE_DELETION_CLAIM_LEASE_SECONDS`（默认 `300`，范围 `10..86400`）与 `DOCUMENT_JOB_DELETION_LEASE_SECONDS`（默认 `300`，范围 `10..86400`）：单文件与任务级删除状态机租约超时阈值，超期允许 Admin 续删或孤儿对账接管。
+  - `ORPHAN_RECONCILIATION_GRACE_SECONDS`（默认 `3600`，范围 `0..31536000`）：孤儿扫描与对账默认宽限期，防误删正在写入的临时产物。
+  - `CANCELLATION_SETTLEMENT_ALERT_AFTER_SECONDS`（默认 `600`，范围 `10..86400`）：取消任务停留在 `pending_settlement` 超期触发 `/health/ops-alerts` 告警阈值。
+  - `STARTUP_RECOVERY_MODE`（默认 `"background"`，可选 `"background" | "blocking" | "disabled"`）与 `STARTUP_RECOVERY_GATE_READY`（默认 `false`）：控制 API 启动恢复执行方式及是否把未完成/失败纳入 `/health/ready` 与新建任务阻断门禁；`/health/live` 恒返回 200。
 
 ## API 初始化和 Worker 装配
 
@@ -95,6 +122,7 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
 - API 依次准备存储目录和 schema、装配服务、导入配置内部用户、执行验收记录、翻译术语、术语规则、翻译 Profile 和模板的现有 bootstrap。保持后端适用条件和现有默认指针规则。
 - Worker 子进程首次执行文档或翻译批次任务时构造 Runtime，成功后以当前 PID 复用。MinerU 和 AI Provider 的有效配置仍在实际调用时解析。file/SQLite 路径每次读取最新模板清单，MySQL 继续使用模板目录仓储和资源版本。
 - Worker 主进程仅在轮询模式执行 `worker_ready` 恢复，使用独立装配得到的运行时调用 `run_startup_recovery(trace_id="worker_startup", polling_only=True)`。该业务恢复可以写事件并续投，子进程任务也可正常写入业务状态。
+- API `lifespan` 按 `STARTUP_RECOVERY_MODE`（`background`/`blocking`/`disabled`）驱动 `DocumentJobRecoveryService.run_startup_recovery` 并统一经线程安全 `StartupRecoveryStateTracker` 暴露至 `/health/ready`（`startup_recovery_status` / `startup_recovery_ready` / `startup_recovery`）与 `/health/ops-alerts`；顶层异常在 tracker 记为脱敏 `failed`，绝不丢弃后台任务异常。测试：`tests/test_startup_recovery_readiness.py`、`tests/test_worker_template_bootstrap.py`。
 
 ### 4. 失败处理
 

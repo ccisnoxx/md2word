@@ -494,12 +494,14 @@ def cancel_document_job(
         target_id=job.id,
         trace_id=trace_id,
     )
+    job_response = build_document_job_response(runtime, user, job)
     return DocumentJobCancelResponse(
         job_id=job.id,
         status=job.status,
         stage=job.stage,
         canceled_at=job.canceled_at,
-        job=build_document_job_response(runtime, user, job),
+        cancellation_settlement=job_response.cancellation_settlement,
+        job=job_response,
     )
 
 
@@ -537,6 +539,7 @@ def delete_document_job(
         reason=plan.job.delete_reason,
         details={
             "preview_hash": payload.preview_hash,
+            "deletion_state": plan.job.effective_deletion_state,
             "totals": plan.totals,
             "safety": plan.safety,
         },

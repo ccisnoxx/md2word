@@ -48,7 +48,7 @@
           下载草稿
         </el-button>
         <el-tooltip
-          v-if="isAdmin && !isTranslationJob && tableSemanticsFindingsCount > 0 && effectiveActions?.new_generation"
+          v-if="isAdmin && !isTranslationJob && tableSemanticsActionableFindingsCount > 0 && effectiveActions?.new_generation"
           :disabled="canRequestNewGeneration || !newGenerationDisabledReason"
           :content="newGenerationDisabledReason"
           placement="bottom"
@@ -58,14 +58,25 @@
               size="small"
               type="primary"
               plain
-              :loading="tablesLoadingMore"
+              :loading="issueTablesLoading"
               :disabled="!canRequestNewGeneration || !expectedSource"
               @click="openTableValueReviewDrawer"
             >
-              表格值列核定模式 ({{ tableSemanticsFindingsCount }})
+              进入表格值列核定 ({{ tableSemanticsActionableFindingsCount }})
             </el-button>
           </span>
         </el-tooltip>
+        <el-button
+          v-else-if="isAdmin && !isTranslationJob && tableSemanticsFindingsCount > 0"
+          size="small"
+          type="info"
+          plain
+          :loading="issueTablesLoading"
+          :disabled="!expectedSource"
+          @click="openTableValueReviewDrawer"
+        >
+          查看表格语义问题（仅只读，{{ tableSemanticsReadonlyFindingsCount || tableSemanticsFindingsCount }}）
+        </el-button>
         <el-tooltip
           v-if="isAdmin && effectiveActions?.new_generation"
           :disabled="canRequestNewGeneration || !newGenerationDisabledReason"
@@ -116,6 +127,8 @@
             :blocks-error="blocksError"
             @select-block="handleSelectBlock"
             @load-more="loadBlocks(true)"
+            @search="loadBlocks(false)"
+            @locate-query="handleLocateOutlineQuery"
           />
         </div>
 
@@ -130,8 +143,10 @@
             :table-ref-object-urls="tableRefObjectUrls"
             :table-ref-loading="tableRefLoading"
             :table-ref-errors="tableRefErrors"
+            :table-findings-pages="tableFindingsPages"
             :is-translation-job="isTranslationJob"
             @load-more-detail="loadBlockDetail(selectedBlockId, true)"
+            @load-more-table-findings="loadMoreTableFindings"
             @open-lightbox="openLightbox"
             @propose-term="openTermProposal"
           />
@@ -199,6 +214,8 @@
           :blocks-error="blocksError"
           @select-block="handleDrawerSelectBlock"
           @load-more="loadBlocks(true)"
+          @search="loadBlocks(false)"
+          @locate-query="handleLocateOutlineQuery"
         />
       </div>
     </el-drawer>
@@ -259,7 +276,13 @@
       :controller="tableValueReview"
       :table-references="allTableReferences"
       :table-ref-object-urls="tableRefObjectUrls"
+      :table-ref-loading="tableRefLoading"
+      :table-ref-errors="tableRefErrors"
+      :has-more-issue-tables="hasMoreIssueTables"
+      :loading-more-issue-tables="issueTablesLoading"
       :latest-expected-source="expectedSource"
+      @load-more-issue-tables="handleLoadMoreIssueTables"
+      @request-fragment-reference="handleRequestFragmentReference"
     />
   </main>
 </template>
@@ -349,13 +372,16 @@ const {
   currentReview,
   tableSemanticsReportSha256,
   tableSemanticsFindingsCount,
+  tableSemanticsActionableFindingsCount,
+  tableSemanticsReadonlyFindingsCount,
   mustTickTableSemanticsToApprove,
   canSubmitReview,
   effectiveActions,
   canRequestNewGeneration,
   newGenerationDisabledReason,
   previewPages,
-  hasMoreTables,
+  hasMoreIssueTables,
+  issueTablesResponse,
   hasMorePages,
   hasMorePreviewPages,
   currentPreviewPage,
@@ -366,6 +392,7 @@ const {
   tableRefObjectUrls,
   tableRefLoading,
   tableRefErrors,
+  tableFindingsPages,
   reviewHistory,
   reviewHistoryOpen,
   reviewHistoryLoading,
@@ -373,7 +400,7 @@ const {
   loading,
   blocksLoading,
   blockDetailLoading,
-  tablesLoadingMore,
+  issueTablesLoading,
   pagesLoadingMore,
   previewLoadingMore,
   submittingReview,
@@ -383,14 +410,17 @@ const {
   blocksError,
   blockDetailError,
   previewError,
-  tablesError,
+  issueTablesError,
   pagesError,
   reviewSubmitError,
   reviewConflictActive,
   loadAll,
   loadBlocks,
+  locateBlock,
   loadBlockDetail,
-  ensureAllTablesLoaded,
+  loadSemanticsIssueTables,
+  ensureTableReferenceImageForFragment,
+  loadMoreTableFindings,
   loadMoreQualityPages,
   selectBlock,
   setPreviewPageIndex,
@@ -506,23 +536,62 @@ function openNewGenerationDialog(): void {
   newGenerationAction.open(expectedSource.value);
 }
 
+async function handleLocateOutlineQuery(rawQuery: string): Promise<void> {
+  const query = rawQuery.trim();
+  if (!query) {
+    return;
+  }
+  const target = query.startsWith("blk_") || query.startsWith("block_")
+    ? { blockId: query }
+    : query.startsWith("tbl_") || query.startsWith("table_")
+      ? { tableId: query }
+      : { q: query };
+  const ok = await locateBlock(target, { syncQuery: true });
+  if (ok) {
+    outlineDrawerOpen.value = false;
+    if (mobilePane.value === "outline") {
+      mobilePane.value = "content";
+    }
+  }
+}
+
 async function openTableValueReviewDrawer(): Promise<void> {
   if (!expectedSource.value) {
     return;
   }
-  if (hasMoreTables.value) {
-    const loadedAll = await ensureAllTablesLoaded();
-    if (!loadedAll) {
-      ElMessage.warning(
-        tablesError.value?.message || "表格质量列表未能完整加载，请先刷新工作台后再进入值列核定模式。",
-      );
-      return;
-    }
+  // 直接通过服务端 finding_code 过滤 + include_cell_grid=false 分页拉取待核定问题表，避免全表扫描触发大文档页数上限。
+  const issueTableItems = await loadSemanticsIssueTables(false);
+  if (!issueTableItems) {
+    ElMessage.warning(
+      issueTablesError.value?.message || "待核定表格列表加载失败，请先刷新工作台后重试。",
+    );
+    return;
   }
-  tableValueReview.open(tablesResponse.value?.items ?? [], expectedSource.value, {
-    reportSha256: tablesResponse.value?.report?.report_sha256 ?? tableSemanticsReportSha256.value,
-    generation: tablesResponse.value?.source?.generation ?? expectedSource.value.generation,
+  tableValueReview.open(issueTableItems, expectedSource.value, {
+    reportSha256:
+      issueTablesResponse.value?.report?.report_sha256
+      ?? tablesResponse.value?.report?.report_sha256
+      ?? tableSemanticsReportSha256.value,
+    generation:
+      issueTablesResponse.value?.source?.generation
+      ?? tablesResponse.value?.source?.generation
+      ?? expectedSource.value.generation,
   });
+}
+
+async function handleLoadMoreIssueTables(): Promise<void> {
+  const added = await loadSemanticsIssueTables(true);
+  if (!added) {
+    if (issueTablesError.value) {
+      ElMessage.warning(issueTablesError.value.message);
+    }
+    return;
+  }
+  tableValueReview.appendTables(added);
+}
+
+function handleRequestFragmentReference(fragmentId: string): void {
+  void ensureTableReferenceImageForFragment(fragmentId);
 }
 </script>
 

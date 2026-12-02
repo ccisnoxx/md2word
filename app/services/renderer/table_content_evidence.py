@@ -6,13 +6,18 @@ from xml.etree import ElementTree as ET
 import hashlib
 import zipfile
 from typing import Any
+from docx.shared import Emu
 from app.services.document_ir.integrity import is_visible_body_block
 from app.services.document_ir.models import DocumentIR
 from app.services.renderer.logical_table_plan import (
     TABLE_RENDERING_VERSION, TABLE_RENDERING_POLICY, LogicalTableRenderPlan,
     QUALITY_BLOCKERS, QUALITY_WARNINGS,
 )
-from app.services.renderer.table_renderer import iter_grid_rows
+from app.services.renderer.table_renderer import (
+    compute_table_layout_policy_dict,
+    iter_grid_rows,
+    section_usable_dimensions_from_sect_pr,
+)
 from app.services.tables.evidence import (
     EvidenceFlag, FragmentOutput, NativeOutput, PlaceholderEvidence, ReferenceEvidence, TableEvidence,
     TableEvidenceError, ValueColumnCorrectionEvidence, WordTableObservation, aggregate_table_evidence, flags_status,
@@ -23,7 +28,10 @@ from app.services.tables.quality import LegacyValueColumnReplay, TableValidation
 from app.services.tables.validator import validate_document_tables
 from app.services.document_ir.table_reference_assets import decode_table_references
 from app.services.document_ir.table_placeholder import (
-    decode_placeholders, missing_notice_table_block_ids, missing_notice_table_pointers,
+    decode_placeholders,
+    editable_transcript_table_pointers,
+    missing_notice_table_block_ids,
+    missing_notice_table_pointers,
 )
 _NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 _W = "{" + _NS["w"] + "}"
@@ -33,8 +41,27 @@ def _row_flag_enabled(row: Any, name: str) -> bool:
     return marker is not None and marker.get(_W + "val", "true").lower() not in {"0", "false", "off"}
 
 
+def _table_actual_section(body: Any, table: Any) -> Any | None:
+    """定位顶层表格在 word/document.xml 中所属的实际 w:sectPr。"""
+    if body is None or table is None:
+        return None
+    children = list(body)
+    if table not in children:
+        return None
+    for following in children[children.index(table):]:
+        if following.tag == _W + "sectPr":
+            return following
+        sect_pr = following.find("./w:pPr/w:sectPr", _NS)
+        if sect_pr is not None:
+            return sect_pr
+    return None
+
+
 def _table_rendering_evidence(
-    document: DocumentIR, content: bytes, plan: LogicalTableRenderPlan, observations: list[dict], *, v2: bool = False, expected_table_order: list[str] | None = None,
+    document: DocumentIR, content: bytes, plan: LogicalTableRenderPlan, observations: list[dict], *, v2: bool = False,
+    expected_table_order: list[str] | None = None,
+    planned_unit_policies: dict[str, Any] | None = None,
+    render_plan: Any = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """逐个定位实物 table/row/header/span/bookmark，不能拿 expected=actual 消除丢失。"""
     flags = []
@@ -44,6 +71,7 @@ def _table_rendering_evidence(
             root = ET.fromstring(package.read("word/document.xml"))
     except (zipfile.BadZipFile, KeyError, ET.ParseError):
         flags.append("ir_docx_integrity:table_anchor_mismatch")
+    body = root.find("./w:body", _NS) if root is not None else None
     physical_tables = root.findall(".//w:tbl", _NS) if root is not None else []
     anchored: dict[str, list[tuple[int, Any]]] = {}
     for index, table in enumerate(physical_tables):
@@ -74,8 +102,12 @@ def _table_rendering_evidence(
     warnings = []
     source_fragments = []
     for expected_index, unit in enumerate(plan.units):
+        policy = (planned_unit_policies or {}).get(unit.key)
+        unit_warnings = list(unit.warning_flags)
+        if policy is not None and policy.wide_table_warning and "table_wide_exceeds_landscape" not in unit_warnings:
+            unit_warnings.append("table_wide_exceeds_landscape")
         quality_blockers.extend(unit.blocking_quality_flags)
-        warnings.extend(unit.warning_flags)
+        warnings.extend(unit_warnings)
         found = anchored.get(unit.key, [])
         table_index, actual = found[0] if len(found) == 1 else (None, None)
         if actual is None or (not v2 and table_index != expected_index):
@@ -83,15 +115,49 @@ def _table_rendering_evidence(
         rows = actual.findall("w:tr", _NS) if actual is not None else []
         observed = observations[table_index] if table_index is not None else None
         headers = [index for index, row in enumerate(observed["rows"]) if row["header"]] if observed else []
+        expected_header_rows = policy.header_rows if policy is not None else unit.header_rows
         if len(rows) != unit.rows:
             flags.append("ir_docx_integrity:table_row_count_mismatch")
-        if headers != list(range(unit.header_rows)):
+        if headers != list(range(expected_header_rows)):
             flags.append("ir_docx_integrity:table_header_mismatch")
-        expected_cant_split = list(unit.row_cant_split) if unit.row_cant_split else [True] * unit.rows
+        expected_cant_split = (
+            list(policy.row_cant_split)
+            if policy is not None
+            else (list(unit.row_cant_split) if unit.row_cant_split else [True] * unit.rows)
+        )
         if observed and [row["cant_split"] for row in observed["rows"]] != expected_cant_split:
             flags.append("ir_docx_integrity:table_geometry_mismatch")
         if observed is None or observed["grid_columns"] != unit.columns:
             flags.append("ir_docx_integrity:table_geometry_mismatch")
+        if policy is not None and actual is not None:
+            grid_cols = actual.findall("w:tblGrid/w:gridCol", _NS)
+            actual_col_twips = [
+                int(col.get(_W + "w")) if (col.get(_W + "w") or "").isdigit() else -1
+                for col in grid_cols
+            ]
+            expected_col_twips = [int(Emu(width).twips) for width in policy.column_widths_emu]
+            if actual_col_twips != expected_col_twips:
+                flags.append("ir_docx_integrity:table_geometry_mismatch")
+            sect_pr = _table_actual_section(body, actual)
+            if sect_pr is None:
+                flags.append("ir_docx_integrity:table_geometry_mismatch")
+            else:
+                pg_sz = sect_pr.find("w:pgSz", _NS)
+                actual_orient = pg_sz.get(_W + "orient", "portrait") if pg_sz is not None else "portrait"
+                if actual_orient != policy.page_orientation:
+                    flags.append("ir_docx_integrity:table_geometry_mismatch")
+                if render_plan is not None and "table_content" in render_plan.styles:
+                    portrait_usable, landscape_usable = section_usable_dimensions_from_sect_pr(sect_pr)
+                    expected_policy = compute_table_layout_policy_dict(
+                        unit,
+                        table_content_style=render_plan.styles["table_content"],
+                        layout_strategy=render_plan.layout_strategy,
+                        portrait_usable=portrait_usable,
+                        landscape_usable=landscape_usable,
+                        wide_table_landscape_enabled=getattr(render_plan, "wide_table_landscape_enabled", False),
+                    )
+                    if expected_policy != policy.model_dump(mode="json"):
+                        flags.append("ir_docx_integrity:table_geometry_mismatch")
         fragments = []
         for fragment in unit.fragments:
             source = fragment.source
@@ -153,9 +219,9 @@ def _table_rendering_evidence(
             "anchor_block_id": document.blocks[unit.anchor_block_index].id,
             "member_block_ids": [fragment.source.block_id for fragment in unit.fragments if fragment.source.block_id],
             "columns": unit.columns, "expected_rows": unit.rows, "actual_rows": len(rows),
-            "expected_header_rows": list(range(unit.header_rows)), "actual_header_rows": headers,
-            "group_status": "blocked" if unit.blocking_quality_flags else "warning" if unit.warning_flags else "passed",
-            "blocking_quality_flags": list(unit.blocking_quality_flags), "warning_flags": list(unit.warning_flags),
+            "expected_header_rows": list(range(expected_header_rows)), "actual_header_rows": headers,
+            "group_status": "blocked" if unit.blocking_quality_flags else "warning" if unit_warnings else "passed",
+            "blocking_quality_flags": list(unit.blocking_quality_flags), "warning_flags": unit_warnings,
             "continuation_diagnostics": list(unit.continuation_diagnostics), "fragments": fragments,
         })
     output_groups = {unit.logical_group_id for unit in plan.units}
@@ -233,6 +299,7 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
     observations = evidence["docx_quality"]["table_observations"]
     corrected = _value_column_corrections(certified_plan) if certified_plan is not None else {}
     noticed_pointers = missing_notice_table_pointers(document)
+    transcript_pointers = editable_transcript_table_pointers(document)
     noticed_blocks = missing_notice_table_block_ids(document)
     tables = []
     for group, validation in zip(groups, source.reports, strict=True):
@@ -280,6 +347,20 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
                                       severity="warning" if item.get("structure_recovery") is not None else "blocker",
                                       identity=item["placeholder_id"], fragment_id=item["fragment_id"]))
         placeholder_fids = {item.fragment_id for item in placeholders}
+        editable_transcript_fids = [
+            fragment.fragment_id for fragment in group.fragments
+            if (
+                fragment.source_span.json_pointer in transcript_pointers
+                or (
+                    fragment.block_id is not None
+                    and fragment.block_id in noticed_blocks
+                    and not (blocks[fragment.block_id].html or "").strip()
+                    and blocks[fragment.block_id].metadata.get("editable_table_transcript") is True
+                )
+            )
+            and fragment.fragment_id not in placeholder_fids
+        ]
+        editable_transcript_fid_set = set(editable_transcript_fids)
         missing_notice_fids = [
             fragment.fragment_id for fragment in group.fragments
             if (
@@ -291,7 +372,16 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
                 )
             )
             and fragment.fragment_id not in placeholder_fids
+            and fragment.fragment_id not in editable_transcript_fid_set
         ]
+        for fid in editable_transcript_fids:
+            flags.append(EvidenceFlag(
+                producer="table_placeholder",
+                code="table_editable_transcript_fallback",
+                severity="blocker",
+                identity="table-observation:" + canonical_sha256(["table_editable_transcript_fallback", fid]),
+                fragment_id=fid,
+            ))
         for fid in missing_notice_fids:
             flags.append(EvidenceFlag(
                 producer="table_placeholder",
@@ -301,12 +391,14 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
                 fragment_id=fid,
             ))
         members = list(dict.fromkeys(f.render_owner_block_id for f in group.fragments))
-        has_non_native = bool(placeholders or missing_notice_fids)
+        non_native_kinds = sum(bool(items) for items in (placeholders, editable_transcript_fids, missing_notice_fids))
+        has_non_native = non_native_kinds > 0
         state = (
             "mixed" if outputs and has_non_native
             else "native" if outputs
-            else "mixed" if placeholders and missing_notice_fids
+            else "mixed" if non_native_kinds > 1
             else "placeholder" if placeholders
+            else "editable_transcript" if editable_transcript_fids
             else "missing_notice" if missing_notice_fids
             else "excluded_margin_artifact"
         )
@@ -314,7 +406,9 @@ def _build_table_evidence(document: DocumentIR, content: bytes, evidence: dict, 
             raise TableEvidenceError("table_evidence_integrity")
         tables.append(TableEvidence(table_id=group.logical_group_id, logical_group_id=group.logical_group_id,
             member_block_ids=members, anchor_block_id=members[0], source_grid=source_grid_summary(validation), validation=validation,
-            references=refs, outputs=outputs, placeholders=placeholders, missing_notice_fragment_ids=missing_notice_fids,
+            references=refs, outputs=outputs, placeholders=placeholders,
+            missing_notice_fragment_ids=missing_notice_fids,
+            editable_transcript_fragment_ids=editable_transcript_fids,
             render_state=state, flags=flags,
             status=flags_status(flags), value_column_corrections=corrections))
     return aggregate_table_evidence(source, ir_model_sha256=canonical_sha256(document.model_dump(mode="json")),

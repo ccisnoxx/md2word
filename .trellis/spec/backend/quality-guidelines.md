@@ -126,6 +126,12 @@ Git 路径用 NUL 分隔，暂存内容按 index 对象读取；不得用工作�
 - 结构性输出变更必须按 [Word 生成规则](./word-generation-rules.md) 的规则 ID、冲突矩阵和样本分层执行专项回归；外部/人工结论要记录实际工具、版本、输入输出和当前代码版本。
 - 无法运行真客户端或在线门禁时，说明替代检查和剩余风险，不把未观察到的结果写成已通过。
 
+### 离线语料巡检与固定组合回归矩阵
+
+- `scripts/dev/docx_physical_audit.py` 是离线 9 项 DOCX 实物 XML 自动校验（ZIP/库可打开、核心 XML 良构、书签唯一配对、图片关系与 `word/media/*` 存在、`w:tblGrid` 一致、无未登记丢块、`strict_single_column/v1` 零双栏与零断栏、宽表横向节纵向恢复、缺失提示与可编辑转录一致）的唯一实现，供 `scripts/dev/run_corpus_audit.py` 与组合回归单测共同复用，不改变生产 `docx-quality/v2` 字段合同。
+- `scripts/dev/run_corpus_audit.py` 对齐 `mineru_package.find_content_list` 同时发现 `v2`、`legacy`（`content_list.json`）与 `v2_premerged` 样本，支持默认 `direct` 与离线 `--mode all`（四方向确定性替身严格走通 `TranslationIntegrityValidator`），严格门禁纳入 `physical_audit_failed` 并保持对旧 `corpus-audit/v1` 基线的向后兼容与失败写保护。
+- 跨层组合回归由 `tests/test_combination_regression_matrix.py` 与 `tests/test_fault_injection_regression_matrix.py` 固化，本地按需一键入口为 `scripts/dev/run_regression_matrix.py`（`--profile quick|full`），严格遵守根目录 `AGENTS.md` 不新增 `.github/workflows` 或自动 CI/合并门禁的边界；所有报告必须脱敏且显式列出未覆盖的 MySQL/S3/Celery/真实 MinerU/真实模型/Playwright/Word 与 WPS 视觉验收范围。
+
 ---
 
 ## Code Review Checklist

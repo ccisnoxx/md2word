@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "核验严格单栏零双栏不变量、单表横向节边界、TableLayoutPolicy 三方一致、RND-503 图片证据与 TABLE-004 兼容。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核验 ImageRenderError 新原因码、媒体总量失败关闭与 editable_transcript 复核追溯白名单。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "核验新配置项默认值、范围约束与任务快照冻结行为。"}
+{"file": ".trellis/tasks/12-01-batch2-word-native-layout/prd.md", "reason": "逐条核对 AC1 ~ AC7 及范围内/外边界。"}
+{"file": ".trellis/tasks/12-01-batch2-word-native-layout/design.md", "reason": "核对实现与设计契约、版本兼容矩阵及风险防线一致。"}

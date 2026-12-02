@@ -121,7 +121,7 @@ direct：uploaded → parsing → parsed → ir_converting
 
 #### 参数表数值列复核
 
-1. 读取 `GET /api/v1/document-jobs/{job_id}/quality` 与 `GET /api/v1/document-jobs/{job_id}/quality/tables` 的报告摘要与分页表格项。`GET /quality` 返回整份报告级的 `table_semantics_confirmation_required`（布尔）与可选 `required_table_semantics_report_sha256`（存在待确认疑似项时提供 64 位小写 hex；主件证据摘要损坏时仍置 `true` 并省略摘要，阻止直接批准）；`GET /quality/tables` 在分页切片前计算整份报告的 `report.table_semantics_confirmation_required` 与去重 `report.table_semantics_findings_count`，前端可通过 `next_cursor` 续拉超过 100 张表的剩余分页。新版报告的 `value_column_findings` 列出源页、表格内源行、单元格、值、单位和跨越的数值列，并标记 `manual_review_required: true`。页、行、列使用零基索引，`end_column` 为排他边界。空数组表示已检查且无此类疑似项。v1 历史报告省略该字段。
+1. 读取 `GET /api/v1/document-jobs/{job_id}/quality` 与 `GET /api/v1/document-jobs/{job_id}/quality/tables` 的报告摘要与分页表格项。`GET /quality` 返回整份报告级的 `table_semantics_confirmation_required`（布尔）、可选 `required_table_semantics_report_sha256`（存在待确认疑似项时提供 64 位小写 hex；主件证据摘要损坏时仍置 `true` 并省略摘要，阻止直接批准），以及可选分账统计 `table_semantics_findings_count`、`table_semantics_actionable_findings_count`（单片段可在线核定数）与 `table_semantics_readonly_findings_count`（跨页多片段仅只读数）；`GET /quality/tables` 在分页切片前计算整份报告的 `report.table_semantics_confirmation_required`、`report.table_semantics_findings_count`、`report.table_semantics_actionable_findings_count` 与 `report.table_semantics_readonly_findings_count`，支持服务端可选过滤与发现分页参数 `actionable`、`finding_code`（支持短码 `value_column_span_ambiguous` 或完整码 `table_semantics:value_column_span_ambiguous`）、`table_id`、`include_cell_grid`（默认 `true`，抽屉核定传 `false` 省略 `outputs[*].rows` 提速）、`findings_limit`、`findings_cursor`（响应对应返回可选 `findings_next_cursor`），非默认过滤会绑定游标 `filter_sha256` 防跨条件篡改；前端可通过 `next_cursor` 续拉剩余分页。新版报告的 `value_column_findings` 列出源页、表格内源行、单元格、值、单位和跨越的数值列，并标记 `manual_review_required: true`。页、行、列使用零基索引，`end_column` 为排他边界。空数组表示已检查且无此类疑似项。v1 历史报告省略该字段。
 2. 对照源 PDF 核查所有分页中的 `table_semantics:value_column_span_ambiguous`。当前 DOCX 可接受时，使用既有 `PATCH /api/v1/document-jobs/{job_id}/review` 提交 `status: "approved"` 和当前 `expected_source`，并将本次读取的 `report.report_sha256` 传给 `acknowledged_table_semantics_report_sha256`。发现确有错列时提交 `needs_fix`。内部下载仍可取得可编辑的 Word 草稿。
 3. 需要确认但未提交时，批准返回 `409`，原因码为 `table_semantics_confirmation_required`。确认摘要与当前报告不一致时返回 `table_semantics_confirmation_stale`。当前声明的证据无法验证时返回 `table_semantics_evidence_invalid`。确认当前报告后可以批准 `warning` 结果，满足其他发布条件即可正式发布。主件、代次或报告变化后须重新核查。
 
@@ -131,12 +131,18 @@ direct：uploaded → parsing → parsed → ir_converting
 
 #### 译后对象级降级与复核内容接口（`/review/blocks`）
 
-当翻译任务在单栏渲染阶段触发对象级局部降级（将出错表格块 `block.html` 清空并转为 Word 可见缺失提示 `missing_notice`）后，`GET /api/v1/document-jobs/{job_id}/review/blocks` 与 `GET /api/v1/document-jobs/{job_id}/review/blocks/{block_id}` 沿最终 IR 元数据中的 `degraded_from_document_ir_file_id` 链（支持多跳、有环与跳数上限保护）核验并读取降级前根译文 IR：
-- 严格核对同租户/公司/任务、同源 PDF、同代次、同翻译批次与 AI 调用日志元数据，且两份 IR 差异必须严格限定在已登记 `missing_asset_notices` 对应的对象级降级白名单字段内（任何未登记篡改或异常链继续返回 `409` / 越权 `403`）；
+当翻译任务在单栏渲染阶段触发对象级局部降级（将出错表格块 `block.html` 清空，若存在可读单元格文本则优先保留为 `|` 分隔的可编辑逐行文本转录 `editable_transcript`，空表或坏图则转为可见缺失提示 `missing_notice`）后，`GET /api/v1/document-jobs/{job_id}/review/blocks` 与 `GET /api/v1/document-jobs/{job_id}/review/blocks/{block_id}` 沿最终 IR 元数据中的 `degraded_from_document_ir_file_id` 链（支持多跳、有环与跳数上限保护）核验并读取降级前根译文 IR：
+- 严格核对同租户/公司/任务、同源 PDF、同代次、同翻译批次与 AI 调用日志元数据，且两份 IR 差异必须严格限定在已登记 `missing_asset_notices` 对应的对象级降级白名单字段内（含 `editable_table_transcript` 确定性转录正文核验；任何未登记篡改或异常链继续返回 `409` / 越权 `403`）；
 - 使用已验证的降级前根译文 IR 核验 `source_units == target_units` 与 AI 调用日志 `restored_sha256` 并向详情接口提供 `target` 侧表格译文对照，同时仍以最终 IR 反映真实 Word 渲染态与阻塞标记；
-- 仅在发生此类降级时，响应输出两个向后兼容可选字段：`content_snapshot.degraded_target_source_ir_file_id`（降级前根译文 IR 文件 ID）与降级块上的 `render_degradation: "missing_notice"`（未降级块与正常任务均省略）。
+- 仅在发生此类降级时，响应输出两个向后兼容可选字段：`content_snapshot.degraded_target_source_ir_file_id`（降级前根译文 IR 文件 ID）与降级块上的 `render_degradation: "missing_notice" | "editable_transcript"`（未降级块与正常任务均省略）；表格证据 `render_state` 与结构复核 `preserved_as` 同步扩展 `"editable_transcript"`，并强制记入阻断码 `table_editable_transcript_fallback`（`quality_status="blocked"`、`delivery_status="internal_draft"`）。
+- 同步新增非阻断质量警告码：`table_wide_exceeds_landscape`（极宽原生表切至横向单栏节后仍超推荐可读宽度，已启用最小字号与 `40 dxa` 窄边距）、`image_asset_downscaled`（源图像素/解码内存超预算，已在入库阶段确定性等比缩放并保留原图 SHA-256 溯源）、`translation_oversized_item_preserved_source`（超长且不可安全拆分的受保护翻译片段按默认策略 `split_or_preserve` 原样保留，未翻译并记受控告警）与 `table_context_unavailable`（默认 `best_effort` 模式下部分复杂或超预算表格上下文已逐表回退为无上下文翻译，其余表格不受影响）。
+- 大文档复核直达定位与超大表解阻：
+  - `GET /api/v1/document-jobs/{job_id}/review/blocks` 新增可选查询参数 `table_id`、`q`（均绑定游标 `filter_sha256`），响应新增向后兼容可选字段 `available_source_pages`（全文档有序源页列表）、`problem_counts`（`flagged`/`blocker`/`warning`/`info`）与 `review_manifest_sha256`；
+  - 新增 `GET /api/v1/document-jobs/{job_id}/review/blocks/locate`，支持按 `block_id` / `table_id` / `source_page_index` / `q` 配合同组筛选条件直达文档任意位置，返回目标块、`index_in_filtered`、`window_start`、`page_cursor`、`next_cursor`、`prev_block_id`、`next_block_id`、`available_source_pages` 与所在窗口 `window_items`（窗口游标可直接衔接后续 `/review/blocks?cursor=...` 分页）；未命中时返回 `404 review_block_not_found`；
+  - 单张超大表 `Part(kind="table")` 序列化体积超过 `256 KiB` 时，自动触发两级摘要瘦身（先折叠 `outputs[*].rows`、再按需截断前 50 条发现），并输出向后兼容可选字段 `detail_truncated`、`omitted_output_row_count`、`omitted_findings_count`，避免撞击 `1 MiB` 响应上限导致 `409 review_content_limit_exceeded`；前端可通过 `GET /quality/tables?table_id=...&include_cell_grid=false&findings_limit=...&findings_cursor=...` 按需分页查看剩余发现；
+  - 当翻译任务累计 `ai_call_log` 超过 `64 MiB` 安全读取上限时，仅将 `content_snapshot.translation` 局部降级为 `unavailable / review_content_limit_exceeded`，保留源文、最终译文、表格证据与预览正常返回；`/review/blocks*` 读路径通过 `verify_page_images=False` 跳过全量预览 PNG 逐张哈希读盘，并经进程内强身份有界 LRU `ReviewManifestCache` 加速同快照翻页与切块（每次命中仍执行租户权限与 `live_files` 实时过期/状态 TOCTOU 复核）。
 
-内部管理员可向 `POST /api/v1/document-jobs/{job_id}/new-generation` 提交 `action: "replay_table_value_columns"`、`table_value_column_reviews`、`request_id`、`note` 和当前 `expected_source`。同包核定要求当前任务在试点名单中，并且当前报告、主件、原 PDF 和 MinerU 存档通过身份核对。无效核定在新代接纳前拒绝，当前代 DOCX 继续可下载。首次接受返回 `202`。同一请求重放返回 `200`，可用 `GET /api/v1/document-jobs/{job_id}/generation-requests/{request_id}` 对账。新代需重新生成 Word 并经过实物认证及既有审批流程。普通新代沿用原解析路径。
+内部管理员可向 `POST /api/v1/document-jobs/{job_id}/new-generation` 提交 `action: "replay_table_value_columns"`、`table_value_column_reviews`、`request_id`、`note` 和当前 `expected_source`。同包核定要求当前任务在试点名单中，并且当前报告、主件、原 PDF 和 MinerU 存档通过身份核对。无效核定在新代接纳前拒绝，当前代 DOCX 继续可下载。首次接受返回 `202`。同一请求重放返回 `200`，可用 `GET /api/v1/document-jobs/{job_id}/generation-requests/{request_id}` 对账。新代需重新生成 Word 并经过实物认证及既有审批流程。普通新代沿用原解析路径。人工新代使用独立的 `document_job_max_manual_generations` 配额（默认 `5`）及总代次安全上限 `document_job_max_total_generations`（默认 `20`），接纳后 `manual_generation_count` 与 `retry_count` 各 `+1` 并将 `current_generation_retry_count` 归零，不受此前技术失败重试次数消耗影响；超限时返回 `409 / new_generation_budget_exhausted`。
 
 恢复保留最终IR和资源快照，不重复已完成的解析或翻译。`quality_checking` 或尚未选定结果的 `uploading` 在现有replay触发时，可条件回到 `rendering` 重建丢失的字节并重新检查；恢复事件记录来源阶段，进度不下降。质量通过后，每次尝试先登记内部pending候选，再写独立对象路径；仓储原子选定第一份有效结果凭据，所有恢复者只登记其同一个文件并完成任务。已有凭据时不再重渲染、换件或重写对象。此机制不增加持续扫描器、租约或公开状态字段。
 
@@ -274,7 +280,7 @@ direct：uploaded → parsing → parsed → ir_converting
 ### `GET /api/v1/document-jobs/{job_id}`
 
 - 用途：读取任务详情。
-- 响应：`DocumentJobResponse`，包括状态、阶段、进度、中间产物 file id、失败诊断字段、retry count、`source_job_id`、删除元数据 `deleted_at` / `deleted_by` / `delete_reason`、request snapshot 和 `available_actions`。
+- 响应：`DocumentJobResponse`，包括状态、阶段、进度、中间产物 file id、失败诊断字段、`retry_count`（全仓单调递增总代次号）、只读分账计数 `failure_retry_count`（累计技术失败重试次数）/`current_generation_retry_count`（当前人工代次内技术失败重试次数）/`manual_generation_count`（人工新代次数）、`source_job_id`、取消对账 `cancellation_settlement`、删除元数据 `deleted_at` / `deleted_by` / `delete_reason` / `deletion_state` / `deletion_summary`（不含 `object_key`）、request snapshot 和 `available_actions`。
 - 已删除任务仍可通过详情读取 metadata、事件和审计证据，但所有任务动作都会被禁用；默认列表不会返回已删除任务。
 - `available_actions` 是服务端对当前用户和任务状态的操作可用性判断，键包括原有七项以及 additive 的 `publish`。每个 action 返回：
 
@@ -387,6 +393,7 @@ CON-104 为 `download`/`publish` 增加只读 `disabled_reason_code`；下载成
 - 权限：Operator 只能提交原因并沿用原配置；Admin 可选择使用最新默认术语资产或指定 published 术语资产。Retry 当前不重新绑定模板或翻译配置。
 - 边界：Retry 只用于失败任务原地重试，不创建新任务，不等同于 clone。
 - 翻译失败的用户 Retry 原子增加 retry_count/generation，从已验证的权威不可变 source IR 重建全部新代批次，默认沿用原配置快照；不会重新包装或复用旧代成功译文。同代自动恢复才只重试失败叶子。
+- 失败重试仅检查 `current_generation_retry_count < p0_document_job_max_retries` 与 `retry_count < document_job_max_total_generations`，成功时原子递增 `retry_count`、`failure_retry_count` 与 `current_generation_retry_count`，不消耗人工新代配额；人工新代接纳后会重置 `current_generation_retry_count` 为 `0`。
 - direct 只能重选符号与排版规则，显式选择翻译术语被拒绝；沿用历史快照时不重新加载惰性的翻译字段。
 
 ### `POST /api/v1/document-jobs/{job_id}/clone`
@@ -434,7 +441,12 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 
 ### `POST /api/v1/document-jobs/{job_id}/cancel`
 
-- 用途：取消可取消任务。
+- 用途：取消可取消任务并向队列与翻译批次主动传播取消。
+- 行为：
+  - CAS 置 `status=canceled` / `stage=canceled` 后，自动软撤回队列任务（`terminate=False`）并取消本代尚未启动的 `pending`/`queued` 翻译批次。
+  - 若无在途外部工作，立即落盘 `cancellation_settlement.state="settled"`（`external_work_may_continue=false`）并写 `job_cancellation_settled` 事件；
+  - 若存在在途 MinerU 解析（MinerU 公开接口不支持远端取消，不伪造上游 cancel）或 `running` 翻译批次，落盘 `cancellation_settlement.state="pending_settlement"`（`external_work_may_continue=true`）并写 `job_cancel_external_work_may_continue` 告警事件；后续 MinerU 轮询、流式下载分块、超长单单元分片翻译或迟到回调到达时将协作中止/忽略结果并自动收敛至 `settled`。
+  - 超期未收敛（`CANCELLATION_SETTLEMENT_ALERT_AFTER_SECONDS`，默认 600s）会在 `GET /api/v1/health/ops-alerts` 中暴露 `canceled_job_external_work_unsettled` 告警。
 - 成功动作写入 `document_job.cancel` audit event。
 
 ### `POST /api/v1/document-jobs/bulk-cancel`
@@ -471,15 +483,16 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 - 行为：只读，不修改任务、文件、事件或审计。
 - 限制：仅 `admin` 可调用，且仅 `succeeded` / `failed` / `canceled` 终态任务允许删除；`pending` / `queued` / `running` 返回 `409 conflict`。Operator 返回 `403 role_forbidden`，前端应隐藏任务级删除入口。
 - 响应：
+  - `deletion_state`：任务删除状态机当前态（`active` / `delete_requested` / `deleting` / `delete_failed` / `deleted`）。
   - `confirmation_phrase`：兼容旧前端的确认短语，例如 `DELETE docjob_xxx`；当前 admin UI 不再要求输入该短语。
   - `preview_hash`：执行删除时必须提交，任务或文件状态变化后会失效。
-  - `totals`：文件总数、将删除数、保留数、已删除数、跳过数等。
-  - `files`：逐文件决策；可安全删除的本地文件返回 `action=delete`，被其他任务引用、已删除、pending upload、缺少 object key 或暂不支持的存储返回 `action=keep`。
+  - `totals`：文件总数、将删除数、保留数、已删除数、跳过数、失败数等。
+  - `files`：覆盖同 `tenant_id + company_id` 下全部 16 类 `DocumentFileType` 的历史关联文件（含多代旧 IR、降级 IR、图片、质检报告、翻译批次结果、预览历史、AI 日志/调试包及终态内部 `pending_upload` 候选），按 `keep_category` 前置区分 `publication_protected` / `shared_resource` / `already_deleted` 等保留项；响应不包含 `object_key` 或本地绝对路径。
   - `safety`：预览阶段 `physical_delete_executed=false`、`metadata_mutated=false`、`audit_events_written=false`。
 
 ### `POST /api/v1/document-jobs/{job_id}/delete`
 
-- 用途：Admin-only 执行任务删除；这是显式删除端点，不复用 `DELETE /api/v1/document-jobs/{job_id}` 的归档语义。
+- 用途：Admin-only 按可恢复状态机执行任务删除；这是显式删除端点，不复用 `DELETE /api/v1/document-jobs/{job_id}` 的归档语义。
 - 前端约束：operator 不展示该入口；admin 必须先完成 preview 并在确认弹窗中确认删除，执行请求必须携带最新 `preview_hash`。`reason` 和 `confirmation` 仅为兼容旧客户端保留。
 - 请求体：
 
@@ -490,13 +503,19 @@ direct clone 不绑定翻译资源：新显式选择被拒绝；`keep_source_sna
 | `preview_hash` | 是 | 必须等于最新预览返回的 `preview_hash`。 |
 
 - 行为：
-  - 将任务标记为 `deleted_at` / `deleted_by` / `delete_reason`，默认列表隐藏该任务。
-  - 保留任务 metadata、事件和 audit evidence；详情接口仍可读取。
-  - 清理只属于该任务且可安全删除的 `local_file` / `local_object` 文件，并把成功项 metadata 标记为 `deleted`。
-  - 被其他任务引用的 source PDF 会保留。
-  - 第一版不执行真实 S3 删除；S3 文件会保留并在响应中暴露 fake/safety contract。
-- 成功动作写入 `document_job.delete` audit event，并写入 `job_deleted` 任务事件。
-- 删除后的任务不能再下载、重试、clone、取消、归档、取消归档或再次删除；这些接口返回 `409 conflict`。
+  - 状态机先原子进入 `deletion_state="deleting"`（此时 `deleted_at=null`，但立即对默认列表及下载/重试/克隆/归档/发布/新代隔离），再以 50 文件分块执行全历史关联产物物理删除（不受手工 retention 50 条批限拦截）。
+  - **部分失败可恢复**：若任一文件物理删除或 S3 二次 `HeadObject` 缺席核验失败，任务落盘 `deletion_state="delete_failed"`（保持 `deleted_at=null`）、写 `job_delete_failed` 事件并返回 HTTP `200` 及逐文件脱敏 `error_code` 与 `totals.failed`；Admin 排查后可继续复用原 `delete-preview` → `delete` 断点续删并自动接管同 `claim_id` 或超租约悬挂 `deletion_claim`。
+  - **全部收敛终态**：所有 `action=delete` 项均收敛为 `deleted`/`already_missing` 后，才置 `deletion_state="deleted"` 并写入 `deleted_at` / `deleted_by` / `delete_reason` 及 `job_deleted` 事件。
+  - **S3 真实物理删除门控**：默认保持 `INTEGRATION_S3_DELETION_ENABLED=false`、`INTEGRATION_S3_DELETION_DRY_RUN=true`、`INTEGRATION_S3_DELETION_KILL_SWITCH=false` 安全关闭；仅在显式开启真实模式时执行幂等 `HeadObject → DeleteObject(VersionId) → HeadObject` 缺失核验并留存脱敏 `s3_delete_receipt`。
+  - 受发布保护（`publication_protected`）或被其他任务共享（`shared_resource`）的文件始终保留；任务 metadata、事件和 audit evidence 始终保留。
+- 每次执行写入 `document_job.delete` audit event（含 `deletion_state` 摘要）。
+- 进入 `deleting`/`delete_failed`/`deleted` 的任务不能再下载、重试、clone、取消、归档、取消归档或发布；已收敛 `deleted` 后再次删除返回 `409 conflict`。
+
+### 孤儿产物对账与启动恢复就绪态（运维接口）
+
+- `POST /api/v1/files/orphans/scan`（Admin-only）：只读扫描 6 类孤儿产物（`storage_object_without_metadata`、`metadata_without_storage_object`、`stale_pending_upload`、`stale_deletion_claim`、`non_authoritative_obsolete`、`stale_multipart_uploads`），受 `ORPHAN_RECONCILIATION_GRACE_SECONDS`（默认 3600s）宽限期保护并返回确定性 `preview_hash`。
+- `POST /api/v1/files/orphans/reconcile`（Admin-only）：双阶段受控对账，默认 `dry_run=true`；真实执行（`dry_run=false`）须核对 `preview_hash`、`reason` 与确认短语 `RECONCILE ORPHAN ARTIFACTS` 并写 `file_orphan.reconcile` 审计；`non_authoritative_obsolete` 默认仅上报，仅在 `categories` 中显式指定且满足终态/非保护/非共享红线时才清理。CLI 入口：`scripts/ops/reconcile_orphan_artifacts.py`。
+- `GET /api/v1/health/ready` 与 `GET /api/v1/health/ops-alerts`：透出 `startup_recovery_mode` / `startup_recovery_status` / `startup_recovery_ready` / `startup_recovery_gate_ready` 与 `startup_recovery` 脱敏摘要；`degraded`/`failed` 在告警接口可见；当 `STARTUP_RECOVERY_GATE_READY=true` 时，未就绪或失败会进入 `readiness_blockers` / `p0_document_jobs_blockers` 并在 `p0_document_jobs_required=true` 下阻断 `POST /document-jobs`（503）。`GET /api/v1/health/live` 恒返回 200。
 
 ### 批量请求校验
 

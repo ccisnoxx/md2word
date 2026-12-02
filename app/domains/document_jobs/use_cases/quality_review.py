@@ -15,6 +15,7 @@ from app.domains.document_jobs.review import (
     digest,
     review_validity,
 )
+from app.domains.document_jobs.review_manifest import ReviewManifestCache
 from app.domains.document_jobs.use_cases.access import DocumentJobAccess
 from app.domains.document_jobs.use_cases.queries import DocumentJobQueries
 from app.domains.document_jobs.use_cases.read_model import DocumentJobReadModel
@@ -40,6 +41,7 @@ class DocumentJobQualityReview:
         review_writer: DocumentReviewWriter,
         queries: DocumentJobQueries,
         table_references: DocumentJobTableReferences,
+        settings: Any | None = None,
     ) -> None:
         self.job_repository = job_repository
         self.file_repository = file_repository
@@ -50,6 +52,9 @@ class DocumentJobQualityReview:
         # 仅供复核内容 reader（review_content）复用同一快照：翻译批次快照与已认证 IR 的表格参考投影。
         self.queries = queries
         self.table_references = table_references
+        self.settings = settings
+        cache_size = getattr(settings, "review_manifest_cache_size", 16) if settings is not None else 16
+        self.review_manifest_cache = ReviewManifestCache(max_entries=cache_size)
 
     def review_api_job(self, job_id, user):
         """只在新接口的授权入口附固定原因，不改变旧端点错误。"""
@@ -67,7 +72,7 @@ class DocumentJobQualityReview:
         fields = {"tenant_id", "company_id", "created_by", "source_file_id", "retry_count", "document_ir_file_id",
             "result_file_id", "prepared_result", "status", "stage", "quality_status", "quality_summary",
             "review_status", "delivery_status", "current_review_record_id", "current_review_binding", "review_sequence",
-            "deleted_at", "archived_at", "template_version_id", "mode", "document_language"}
+            "deleted_at", "deletion_state", "archived_at", "template_version_id", "mode", "document_language"}
         if preview:
             fields.update({"word_preview_state", "request_snapshot"})
         return digest(job.model_dump(mode="json", include=fields))
@@ -130,12 +135,36 @@ class DocumentJobQualityReview:
             # 证据摘要损坏时仍显式要求核对且置空摘要，与 review_writer 的证据冲突语义保持一致。
             required_semantics_sha256 = None
             semantics_confirmation_required = True
+        semantics_total = semantics_actionable = semantics_readonly = None
+        if semantics_confirmation_required and required_semantics_sha256 is not None:
+            try:
+                from app.domains.document_jobs.quality_review_projection import table_semantics_findings_breakdown
+                evidence = self.get_table_evidence(
+                    job.id, user=user, generation=job.retry_count,
+                    ir_file_id=job.document_ir_file_id, result_file_id=job.result_file_id,
+                )
+                if evidence.evidence_status == "available":
+                    source_file = self.file_repository.get_document_file(job.source_file_id) if job.source_file_id else None
+                    raw_pdf_checksum = source_file.checksum_sha256 if source_file is not None else None
+                    source_pdf_sha256 = (
+                        raw_pdf_checksum.removeprefix("sha256:").lower()
+                        if isinstance(raw_pdf_checksum, str) and raw_pdf_checksum.lower().startswith("sha256:")
+                        else None
+                    )
+                    semantics_total, semantics_actionable, semantics_readonly = table_semantics_findings_breakdown(
+                        evidence, generation=job.retry_count, source_pdf_sha256=source_pdf_sha256,
+                    )
+            except ApplicationError:
+                pass
         response = DocumentQualityResponse(job_id=job.id, source=project_source(job, file),
             states={"execution_status": view.status, "quality_status": view.quality_status,
                 "review_status": view.review_status, "delivery_status": view.delivery_status},
             summary=summary, producers=producers, review=review, available_actions=actions,
             table_semantics_confirmation_required=semantics_confirmation_required,
-            required_table_semantics_report_sha256=required_semantics_sha256)
+            required_table_semantics_report_sha256=required_semantics_sha256,
+            table_semantics_findings_count=semantics_total,
+            table_semantics_actionable_findings_count=semantics_actionable,
+            table_semantics_readonly_findings_count=semantics_readonly)
         self.finish_review_read(job, file, user)
         return response
 
@@ -152,11 +181,20 @@ class DocumentJobQualityReview:
         return response
 
     def list_document_review_blocks(self, job_id, *, user, limit=50, cursor=None,
-            source_page_index=None, block_type=None, problem="all", severity="all"):
+            source_page_index=None, block_type=None, problem="all", severity="all", table_id=None, q=None):
         """授权内容出口由独立 reader 拥有快照和有界投影。"""
         from app.domains.document_jobs.review_content import list_blocks
         return list_blocks(self, job_id, user=user, limit=limit, cursor=cursor,
-            source_page_index=source_page_index, block_type=block_type, problem=problem, severity=severity)
+            source_page_index=source_page_index, block_type=block_type, problem=problem,
+            severity=severity, table_id=table_id, q=q)
+
+    def locate_document_review_block(self, job_id, *, user, block_id=None, table_id=None,
+            source_page_index=None, block_type=None, problem="all", severity="all", q=None, limit=50):
+        """大文档深链接直达定位：返回命中块及其所在分页窗口，免去前端从头翻页。"""
+        from app.domains.document_jobs.review_content import locate_block
+        return locate_block(self, job_id, user=user, block_id=block_id, table_id=table_id,
+            source_page_index=source_page_index, block_type=block_type, problem=problem,
+            severity=severity, q=q, limit=limit)
 
     def get_document_review_block(self, job_id, block_id, *, user, snapshot_id, limit=20, cursor=None):
         """只读取当前 IR 中的稳定块，不接受任意文件或对象路径。"""
@@ -180,13 +218,62 @@ class DocumentJobQualityReview:
             items=[project_review_history_item(record) for record in items], next_cursor=encode_cursor(
                 HistoryCursor(job_id=job.id, after_sequence=next_after, through_sequence=through)) if next_after is not None else None)
 
-    def get_document_quality_tables(self, job_id, *, user, limit=50, cursor=None):
+    def get_document_quality_tables(
+        self,
+        job_id,
+        *,
+        user,
+        limit=50,
+        cursor=None,
+        actionable: bool = False,
+        finding_code: str | None = None,
+        table_id: str | None = None,
+        include_cell_grid: bool = True,
+        findings_limit: int | None = None,
+        findings_cursor: str | None = None,
+    ):
         from app.domains.document_jobs.quality_review_projection import (
-            TableCursor, encode_cursor, project_source, project_table_item, project_table_report,
+            TableCursor,
+            TableFindingsCursor,
+            encode_cursor,
+            project_source,
+            project_table_item,
+            project_table_report,
+            table_matches_filter,
+            table_total_findings_count,
         )
         from app.domains.document_jobs.views.quality_review import DocumentQualityTablesResponse
         job = self.review_api_job(job_id, user)
         parsed = self.review_cursor(cursor, "tables", job.id, limit)
+        if findings_limit is not None and (type(findings_limit) is not int or not 1 <= findings_limit <= 200):
+            raise ApplicationError("validation_error", "单表发现分页数量必须为 1 到 200 的整数。")
+        if findings_cursor is not None and table_id is None:
+            raise ApplicationError("validation_error", "使用 findings_cursor 时必须指定 table_id。")
+        parsed_findings = (
+            self.review_cursor(findings_cursor, "table_findings", job.id, findings_limit or 50)
+            if findings_cursor is not None else None
+        )
+        normalized_finding_code = finding_code.strip() if isinstance(finding_code, str) and finding_code.strip() else None
+        normalized_table_id = table_id.strip() if isinstance(table_id, str) and table_id.strip() else None
+        has_custom_filter = (
+            bool(actionable)
+            or normalized_finding_code is not None
+            or normalized_table_id is not None
+            or not include_cell_grid
+        )
+        filter_sha256 = (
+            digest({
+                "actionable": bool(actionable),
+                "finding_code": normalized_finding_code,
+                "table_id": normalized_table_id,
+                "include_cell_grid": bool(include_cell_grid),
+            }).removeprefix("sha256:")
+            if has_custom_filter
+            else None
+        )
+        if parsed is not None and parsed.filter_sha256 != filter_sha256:
+            raise ApplicationError("invalid_request", "表格筛选条件与分页游标不匹配。", reason_code="invalid_review_cursor")
+
         file = self.access.review_api_file(job)
         self._review_cursor_binding(parsed, dict(generation=job.retry_count,
             ir_file_id=job.document_ir_file_id, result_file_id=job.result_file_id))
@@ -195,9 +282,9 @@ class DocumentJobQualityReview:
         binding = dict(generation=job.retry_count, ir_file_id=job.document_ir_file_id,
             result_file_id=job.result_file_id, report_sha256=evidence.report_sha256)
         self._review_cursor_binding(parsed, binding)
-        start = parsed.next_index if parsed else 0
-        if start > len(evidence.tables):
-            raise ApplicationError("invalid_request", "表格分页游标无效。", reason_code="invalid_review_cursor")
+        if parsed_findings is not None:
+            self._review_cursor_binding(parsed_findings, {**binding, "table_id": normalized_table_id})
+
         source_file = self.file_repository.get_document_file(job.source_file_id) if job.source_file_id else None
         raw_pdf_checksum = source_file.checksum_sha256 if source_file is not None else None
         source_pdf_sha256 = (
@@ -205,10 +292,54 @@ class DocumentJobQualityReview:
             if isinstance(raw_pdf_checksum, str) and raw_pdf_checksum.lower().startswith("sha256:")
             else None
         )
+        filtered_tables = (
+            [
+                table
+                for table in evidence.tables
+                if table_matches_filter(
+                    table,
+                    unresolved_value_columns=evidence.unresolved_value_columns,
+                    report_sha256=evidence.report_sha256,
+                    generation=job.retry_count,
+                    source_pdf_sha256=source_pdf_sha256,
+                    actionable=bool(actionable),
+                    finding_code=normalized_finding_code,
+                    table_id=normalized_table_id,
+                )
+            ]
+            if (actionable or normalized_finding_code is not None or normalized_table_id is not None)
+            else evidence.tables
+        )
+        start = parsed.next_index if parsed else 0
+        if start > len(filtered_tables):
+            raise ApplicationError("invalid_request", "表格分页游标无效。", reason_code="invalid_review_cursor")
+        findings_offset = parsed_findings.next_index if parsed_findings is not None else 0
         end = start + limit
-        response = DocumentQualityTablesResponse(job_id=job.id, source=project_source(job, file),
-            availability=evidence.evidence_status, reason_code=None,
-            report=project_table_report(evidence) if evidence.evidence_status == "available" else None,
+        page_slice = filtered_tables[start:end]
+        findings_next_cursor: str | None = None
+        if findings_limit is not None and normalized_table_id is not None and len(page_slice) == 1:
+            total_table_findings = table_total_findings_count(
+                page_slice[0], unresolved_value_columns=evidence.unresolved_value_columns,
+            )
+            if findings_offset > total_table_findings:
+                raise ApplicationError("invalid_request", "单表发现分页游标无效。", reason_code="invalid_review_cursor")
+            next_findings_offset = findings_offset + findings_limit
+            if next_findings_offset < total_table_findings:
+                findings_next_cursor = encode_cursor(TableFindingsCursor(
+                    job_id=job.id,
+                    **binding,
+                    table_id=normalized_table_id,
+                    next_index=next_findings_offset,
+                ))
+        response = DocumentQualityTablesResponse(
+            job_id=job.id,
+            source=project_source(job, file),
+            availability=evidence.evidence_status,
+            reason_code=None,
+            report=(
+                project_table_report(evidence, generation=job.retry_count, source_pdf_sha256=source_pdf_sha256)
+                if evidence.evidence_status == "available" else None
+            ),
             items=[
                 project_table_item(
                     table,
@@ -216,10 +347,18 @@ class DocumentJobQualityReview:
                     report_sha256=evidence.report_sha256,
                     generation=job.retry_count,
                     source_pdf_sha256=source_pdf_sha256,
+                    include_cell_grid=bool(include_cell_grid),
+                    findings_offset=findings_offset if (normalized_table_id is not None and findings_limit is not None) else 0,
+                    findings_limit=findings_limit,
                 )
-                for table in evidence.tables[start:end]
-            ], next_cursor=encode_cursor(
-                TableCursor(job_id=job.id, **binding, next_index=end)) if end < len(evidence.tables) else None)
+                for table in page_slice
+            ],
+            next_cursor=(
+                encode_cursor(TableCursor(job_id=job.id, **binding, next_index=end, filter_sha256=filter_sha256))
+                if end < len(filtered_tables) else None
+            ),
+            findings_next_cursor=findings_next_cursor,
+        )
         self.finish_review_read(job, file, user)
         return response
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRenderer, nextTick, reactive, ref } from "vue";
 
+import { ElMessage, ElMessageBox } from "element-plus";
 import { documentJobsApi } from "@/api/documentJobs";
 import type { DocumentJobConfigSummaryResponse, DocumentJobResponse } from "@/api/types";
 import type { Router } from "vue-router";
@@ -12,7 +13,7 @@ import { useJobDetailActions } from "./useJobDetailActions";
 vi.mock("@/api/documentJobs", () => ({ documentJobsApi: {
   get: vi.fn(), listEvents: vi.fn(), listFiles: vi.fn(), getCallbackMessageSummary: vi.fn(),
   listTranslationBatches: vi.fn(), listReviewBlocks: vi.fn(), getConfigSummary: vi.fn(),
-  retry: vi.fn(), clone: vi.fn(),
+  retry: vi.fn(), clone: vi.fn(), cancel: vi.fn(), previewDelete: vi.fn(), delete: vi.fn(),
 } }));
 vi.mock("element-plus", () => ({ ElMessage: { success: vi.fn(), warning: vi.fn() }, ElMessageBox: { confirm: vi.fn() } }));
 
@@ -237,5 +238,90 @@ describe("任务动作共享数据与配置权限", () => {
       reason: "frontend clone",
       config_strategy: "use_current_defaults",
     });
+  });
+
+  it("部分删除失败进入 delete_failed 时停留在详情页以便一键重试删除", async () => {
+    const { data, actions, router } = setupActions("admin");
+    const target = job({
+      status: "succeeded",
+      deletion_state: "active",
+      available_actions: {
+        download: { enabled: true },
+        retry: { enabled: false },
+        cancel: { enabled: false },
+        archive: { enabled: true },
+        unarchive: { enabled: false },
+        clone: { enabled: true },
+        delete: { enabled: true },
+      } as DocumentJobResponse["available_actions"],
+    });
+    data.job.value = target;
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue("confirm" as never);
+    vi.mocked(documentJobsApi.previewDelete).mockResolvedValue({
+      job_id: "job-a",
+      action_mode: "delete_preview",
+      deletion_state: "active",
+      confirmation_phrase: "DELETE job-a",
+      preview_hash: "hash-1",
+      totals: { delete: 2, keep: 1 },
+      files: [],
+      safety: {
+        physical_delete_executed: false,
+        metadata_mutated: false,
+        audit_events_written: false,
+        s3_delete_executed: false,
+        deleted_job_metadata_retained: true,
+      },
+    });
+    const failedJob = job({ status: "succeeded", deletion_state: "delete_failed" });
+    vi.mocked(documentJobsApi.delete).mockResolvedValue({
+      job_id: "job-a",
+      action_mode: "delete_execute",
+      deletion_state: "delete_failed",
+      confirmation_phrase: "DELETE job-a",
+      preview_hash: "hash-1",
+      totals: { delete: 2, keep: 1, deleted: 1, failed: 1 },
+      files: [],
+      safety: {
+        physical_delete_executed: true,
+        metadata_mutated: true,
+        audit_events_written: true,
+        s3_delete_executed: false,
+        deleted_job_metadata_retained: true,
+      },
+      job: failedJob,
+    });
+
+    await actions.handleDelete(target);
+    expect(data.job.value?.deletion_state).toBe("delete_failed");
+    expect(router.push).not.toHaveBeenCalled();
+    expect(ElMessage.warning).toHaveBeenCalledOnce();
+  });
+
+  it("取消任务根据 cancellation_settlement 区分外部在途待对账与已完成对账提示", async () => {
+    const { data, actions } = setupActions("operator");
+    const target = job({ status: "running", stage: "parsing" });
+    data.job.value = target;
+    vi.mocked(ElMessageBox.confirm).mockResolvedValue("confirm" as never);
+    vi.mocked(documentJobsApi.cancel).mockResolvedValue({
+      job_id: "job-a",
+      status: "canceled",
+      stage: "canceled",
+      canceled_at: "2026-12-02T01:00:00Z",
+      cancellation_settlement: {
+        state: "pending_settlement",
+        external_work_may_continue: true,
+        requested_at: "2026-12-02T01:00:00Z",
+        settled_at: null,
+        settlement_reason: null,
+        pending_external_sources: ["mineru_parse"],
+        propagation_actions: [],
+      },
+      job: job({ status: "canceled", stage: "canceled" }),
+    });
+
+    await actions.handleCancel(target);
+    expect(ElMessage.warning).toHaveBeenCalledOnce();
+    expect(data.loadAll).toHaveBeenCalledOnce();
   });
 });

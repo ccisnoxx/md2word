@@ -70,6 +70,7 @@ def build_document_job_use_cases(
     word_preview_service: Any | None = None,
     audit_service: Any | None = None,
     translation_generation_summarizer: TranslationGenerationSummarizer | None = None,
+    translation_batch_task_queue: Any | None = None,
 ) -> DocumentJobUseCases:
     """按依赖方向构造全部组件；参数顺序与默认值沿用拆分前的应用服务构造函数。"""
 
@@ -107,8 +108,15 @@ def build_document_job_use_cases(
             word_preview_service=word_preview_service, events=events, access=access, read_model=read_model,
             dispatcher=dispatcher, request_snapshot=request_snapshot),
         lifecycle_commands=DocumentJobLifecycleCommands(
-            job_repository=job_repository, file_upload_service=file_upload_service, events=events, access=access,
-            read_model=read_model),
+            job_repository=job_repository,
+            file_upload_service=file_upload_service,
+            events=events,
+            access=access,
+            read_model=read_model,
+            task_queue=task_queue,
+            translation_batch_repository=document_job_translation_batch_repository,
+            translation_batch_task_queue=translation_batch_task_queue,
+        ),
         publication=DocumentJobPublication(
             settings=settings, job_repository=job_repository, file_repository=file_repository, task_queue=task_queue,
             job_resource_snapshot_service=job_resource_snapshot_service, file_upload_service=file_upload_service,
@@ -116,7 +124,7 @@ def build_document_job_use_cases(
         quality_review=DocumentJobQualityReview(
             job_repository=job_repository, file_repository=file_repository, file_upload_service=file_upload_service,
             access=access, read_model=read_model, review_writer=review_writer, queries=queries,
-            table_references=table_references),
+            table_references=table_references, settings=settings),
         table_references=table_references,
         translation_qa=DocumentJobTranslationQa(
             file_repository=file_repository, file_upload_service=file_upload_service, access=access,

@@ -566,7 +566,10 @@ export function documentJobQualityFlagText(flag: string): string {
     invalid_image_asset: "图片资产无效",
     table_noneditable_placeholder: "表格非编辑占位",
     table_missing_source_notice: "表格缺失提示（无源图）",
+    table_editable_transcript_fallback: "表格可编辑文本转录（需复核）",
+    table_wide_exceeds_landscape: "超宽表超出横向页宽",
     image_missing_source_notice: "图片缺失提示（无源图）",
+    image_asset_downscaled: "超限图片已等比缩放",
     invalid_table_merge: "表格合并结构异常",
     invalid_table_html: "表格 HTML 结构异常",
     empty_table_html: "表格内容为空",
@@ -581,6 +584,8 @@ export function documentJobQualityFlagText(flag: string): string {
     docx_plain_toc_entries: "纯文本目录项",
     docx_unstyled_heading_candidates: "疑似标题未样式化",
     docx_wide_table_without_landscape: "宽表未横版",
+    translation_oversized_item_preserved_source: "超长受保护片段保留原文（需复核）",
+    table_context_unavailable: "部分表格翻译上下文已回退",
   };
   return labels[code] ? `${labels[code]} · ${flag}` : flag;
 }
@@ -607,10 +612,15 @@ export function documentReviewFlagSuggestion(flag: DocumentReviewBlockFlagRespon
     table_continuation_uncertain: "跨页表格的延续关系尚不确定，请检查各页表头与行列对应关系。",
     table_noneditable_placeholder: "表格使用不可编辑占位，请对照源 PDF 检查完整性与可编辑要求。",
     table_missing_source_notice: "表格结构异常且无可用源图，Word 草稿已写入可见缺失提示并阻断发布，请对照源 PDF 手动补表。",
+    table_editable_transcript_fallback: "表格结构异常，Word 草稿已保留 | 分隔的可编辑逐行文本转录（可在 Word 中一键“文本转换成表格”）并阻断发布，请对照源 PDF 核对后再排版。",
+    table_wide_exceeds_landscape: "该表格列数较多，切至横向单栏节后仍超出推荐可读宽度，已采用最小字号与窄边距排版，请检查换行与清晰度。",
     image_missing_source_notice: "图片资产缺失且无法裁图恢复，Word 草稿已写入可见缺失提示并阻断发布，请对照源 PDF 手动补图。",
+    image_asset_downscaled: "源图片像素或解码内存超过预算上限，已在入库阶段等比缩放并保留原图 SHA-256 溯源，请抽检清晰度。",
     invalid_table_merge: "表格存在非法跨行/跨列合并，请对照源 PDF 核对表格保留形式与内容完整性。",
     invalid_table_html: "表格 HTML 结构异常，请对照源 PDF 核对表格保留形式与内容完整性。",
     empty_table_html: "源表格内容为空，请对照源 PDF 确认是否需要人工补表。",
+    translation_oversized_item_preserved_source: "存在超出单次翻译预算且不可安全拆分的受保护片段，已自动保留原文未翻译，请对照源 PDF 人工确认是否需要翻译或调整。",
+    table_context_unavailable: "部分复杂表格因结构异常或超出上下文预算已自动回退为无上下文翻译，其余表格不受影响，请抽检该表格译文一致性。",
   };
   const code = flag.code.split(":")[0];
   return Object.prototype.hasOwnProperty.call(suggestions, code)
@@ -648,11 +658,13 @@ function buildDocumentJobQualityEvidenceItems(
   const layoutStrategy = readString(resultMetadata.layout_strategy);
   if (layoutStrategy) {
     const strategyLabel =
-      layoutStrategy === "single_column_flow/v1"
-        ? "单栏重排（single_column_flow/v1）"
-        : layoutStrategy === "legacy_source_layout/v1"
-          ? "旧源版式（legacy_source_layout/v1）"
-          : layoutStrategy;
+      layoutStrategy === "strict_single_column/v1"
+        ? "严格单栏（strict_single_column/v1）"
+        : layoutStrategy === "single_column_flow/v1"
+          ? "单栏重排（single_column_flow/v1）"
+          : layoutStrategy === "legacy_source_layout/v1"
+            ? "旧源版式（legacy_source_layout/v1）"
+            : layoutStrategy;
     addEvidenceItem(items, "排版策略", strategyLabel, false);
   }
   addEvidenceItem(items, "Layout pages", readDisplayValue(resultMetadata.layout_page_count ?? irMetadata.layout_page_count), true);

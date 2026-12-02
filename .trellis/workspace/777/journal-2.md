@@ -201,3 +201,174 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 68: 第一批稳定化：产品契约与失败边界（P1-01~P1-04）
+
+**Date**: 2026-12-01
+**Task**: 第一批稳定化：产品契约与失败边界（P1-01~P1-04）
+**Branch**: `main`
+
+### Summary
+
+完成第一批四项 P1 稳定化改造并定向验收：新增 strict_single_column/v1 默认策略与 OOXML 零双栏硬校验；建立可恢复渲染异常白名单并让内部缺陷与图片校验和篡改失败关闭；新增单遍只读对象预检单跳批量降级与写期动态有界兜底；拆分失败重试与人工新代配额（零 DDL 迁移、三后端历史账本一致水化）；同步 OpenAPI、前端类型/文案、接口文档与后端 Spec。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `43af7e85` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 69: 第二批 Word 原生排版增强实施完成并归档
+
+**Date**: 2026-12-02
+**Task**: 第二批 Word 原生排版增强实施完成并归档
+**Branch**: `main`
+
+### Summary
+
+完成 P2-01~P2-05 与 B2-06（宽表横向单栏节、TableLayoutPolicy 冻结与三方验真、列宽/字号驱动行高分页、组图长图注分页解耦、图片双层资源预算、失败表可编辑逐格转录回退）及 OpenAPI/前端/文档/Spec 同步。
+
+### Main Changes
+
+- P2-01/P2-02/P2-03：strict_single_column/v1 宽表横向单栏节、TableLayoutPolicy 冻结与三方 XML 验真、列宽与字号驱动行高 cantSplit
+- P2-04/P2-05：single_column_readable/v2 长图注组图解耦与单图 keepNext 释放、ImageResourceBudget 入库缩放与渲染期组级/流式/DOCX 媒体总量双层守卫
+- B2-06：失败表 editable_transcript 可编辑逐格转录回退、blocker 门禁、译后 /review/blocks 追溯及前端/OpenAPI/Spec 同步
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `92cca2a` | (see git log) |
+
+### Testing
+
+- [OK] compileall、export_openapi --check、test_openapi_export(10)、第二批后端11模块回归(120)、frontend format.test.ts(18) 与 vite build 全部通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 规划第三批（P1-05/P1-06/P2-06/P2-07/P2-08）并输出可审阅的 prd.md/design.md/implement.md
+
+
+## Session 70: 第三批实施：翻译超长单元安全拆分、表格上下文逐表回退与大文档复核直达
+
+**Date**: 2026-12-02
+**Task**: 第三批实施：翻译超长单元安全拆分、表格上下文逐表回退与大文档复核直达
+**Branch**: `main`
+
+### Summary
+
+完成 P1-05、P2-06、P1-06、P2-07、P2-08 前后端全链路实施、OpenAPI 快照刷新、定向单测与文档 Spec 同步，并归档任务 12-02-batch3-translation-and-large-doc-review。
+
+### Main Changes
+
+- P1-05：新增 app/domains/translation/item_splitter.py，支持保护跨度与数学公式零劈裂拆分、整项二次复核、单 item 截断自适应缩片重试、split_or_preserve 原文保留及分片审计聚合。
+- P2-06：表格翻译上下文升级为 off / best_effort（默认）/ strict 三态与文档级逐表回退，记录脱敏覆盖率摘要与非阻断告警 table_context_unavailable。
+- P1-06：新增 ReviewManifestCache 强身份有界缓存、预览读路径 verify_page_images=False 降载、GET /review/blocks/locate 直达定位、超大表 >256 KiB 自动摘要折叠与 64 MiB 翻译日志局部降级。
+- P2-07/P2-08：GET /quality/tables 新增服务端过滤与单表发现分页，GET /quality 与 report 分离可操作/只读语义计数，前端工作台与值列核定抽屉同步升级。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `2ff11e9f` | (see git log) |
+
+### Testing
+
+- [OK] 后端定向测试：compileall 0 错误，Phase A 108/108、Phase B 31/31、Phase C 14/14、Phase D 8/8、OpenAPI 10/10 全部通过。
+- [OK] 前端定向测试与构建：Vitest 4 文件 36/36 通过，vue-tsc --noEmit && vite build 通过。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 规划第四批（P1-07/P1-08/P1-09/P2-10/P2-11/P2-12）：删除状态机、历史产物全覆盖、S3 物理删除闭环、孤儿产物对账、外部取消传播与启动恢复就绪态。
+
+
+## Session 71: 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态
+
+**Date**: 2026-12-02
+**Task**: 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态
+**Branch**: `main`
+
+### Summary
+
+完成第四批（12-02-batch4-lifecycle-storage-and-readiness）全部 6 项问题（P1-07/P1-08/P1-09/P2-10/P2-11/P2-12）实施、定向验收、本地单笔提交与 Trellis 归档。
+
+### Main Changes
+
+- 实现任务删除状态机（active/deleting/delete_failed/deleted），支持失败重试、并发 409 保护与删除计划失败明细落库（P1-07）
+- 扩展任务删除与孤儿产物对账服务（OrphanReconciliationService），覆盖全历史多代产物与非权威落盘清扫，并新增运维 CLI 与 API（P1-08/P2-10）
+- 闭合 S3 物理删除链路（单对象、前缀列表/删除、陈旧分片上传清理）并移除 S3 物理删除拦截（P1-09）
+- 实现任务取消主动传播与终态并发结算审计（cancellation_settlement），新增启动恢复就绪态追踪与 /health/ready、/ops/overview 暴露（P2-11/P2-12）
+- 同步更新 OpenAPI 导出快照与前端任务详情/文件清理状态展示
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `daff60c3` | (see git log) |
+| `493cd092` | (see git log) |
+
+### Testing
+
+- [OK] 后端 compileall、34 项第四批专项单测、16 项存储/留存单测、7 项 FastAPI 集成测试与 10 项 OpenAPI 导出校验全部通过
+- [OK] 前端 28 项 Vitest 单测与 npm run build 通过
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 完成第五批（P2-09 语料巡检扩建与固定组合回归矩阵）Trellis 规划并等待确认
+
+
+## Session 72: 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09）
+
+**Date**: 2026-12-02
+**Task**: 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09）
+**Branch**: `main`
+
+### Summary
+
+完成第五批（12-02-batch5-corpus-audit-and-regression-matrix）全部 Phase A-D 实施、验收、跨批次回归修复、本地提交与 Trellis 归档；严格遵循 AGENTS.md 不配置 GitHub Actions/CI（显式排除 P1-10）。
+
+### Main Changes
+
+- 新增 scripts/dev/docx_physical_audit.py，统一实现 9 项 DOCX 实物 XML 自动校验（ZIP/库可打开、XML 良构、书签唯一配对、图片关系完整、tblGrid 一致、无丢块、严格单栏无双栏与断栏、宽表横向节纵向恢复、缺失提示/转录一致）
+- 扩展 scripts/dev/formal_mineru_conversion.py 与 scripts/dev/run_corpus_audit.py，支持 legacy/v2/v2_premerged 多格式发现、离线五模式（direct+四翻译方向）与表格上下文模式巡检及向后兼容旧基线 Diff
+- 新增 tests/test_combination_regression_matrix.py 与 tests/test_fault_injection_regression_matrix.py，固化审计第 8 节输入结构、长度档（1/20/100/200 页）、五模式及全部 11 类故障注入跨层回归矩阵
+- 新增按需本地回归运行器 scripts/dev/run_regression_matrix.py（含 Git SHA 与未覆盖外部/人工验收声明），同步更新多品牌巡检文档与后端质量规范
+- 修复回归矩阵首次运行捕获的跨批次缺陷：收敛 mineru_execution.py::_invoke_download_result_zip 仅对显式声明 should_cancel 的客户端透传参数
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `efc30c9b` | (see git log) |
+| `f994d9b1` | (see git log) |
+
+### Testing
+
+- [OK] tests.test_docx_physical_audit、tests.test_datasheet_semantics_and_corpus_audit（15/15）、tests.test_combination_regression_matrix、tests.test_fault_injection_regression_matrix（12/12）与 tests.test_regression_matrix_runner（4/4）全部通过
+- [OK] scripts/dev/run_regression_matrix.py --profile quick 全项通过（4/4，含 17 组共 102 项第 1-5 批单测及 15 项 3 格式×5 模式合成语料严格巡检）且仓库卫生检查 0 违规
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 五批系统化稳定化治理已全部在本地 main 完成提交与归档；待按需执行仓外真实语料 --profile full 跑批、在线环境联调与 Word/WPS 逐页视觉签收后再推送

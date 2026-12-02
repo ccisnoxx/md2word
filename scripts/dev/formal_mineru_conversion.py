@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -13,8 +14,12 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from app.core.config import Settings
-from app.domains.translation.document_ir_translator import DocumentIRTranslationBatchPlan, DocumentIRTranslationService
-from app.domains.translation.models import TranslationProviderRequest, TranslationProviderResult
+from app.domains.translation.document_ir_translator import (
+    DocumentIRTranslationBatchPlan,
+    DocumentIRTranslationService,
+    TableContextMode,
+)
+from app.domains.translation.models import TranslationProviderRequest, TranslationProviderResult, TranslationTextItem
 from app.domains.translation.modes import is_translation_mode, language_pair_for_translation_mode, normalize_translation_mode
 from app.domains.translation.provider import OpenAICompatibleTranslationProvider, TranslationProviderResponseError
 from app.domains.translation.provider_config import EffectiveAiProviderConfig
@@ -32,8 +37,8 @@ from app.services.renderer import DocumentIRRenderOptions, DocumentIRWordRendere
 from app.services.renderer.block_evidence import WordRenderResult
 from app.services.renderer.layout_plan import (
     LEGACY_LAYOUT_STRATEGY,
-    SINGLE_COLUMN_LAYOUT_STRATEGY,
     LayoutStrategy,
+    is_single_column_strategy,
     normalize_layout_strategy,
 )
 from app.services.renderer.render_evidence import build_renderer_evidence
@@ -74,6 +79,8 @@ class FormalMinerUConversionRequest:
     auto_table_value_columns: bool = False
     layout_strategy: LayoutStrategy = LEGACY_LAYOUT_STRATEGY
     allow_missing_asset_notices: bool = False
+    table_context_mode: TableContextMode = "best_effort"
+    translation_provider: Any | None = field(default=None, repr=False)
 
 
 def parse_table_header_reviews(content: bytes) -> tuple[TableHeaderReview, ...]:
@@ -178,6 +185,77 @@ class RequestOnlyTranslationProvider:
         raise RuntimeError("仅规划 Provider 不可执行翻译。")
 
 
+_OFFLINE_PLACEHOLDER_RE = re.compile(r"\{\{MD2W_PT_v1_(?:0|[1-9][0-9]*)_[1-9][0-9]*\}\}")
+# 仅匹配不与 ASCII 字母/数字/下划线紧邻的独立自然语言词，避免切分 "5mm"/"2abc" 破坏受保护 token 右边界。
+_OFFLINE_NATURAL_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z\u4e00-\u9fff\u0400-\u04ff]{2,}(?![A-Za-z0-9_])")
+_OFFLINE_PREFIX_BY_PAIR: dict[str, str] = {
+    "en2zh": "译文 ",
+    "ru2zh": "译文 ",
+    "zh2en": "Translated ",
+    "zh2ru": "Перевод ",
+}
+_OFFLINE_FALLBACK_SUFFIX_BY_PAIR: dict[str, str] = {
+    "en2zh": "（译）",
+    "ru2zh": "（译）",
+    "zh2en": " (translated)",
+    "zh2ru": " (перевод)",
+}
+
+
+def _transform_offline_translation_text(text: str, language_pair: str) -> str:
+    """在不改变任何受保护占位符与技术 token 计数的前提下，为自然语言片段施加确定性目标语标记。"""
+    prefix = _OFFLINE_PREFIX_BY_PAIR.get(language_pair, "Translated ")
+    suffix = _OFFLINE_FALLBACK_SUFFIX_BY_PAIR.get(language_pair, " (translated)")
+
+    # 切分受保护占位符与普通文本段，仅在普通文本段内插入纯自然语言标记。
+    segments: list[tuple[bool, str]] = []
+    cursor = 0
+    for match in _OFFLINE_PLACEHOLDER_RE.finditer(text):
+        if match.start() > cursor:
+            segments.append((False, text[cursor:match.start()]))
+        segments.append((True, match.group(0)))
+        cursor = match.end()
+    if cursor < len(text):
+        segments.append((False, text[cursor:]))
+
+    for idx, (is_placeholder, seg) in enumerate(segments):
+        if is_placeholder:
+            continue
+        for word_match in _OFFLINE_NATURAL_WORD_RE.finditer(seg):
+            before = seg[:word_match.start()].rstrip()
+            after = seg[word_match.end():].lstrip()
+            # 避开紧邻比较/赋值符号的位置，避免触发 protected_tokens 的 _SYMBOL 或 _ASSIGNMENT 规则。
+            if before.endswith(("<=", ">=", "<", ">", "≤", "≥", "≈", "±", "=")):
+                continue
+            if after.startswith("="):
+                continue
+            new_seg = seg[:word_match.start()] + prefix + seg[word_match.start():]
+            segments[idx] = (False, new_seg)
+            return "".join(part for _, part in segments)
+
+    # 若存在字母/汉字/西里尔字符但均紧邻操作符，则安全追加在末尾普通文本段。
+    if any(not is_ph and re.search(r"[A-Za-z\u4e00-\u9fff\u0400-\u04ff]", seg) for is_ph, seg in segments):
+        return text + suffix
+    return text
+
+
+class DeterministicOfflineTranslationProvider:
+    """离线巡检与回归矩阵专用确定性翻译替身；严格遵守 translation-integrity/v1 占位符与技术 token 守恒。"""
+
+    def translate(self, request: TranslationProviderRequest) -> TranslationProviderResult:
+        translated_items = tuple(
+            TranslationTextItem(
+                id=item.id,
+                text=_transform_offline_translation_text(item.text, request.language_pair),
+            )
+            for item in request.items
+        )
+        return TranslationProviderResult(
+            items=translated_items,
+            response_id=f"offline-deterministic:{request.language_pair}:{request.batch_id}",
+        )
+
+
 def run_conversion(
     *,
     input_path: str,
@@ -204,6 +282,8 @@ def run_conversion(
     auto_table_value_columns: bool = False,
     layout_strategy: str | None = None,
     allow_missing_asset_notices: bool | None = None,
+    table_context_mode: TableContextMode = "best_effort",
+    translation_provider: Any | None = None,
     **_ignored: Any,
 ) -> FormalMinerUConversionResult:
     """以兼容参数形状调用正式 DocumentIR renderer 的本地入口。"""
@@ -250,6 +330,8 @@ def run_conversion(
         auto_table_value_columns=auto_table_value_columns,
         layout_strategy=resolved_layout_strategy,
         allow_missing_asset_notices=resolved_allow_missing_notices,
+        table_context_mode=table_context_mode,
+        translation_provider=translation_provider,
     )
     return convert_formal_mineru_package(request)
 
@@ -277,7 +359,7 @@ def convert_formal_mineru_package(request: FormalMinerUConversionRequest) -> For
         )
         enable_object_fallback = (
             bool(request.allow_missing_asset_notices)
-            and request.layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+            and is_single_column_strategy(request.layout_strategy)
             and not request.table_value_column_reviews
         )
         result = converter.convert_zip(
@@ -337,31 +419,50 @@ def _translate_if_needed(document_ir: DocumentIR, request: FormalMinerUConversio
     if language_pair is None:
         return document_ir
 
-    planner = DocumentIRTranslationService(
-        RequestOnlyTranslationProvider(),
+    source_items: dict[str, str] = {}
+    prepared_requests: tuple[TranslationProviderRequest, ...] = ()
+    # 未显式注入自定义 translation_provider 时始终先执行共享规划与编码预检，保证坏输入早于 OpenAI Provider 初始化被拦住。
+    need_preflight = request.translation_provider is None
+    need_plan = (
+        need_preflight
+        or request.translation_request_output is not None
+        or request.translation_response is not None
+        or request.translation_trace_output is not None
+    )
+    if need_plan:
+        planner = DocumentIRTranslationService(
+            RequestOnlyTranslationProvider(),
+            max_chars_per_request=request.translation_max_chars,
+            table_context_mode=request.table_context_mode,
+        )
+        _targets, items, batches = planner.build_translation_plan(
+            document_ir, max_pages_per_batch=request.translation_max_pages,
+            max_chars_per_batch=request.translation_max_chars,
+            batch_id_prefix="document_ir_provider_request",
+        )
+        source_items = {item.id: item.text for item in items}
+        if need_preflight or request.translation_request_output is not None or request.translation_response is not None:
+            items_by_id = {item.id: item for item in items}
+            prepared_requests = tuple(planner.build_provider_request(
+                document_ir, [items_by_id[item_id] for item_id in batch.item_ids],
+                term_version=None, language_pair=language_pair, batch_id=batch.batch_id,
+                page_start=batch.page_start, page_end=batch.page_end,
+                max_chars_per_request=request.translation_max_chars,
+            ).request for batch in batches)
+            if request.translation_request_output is not None:
+                _write_translation_request(request, batches, prepared_requests)
+
+    if request.translation_provider is not None:
+        provider = request.translation_provider
+    elif request.translation_response is not None:
+        provider = LocalTranslationResponseProvider(request.translation_response, prepared_requests)
+    else:
+        provider = _build_openai_provider(request)
+    service = DocumentIRTranslationService(
+        provider,
         max_chars_per_request=request.translation_max_chars,
+        table_context_mode=request.table_context_mode,
     )
-    _targets, items, batches = planner.build_translation_plan(
-        document_ir, max_pages_per_batch=request.translation_max_pages,
-        max_chars_per_batch=request.translation_max_chars,
-        batch_id_prefix="document_ir_provider_request",
-    )
-    items_by_id = {item.id: item for item in items}
-    prepared_requests = tuple(planner.build_provider_request(
-        document_ir, [items_by_id[item_id] for item_id in batch.item_ids],
-        term_version=None, language_pair=language_pair, batch_id=batch.batch_id,
-        page_start=batch.page_start, page_end=batch.page_end,
-        max_chars_per_request=request.translation_max_chars,
-    ).request for batch in batches)
-    if request.translation_request_output is not None:
-        _write_translation_request(request, batches, prepared_requests)
-    source_items = {item.id: item.text for item in items}
-    provider = (
-        LocalTranslationResponseProvider(request.translation_response, prepared_requests)
-        if request.translation_response is not None
-        else _build_openai_provider(request)
-    )
-    service = DocumentIRTranslationService(provider, max_chars_per_request=request.translation_max_chars)
     translated = service.translate(
         document_ir, term_version=None, language_pair=language_pair,
         max_pages_per_batch=request.translation_max_pages,

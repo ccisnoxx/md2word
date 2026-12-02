@@ -28,7 +28,7 @@ def _attempt_source(job: DocumentJobRecord) -> tuple:
     return (
         job.tenant_id, job.company_id, job.retry_count, job.status, job.stage,
         job.source_file_id, job.mineru_raw_result_file_id, job.mineru_batch_id, job.mineru_data_id,
-        job.document_ir_file_id, job.result_file_id, job.archived_at, job.deleted_at,
+        job.document_ir_file_id, job.result_file_id, job.archived_at, job.deleted_at, job.effective_deletion_state,
     )
 
 
@@ -42,7 +42,7 @@ def ensure_table_value_mineru_result_current(
     """在慢读两侧核对同一任务来源及同一文件描述。"""
     current = job_repository.get_document_job(job.id)
     if (current is None or _attempt_source(current) != _attempt_source(job)
-            or current.archived_at is not None or current.deleted_at is not None
+            or current.archived_at is not None or current.is_deleting_or_deleted
             or (raw_file.tenant_id, raw_file.company_id, raw_file.job_id) != (job.tenant_id, job.company_id, job.id)
             or raw_file.file_type != "mineru_raw_result" or raw_file.mime_type != "application/zip"
             or job.mineru_raw_result_file_id not in {None, raw_file.id}

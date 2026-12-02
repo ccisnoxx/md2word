@@ -91,9 +91,9 @@ def _ensure_toc_policies_inside_region(document_ir: DocumentIR, plan: RenderPlan
 
     只在生成期执行；持久化读取不重新判定历史产物。
     """
-    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY
+    from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, is_single_column_strategy
     from app.services.renderer.render_plan import TOC_TEXT_MODES, toc_region_block_ids
-    single_column = getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY) == SINGLE_COLUMN_LAYOUT_STRATEGY
+    single_column = is_single_column_strategy(getattr(plan, "layout_strategy", LEGACY_LAYOUT_STRATEGY))
     region = toc_region_block_ids(document_ir, plan.operations, single_column=single_column)
     if any(policy.mode in TOC_TEXT_MODES and decision.block_id not in region
            for decision in plan.decisions for policy in decision.text_policies):
@@ -252,8 +252,17 @@ def _validate_render_evidence(document_ir: DocumentIR, word_content: bytes,
                 roles = ["context" if style == "normal" else "caption" for style in decision.annotation_styles[:caption_count]]
                 has_alias = preserve_positions and block.caption_text_alias_index is not None
                 is_missing_notice = block.metadata.get("missing_asset_notice") is True
+                is_editable_transcript = (
+                    is_missing_notice and block.metadata.get("editable_table_transcript") is True
+                )
+                transcript_lines: list[str] = []
+                if is_editable_transcript and decision.table_strategy == "fallback":
+                    from app.services.renderer.table_renderer import table_editable_transcript_lines
+                    transcript_lines = table_editable_transcript_lines(block)
                 body_roles = (
-                    ["body"] if is_missing_notice else ([] if has_alias else ["body"])
+                    ["body"] * (1 + len(transcript_lines))
+                    if is_editable_transcript
+                    else (["body"] if is_missing_notice else ([] if has_alias else ["body"]))
                 ) if decision.table_strategy == "fallback" else ["table"]
                 roles += body_roles + ["note"] * note_count
                 if v2:
@@ -267,7 +276,23 @@ def _validate_render_evidence(document_ir: DocumentIR, word_content: bytes,
                     raise ValueError("ir_render_evidence:target_mismatch")
                 if any(target.element_kind != ("table" if target.role == "table" else "paragraph") for target in own_targets):
                     raise ValueError("ir_render_evidence:target_mismatch")
-                if is_missing_notice and decision.table_strategy == "fallback":
+                if is_editable_transcript and decision.table_strategy == "fallback":
+                    from app.services.renderer.table_renderer import table_editable_transcript_notice_text
+                    if not transcript_lines:
+                        raise ValueError("ir_render_evidence:target_mismatch")
+                    notice_target = own_targets[caption_count]
+                    notice_node = index.nodes.get((notice_target.part, tuple(notice_target.child_path)))
+                    expected_notice = table_editable_transcript_notice_text(
+                        block, translated=document_ir.metadata.translation_item_scope is not None,
+                    )
+                    if notice_node is None or "".join(notice_node.itertext()).strip() != expected_notice:
+                        raise ValueError("ir_render_evidence:target_mismatch")
+                    for line_offset, expected_line in enumerate(transcript_lines, start=1):
+                        row_target = own_targets[caption_count + line_offset]
+                        row_node = index.nodes.get((row_target.part, tuple(row_target.child_path)))
+                        if row_node is None or "".join(row_node.itertext()).strip() != expected_line:
+                            raise ValueError("ir_render_evidence:target_mismatch")
+                elif is_missing_notice and decision.table_strategy == "fallback":
                     from app.services.renderer.table_renderer import table_missing_notice_text
                     body_target = own_targets[caption_count]
                     body_node = index.nodes.get((body_target.part, tuple(body_target.child_path)))

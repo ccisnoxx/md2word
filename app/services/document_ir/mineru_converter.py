@@ -42,8 +42,8 @@ from app.services.document_ir.artifact_validator import (
     MinerUArtifactValidator, MinerUArtifactValidationError, MinerUValidationReport, ValidatedImage, ValidatedTableReference,
 )
 from app.services.document_ir.mineru_package import (
-    DEFAULT_POLICY, MinerUPackageError, MinerUValidationPolicy, extract_zip, find_content_list,
-    package_sha256, read_json_payload,
+    DEFAULT_IMAGE_RESOURCE_BUDGET, DEFAULT_POLICY, ImageResourceBudget, MinerUPackageError, MinerUValidationPolicy,
+    extract_zip, find_content_list, package_sha256, read_json_payload,
 )
 from app.services.document_ir.models import (
     AnnotationTranslationScope,
@@ -93,6 +93,8 @@ class MinerUImageAsset:
     mime_type: str
     content: bytes
     normalized_from: tuple[str, str] | None = None
+    # 入库受控缩放时保留源图格式、尺寸与源字节 sha256 溯源。
+    downscaled_from: dict[str, Any] | None = None
     # P0-4：MinerU 图片不可用时由源 PDF 裁切；记录页码、原始 bbox、PDF 点框、frame 与源 PDF sha256。
     pdf_fallback: dict[str, Any] | None = None
     # 第三批 C1：整页降级的页面图像；记录页码、源 PDF sha256 与 DPI。
@@ -100,11 +102,12 @@ class MinerUImageAsset:
 
     @property
     def stored_name(self) -> str:
-        """规范化后扩展名随实际格式，避免 PNG 内容仍以 .webp 等源扩展名存放。"""
+        """规范化或重编码缩放后扩展名随实际格式，避免 PNG/JPEG 内容仍沿用旧扩展名。"""
         name = Path(self.source_path).name or f"{self.asset_id}.bin"
-        if self.normalized_from is None:
+        if self.normalized_from is None and self.downscaled_from is None:
             return name
-        return f"{Path(name).stem}.{RASTER_EXTENSIONS[self.mime_type]}"
+        ext = RASTER_EXTENSIONS.get(self.mime_type)
+        return f"{Path(name).stem}.{ext}" if ext else name
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,10 +123,12 @@ class MinerUToDocumentIRService:
     """P0 MinerU -> DocumentIR v2 转换器，优先保留块顺序和资产引用。"""
 
     def __init__(self, *, policy: MinerUValidationPolicy = DEFAULT_POLICY,
+                 image_budget: ImageResourceBudget = DEFAULT_IMAGE_RESOURCE_BUDGET,
                  pdf_crop_provider: PdfTableCropProvider | None = None,
                  page_rasterizer: PdfPageRasterizer | None = None,
                  degradation_policy: PageDegradationPolicy = PageDegradationPolicy()) -> None:
         self.policy = policy
+        self.image_budget = image_budget
         self.pdf_crop_provider = pdf_crop_provider
         self.page_rasterizer = page_rasterizer
         self.degradation_policy = degradation_policy
@@ -156,7 +161,7 @@ class MinerUToDocumentIRService:
             raise TableValueColumnReviewError("invalid_input")
         if value_column_page_lineage is not None and value_column_page_lineage.raw_sha256 != "sha256:" + report.package_sha256:
             raise TableValueColumnReviewError("source_binding")
-        validator = MinerUArtifactValidator(report, policy=self.policy)
+        validator = MinerUArtifactValidator(report, policy=self.policy, image_budget=self.image_budget)
         with tempfile.TemporaryDirectory(prefix="document_ir_mineru_") as temp_dir:
             package_root = Path(temp_dir).resolve()
             try:
@@ -422,6 +427,7 @@ class MinerUToDocumentIRService:
                     image_assets.append(MinerUImageAsset(
                         asset_id=asset_id, block_id=block_id, source_path=image.source_path,
                         mime_type=image.mime_type, content=image.content, normalized_from=image.normalized_from,
+                        downscaled_from=image.downscaled_from,
                     ))
                     ir_assets.append(DocumentIRAsset(
                         id=asset_id, kind="image", source_path=image.source_path, checksum_sha256=asset_checksum,
@@ -536,7 +542,7 @@ class MinerUToDocumentIRService:
                 asset_ids = {asset.id for asset in document.assets}
                 reference_assets = [item for item in reference_assets if item.asset_id in asset_ids]
                 for review in document.metadata.table_structure_reviews:
-                    if review.preserved_as == "missing_notice":
+                    if review.preserved_as in {"missing_notice", "editable_transcript"}:
                         validator.mark_missing_notice_table(review.source_pointer, review.reason, page_index=review.page_index)
                     else:
                         validator.mark_preserved_table(review.source_pointer, review.reason, page_index=review.page_index)
@@ -712,6 +718,8 @@ class MinerUToDocumentIRService:
             metadata["mineru_asset_resolution"] = image.resolution
             if image.normalized_from is not None:
                 metadata["mineru_asset_normalized_from"] = image.normalized_from[0]
+            if image.downscaled_from is not None:
+                metadata["mineru_asset_downscaled_from"] = dict(image.downscaled_from)
         return metadata
 
     def _heading_level(self, raw_block: dict[str, Any]) -> int:

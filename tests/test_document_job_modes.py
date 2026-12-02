@@ -577,9 +577,11 @@ class DocumentJobModesTests(TestCase):
             audits = deepcopy(runtime.audit_event_repository.list_audit_events())
             queue = replace_dependency(runtime.document_job_use_cases, "task_queue", Mock())
             with self._translation_spies(runtime) as spies:
+                from app.domains.document_jobs.views.jobs import DocumentJobResponse
+                expected_projected_snapshot = DocumentJobResponse.project_page_quality_policy(historical.request_snapshot)
                 detail = client.get(f"/api/v1/document-jobs/{job_id}", headers=operator)
                 self.assertEqual(detail.status_code, 200)
-                self.assertEqual(detail.json()["request_snapshot"], historical.request_snapshot)
+                self.assertEqual(detail.json()["request_snapshot"], expected_projected_snapshot)
                 self.assertEqual(runtime.audit_event_repository.list_audit_events(), audits)
                 clone = client.post(f"/api/v1/document-jobs/{job_id}/clone", headers=operator, json={})
                 self.assertEqual(clone.status_code, 201, clone.json())
@@ -600,7 +602,7 @@ class DocumentJobModesTests(TestCase):
                 self.assertEqual(runtime.document_job_repository.get_document_job(job_id).model_dump(mode="json"), source_record)
                 retry = client.post(f"/api/v1/document-jobs/{job_id}/retry", headers=operator, json={})
                 self.assertEqual(retry.status_code, 200, retry.json())
-                self.assertEqual(retry.json()["job"]["request_snapshot"], historical.request_snapshot)
+                self.assertEqual(retry.json()["job"]["request_snapshot"], expected_projected_snapshot)
                 self.assertEqual(retry.json()["job"]["term_version_id"], "en2zh@retired")
                 self.assertEqual(runtime.document_file_repository.get_document_file(source["id"]).job_id, job_id)
                 self.assertEqual(runtime.document_job_event_repository.list_document_job_events(job_id)[:-1], source_events)

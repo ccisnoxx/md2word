@@ -7,6 +7,8 @@ import json
 import unittest
 import zipfile
 
+from unittest.mock import patch
+
 from tests.document_job_list_query_v2_publication_fixtures import (
     PARAMETER_TABLE_WITH_AMBIGUOUS_SPAN,
     V2PublicationFixture,
@@ -147,6 +149,81 @@ class QualityReviewPaginationAndSemanticsStateTests(V2PublicationFixture, unitte
             quality_body = quality_resp.json()
             self.assertIs(quality_body["table_semantics_confirmation_required"], True)
             self.assertNotIn("required_table_semantics_report_sha256", quality_body)
+
+    def test_over_2200_tables_server_side_filter_reaches_target_in_one_page_and_binds_cursor(self) -> None:
+        package = _package_with_tables(2, ambiguous_last=True)
+        with self.runtime(source_package=package) as (
+            runtime, execution, _, job, _, client, headers,
+        ):
+            result = execution.execute_job(job.id)
+            self.assertEqual(result.status, "succeeded", result.error_message)
+            base_url = f"/api/v1/document-jobs/{job.id}"
+            quality_review = runtime.document_job_use_cases.quality_review
+            orig_get_table_evidence = quality_review.get_table_evidence
+
+            def expanded_evidence(*args, **kwargs):
+                view = orig_get_table_evidence(*args, **kwargs)
+                clean_template = view.tables[0]
+                issue_template = view.tables[1]
+                expanded_tables = []
+                for idx in range(2200):
+                    if idx == 2150:
+                        target = json.loads(json.dumps(issue_template))
+                        target["table_id"] = "tbl_2150_issue"
+                        expanded_tables.append(target)
+                    else:
+                        clone = json.loads(json.dumps(clean_template))
+                        clone["table_id"] = f"tbl_{idx:04d}"
+                        expanded_tables.append(clone)
+                return view.model_copy(update={"tables": expanded_tables})
+
+            with patch.object(quality_review, "get_table_evidence", side_effect=expanded_evidence):
+                # 服务端按问题码直接过滤并折叠单元格网格：1 页精准直达第 2150 张表，不再受 2000 表自动分页上限阻断。
+                filtered = client.get(
+                    f"{base_url}/quality/tables",
+                    params={
+                        "finding_code": "value_column_span_ambiguous",
+                        "include_cell_grid": "false",
+                        "limit": 100,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(filtered.status_code, 200, filtered.text)
+                body = filtered.json()
+                self.assertIsNone(body["next_cursor"])
+                self.assertEqual([item["table_id"] for item in body["items"]], ["tbl_2150_issue"])
+                self.assertEqual(body["items"][0]["outputs"][0]["rows"], [])
+                self.assertTrue(body["items"][0]["detail_truncated"])
+                self.assertGreater(body["items"][0]["omitted_output_row_count"], 0)
+                self.assertEqual(body["report"]["table_semantics_findings_count"], 1)
+                self.assertEqual(body["report"]["table_semantics_actionable_findings_count"], 1)
+                self.assertEqual(body["report"]["table_semantics_readonly_findings_count"], 0)
+
+                # 按 table_id 精确查询 + findings_limit=1 验证单表发现分页参数可用。
+                single = client.get(
+                    f"{base_url}/quality/tables",
+                    params={"table_id": "tbl_2150_issue", "findings_limit": 1, "include_cell_grid": "false"},
+                    headers=headers,
+                )
+                self.assertEqual(single.status_code, 200, single.text)
+                self.assertEqual(len(single.json()["items"][0]["value_column_findings"]), 1)
+
+                # 过滤游标绑定 filter_sha256：带 include_cell_grid=false 拿到的游标换回 include_cell_grid=true 必须拒收 400。
+                paged = client.get(
+                    f"{base_url}/quality/tables",
+                    params={"include_cell_grid": "false", "limit": 50},
+                    headers=headers,
+                )
+                self.assertEqual(paged.status_code, 200)
+                cursor = paged.json()["next_cursor"]
+                self.assertIsNotNone(cursor)
+                mismatch = client.get(
+                    f"{base_url}/quality/tables",
+                    params={"include_cell_grid": "true", "limit": 50, "cursor": cursor},
+                    headers=headers,
+                )
+                self.assertEqual(mismatch.status_code, 400)
+                self.assertEqual(mismatch.json()["error"]["reason_code"], "invalid_review_cursor")
 
 
 if __name__ == "__main__":

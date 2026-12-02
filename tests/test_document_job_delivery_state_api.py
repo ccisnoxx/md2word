@@ -13,6 +13,7 @@ from unittest.mock import patch
 from docx import Document
 from fastapi.testclient import TestClient
 
+from app.domains.document_jobs.base_quality import fresh_quality_summary
 from app.domains.document_jobs.use_cases.download_tokens import build_file_download_token
 from app.domains.resources.models import utc_now
 from app.main import create_app
@@ -147,7 +148,7 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                     "quality_status": "passed", "review_status": "approved", "delivery_status": "published",
                     "quality_summary": {"ignored": True},
                 })
-                self._assert_defaults(created["job"])
+                self._assert_defaults(created["job"], quality_summary=fresh_quality_summary(0))
                 job_id = created["job_id"]
                 runtime.document_job_repository.update_document_job(
                     job_id, status="failed", stage="failed", failed_stage="rendering", error_code="render_failed",
@@ -193,7 +194,7 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["items"], [])
                 detail = client.get(f"/api/v1/document-jobs/{job_id}", headers=headers).json()
-                self._assert_defaults(detail)
+                self._assert_defaults(detail, quality_summary=fresh_quality_summary(0))
 
     def test_operator_approval_updates_owner_and_safe_audit_while_remaining_draft(self):
         for backend in ("file", "database"):
@@ -279,7 +280,9 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                     with self.subTest(file_patch=file_patch):
                         runtime.document_file_repository.update_document_file(file.id, **file_patch)
                         self.assertEqual(self._qa(client, headers, job_id).status_code, 409)
-                        runtime.document_file_repository.update_document_file(file.id, **file.model_dump(mode="python"))
+                        runtime.document_file_repository.update_document_file(
+                            file.id, **{key: getattr(file, key) for key in file_patch},
+                        )
                 path.unlink()
                 self.assertEqual(self._qa(client, headers, job_id).status_code, 409)
                 path.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
@@ -351,7 +354,10 @@ class DocumentJobDeliveryStateApiTests(TestCase):
         for backend in ("file", "database"):
             with self.subTest(backend=backend), self._application(backend, eager=True) as (runtime, client, headers):
                 job_id = self._create(client, headers)["job_id"]
-                runtime.document_job_repository.update_document_job(job_id, quality_status="warning", quality_summary={"count": 1})
+                current_summary = runtime.document_job_repository.get_document_job(job_id).quality_summary
+                runtime.document_job_repository.update_document_job(
+                    job_id, quality_status="warning", quality_summary={**current_summary, "count": 1},
+                )
                 self.assertEqual(self._qa(client, headers, job_id).status_code, 200)
                 source = runtime.document_job_repository.get_document_job(job_id)
                 replace_dependency(runtime.document_job_use_cases, "task_queue", None)
@@ -359,7 +365,7 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                                     json={"config_strategy": "keep_source_snapshot", "review_status": "approved",
                                           "delivery_status": "published"})
                 self.assertEqual(clone.status_code, 201, clone.text)
-                self._assert_defaults(clone.json()["job"])
+                self._assert_defaults(clone.json()["job"], quality_summary=fresh_quality_summary(0))
                 self.assertEqual(runtime.document_job_repository.get_document_job(job_id), source)
                 self.assertEqual(self._qa(client, headers, job_id, "needs_fix").status_code, 200)
                 runtime.document_job_repository.update_document_job(
@@ -368,7 +374,7 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                 retried = client.post(f"/api/v1/document-jobs/{job_id}/retry", headers=headers,
                                       json={"quality_status": "passed", "review_status": "approved"})
                 self.assertEqual(retried.status_code, 200, retried.text)
-                self._assert_defaults(retried.json()["job"])
+                self._assert_defaults(retried.json()["job"], quality_summary=fresh_quality_summary(source.retry_count + 1))
                 self.assertEqual(retried.json()["job"]["result_file_id"], source.result_file_id)
                 self.assertEqual(retried.json()["job"]["retry_count"], source.retry_count + 1)
                 self.assertIsNone(runtime.document_job_repository.get_document_job(job_id).prepared_result)
@@ -424,9 +430,10 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                 self.assertEqual(preview.status_code, 200, preview.text)
                 self.assertGreater(preview.json()["totals"]["delete"], 0)
                 # 仅构造合法的未来已发布记录，不引入发布 API；删除请求继续持有旧草稿 hash。
-                published = runtime.document_job_repository.update_document_job(
-                    job_id, quality_status="passed", delivery_status="published",
-                )
+                current_job = runtime.document_job_repository.get_document_job(job_id)
+                published = current_job.model_copy(update={"quality_status": "passed", "delivery_status": "published"})
+                with runtime.document_job_repository._locked_job(job_id) as (connection, _):
+                    runtime.document_job_repository._write_job(connection, published)
                 files = runtime.document_file_repository.list_document_files()
                 contents = {file.id: runtime.file_upload_service.read_file_content(file) for file in files}
                 events = runtime.document_job_event_repository.list_document_job_events(job_id)

@@ -40,7 +40,7 @@ class RenderPlaceholderSource:
     def _ensure_attempt_current(self, job: DocumentJobRecord, error_code: str) -> None:
         """慢读两侧核对仍在执行的同代/最终 IR；质量摘要等无关并发更新不影响快照。"""
         current = self.job_repository.get_document_job(job.id)
-        if (current is None or current.status != "running" or current.deleted_at is not None
+        if (current is None or current.status != "running" or current.is_deleting_or_deleted
                 or current.archived_at is not None or current.retry_count != job.retry_count
                 or current.document_ir_file_id != job.document_ir_file_id
                 or (current.tenant_id, current.company_id, current.source_file_id, current.source_job_id) !=

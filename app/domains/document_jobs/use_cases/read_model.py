@@ -2,13 +2,17 @@ from __future__ import annotations
 
 # app/domains/document_jobs/use_cases/read_model.py: 任务读视图与可用动作（含禁用原因）的共享 owner；列表、详情与命令前置检查共用同一份规则。
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.models import DocumentJobRecord
-from app.domains.document_jobs.new_generation import NewGenerationConflict, new_generation_eligibility_reason
+from app.domains.document_jobs.new_generation import (
+    NewGenerationConflict,
+    derive_generation_counters,
+    new_generation_eligibility_reason,
+)
 from app.domains.document_jobs.preview_evidence import is_preview_storage_error
 from app.domains.document_jobs.publication import LEGACY_INTERNAL_ONLY_MESSAGE, PublicationConflict
 from app.domains.document_jobs.publication_evidence import prepare_publication_evidence
@@ -192,7 +196,11 @@ class DocumentJobReadModel:
     ):
         """后端给出可执行资格；POST 仍独立认证实物并在接受锁内重核。"""
         reason = ("admin_required" if user.role != "admin" or {"admin_token", "jobs_token"}.intersection(user.token_scopes)
-            else new_generation_eligibility_reason(job, max_retries=self.settings.p0_document_job_max_retries))
+            else new_generation_eligibility_reason(
+                job,
+                max_manual_generations=self.settings.document_job_max_manual_generations,
+                max_total_generations=self.settings.document_job_max_total_generations,
+            ))
         if reason is None and legacy_internal_only:
             reason = "legacy_internal_only"
         if reason is None:
@@ -210,7 +218,7 @@ class DocumentJobReadModel:
         messages = {"admin_required": "只有内部 Admin 用户 JWT 可以开始新代。",
             "legacy_internal_only": LEGACY_INTERNAL_ONLY_MESSAGE,
             "new_generation_state_invalid": "只有未发布、未归档删除的成功任务可以开始新代。",
-            "new_generation_budget_exhausted": "任务的共享重试预算已用尽。",
+            "new_generation_budget_exhausted": "任务的人工新代配额已用尽。",
             "new_generation_resources_unavailable": "原绑定资源快照不可用。",
             "new_generation_source_unavailable": "原源 PDF 当前不可用。",
             "new_generation_source_changed": "原源 PDF 的登记来源已变化。",
@@ -326,7 +334,7 @@ class DocumentJobReadModel:
         eligible = not reasons
         check("publication_write", self.settings.document_publication_enabled, "publication_disabled", "文档发布写入当前已停用。")
         if self.settings.document_publication_enabled and eligible:
-            check("job_state", job.archived_at is None and job.deleted_at is None,
+            check("job_state", job.archived_at is None and not job.is_deleting_or_deleted,
                 "publication_state_conflict", "归档或删除任务不能发布。")
         evidence_check = {"code": "publication_evidence", "status": "not_checked", "reason_code": None,
             "message": "尚未核验预览、实物完整性、执行快照及保留能力；提交时由后端完整核验。"}
@@ -352,20 +360,23 @@ class DocumentJobReadModel:
         ), checks
 
     def retry_disabled_reason(self, job: DocumentJobRecord) -> str | None:
-        if job.deleted_at is not None:
+        if job.is_deleting_or_deleted:
             return "文档任务已删除。"
         if job.archived_at is not None:
             return "已归档文档任务不允许重试。"
         if job.status != "failed":
             return "只有 failed 文档任务允许重试。"
-        if job.retry_count >= self.settings.p0_document_job_max_retries:
+        counters = derive_generation_counters(job)
+        if counters.current_generation_retry_count >= self.settings.p0_document_job_max_retries:
             return "文档任务重试次数已达上限。"
+        if job.retry_count >= self.settings.document_job_max_total_generations:
+            return "文档任务总代次已达上限。"
         if not self.is_retryable_failure(job):
             return f"该失败不可重试: {job.error_code or 'unknown'}"
         return None
 
     def cancel_disabled_reason(self, job: DocumentJobRecord) -> str | None:
-        if job.deleted_at is not None:
+        if job.is_deleting_or_deleted:
             return "文档任务已删除。"
         if job.archived_at is not None:
             return "已归档文档任务不允许取消。"
@@ -374,7 +385,7 @@ class DocumentJobReadModel:
         return None
 
     def archive_disabled_reason(self, job: DocumentJobRecord) -> str | None:
-        if job.deleted_at is not None:
+        if job.is_deleting_or_deleted:
             return "文档任务已删除。"
         if job.archived_at is not None:
             return "任务已归档。"
@@ -383,14 +394,14 @@ class DocumentJobReadModel:
         return None
 
     def unarchive_disabled_reason(self, job: DocumentJobRecord) -> str | None:
-        if job.deleted_at is not None:
+        if job.is_deleting_or_deleted:
             return "文档任务已删除。"
         if job.archived_at is None:
             return "任务未归档。"
         return None
 
     def clone_disabled_reason(self, job: DocumentJobRecord, *, user: AuthenticatedUser) -> str | None:
-        if job.deleted_at is not None:
+        if job.is_deleting_or_deleted:
             return "文档任务已删除。"
         if not self.access.is_visible(job, user):
             return "无权限访问该文档任务。"
@@ -403,8 +414,13 @@ class DocumentJobReadModel:
     def delete_disabled_reason(self, job: DocumentJobRecord, *, user: AuthenticatedUser) -> str | None:
         if user.role != "admin":
             return "只有 admin 可以删除文档任务。"
-        if job.deleted_at is not None:
+        state = job.effective_deletion_state
+        if state == "deleted":
             return "文档任务已删除。"
+        if state == "deleting":
+            updated = job.updated_at if job.updated_at.tzinfo is not None else job.updated_at.replace(tzinfo=timezone.utc)
+            if (utc_now() - updated).total_seconds() < self.settings.document_job_deletion_lease_seconds:
+                return "文档任务正在删除中，请稍后刷新核对进度。"
         if job.status not in DOCUMENT_JOB_DELETE_TERMINAL_STATUSES:
             return "只有终态任务允许删除；处理中任务请先取消。"
         if job.delivery_status == "published":

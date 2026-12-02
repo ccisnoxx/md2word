@@ -219,6 +219,12 @@ def _spans(text: str) -> list[tuple[int, int, ProtectedTokenKind]]:
     return sorted(selected, key=lambda span: span[0])
 
 
+def protected_spans(text: str) -> tuple[tuple[int, int, ProtectedTokenKind], ...]:
+    """返回不可分割的技术 Token 原始字符跨度，供分片器复用唯一识别规则。"""
+
+    return tuple(_spans(text))
+
+
 def encode(items: tuple[TranslationTextItem, ...]) -> EncodedTokenBatch:
     """以完整有序批次编码；每次出现独立编号，不改变任何未选中的字符。"""
 

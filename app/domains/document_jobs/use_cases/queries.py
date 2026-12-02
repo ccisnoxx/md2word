@@ -222,7 +222,7 @@ class DocumentJobQueries:
             self.access.effective_job(job, file_reader=file_reader)
             for job in self.job_repository.list_document_jobs()
             if self.access.is_visible(job, user)
-            and job.deleted_at is None
+            and not job.is_deleting_or_deleted
             and (include_archived or job.archived_at is None)
         ]
 

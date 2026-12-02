@@ -329,17 +329,20 @@ class MinerUArtifactValidatorTests(unittest.TestCase):
             with self.subTest(case=case):
                 payload, layout = self._merged_paragraph_input(cross_page=False)
                 other_payload, other_layout = self._merged_paragraph_input(cross_page=False)
-                members = {"a_content_list.json": json.dumps(other_payload), "layout.json": json.dumps(other_layout)}
-                name = "sub/b_content_list_v2.json"
                 if case == "unbound_shared_layout":
+                    members = {"a_content_list.json": json.dumps(other_payload), "layout.json": json.dumps(other_layout)}
                     name = "b_content_list_v2.json"
-                elif case != "missing_own_layout":
-                    if case == "own_missing_text":
-                        layout["pdf_info"][0]["preproc_blocks"][-1]["lines"][0]["spans"][0]["content"] = "另一份正文"
-                        layout["pdf_info"][0]["para_blocks"][0]["lines"][-1]["spans"][0]["content"] = "另一份正文"
-                    members["sub/b_layout.json"] = json.dumps(layout)
-                    if case == "ambiguous_layout":
-                        members["sub/b_middle.json"] = json.dumps(layout)
+                else:
+                    # 置于同一结果根 sub/ 下验证同目录候选与文档专属 layout 绑定，避免先命中多结果根拦截。
+                    members = {"sub/a_content_list.json": json.dumps(other_payload), "layout.json": json.dumps(other_layout)}
+                    name = "sub/b_content_list_v2.json"
+                    if case != "missing_own_layout":
+                        if case == "own_missing_text":
+                            layout["pdf_info"][0]["preproc_blocks"][-1]["lines"][0]["spans"][0]["content"] = "另一份正文"
+                            layout["pdf_info"][0]["para_blocks"][0]["lines"][-1]["spans"][0]["content"] = "另一份正文"
+                        members["sub/b_layout.json"] = json.dumps(layout)
+                        if case == "ambiguous_layout":
+                            members["sub/b_middle.json"] = json.dumps(layout)
                 if case == "own_layout":
                     self.assertTrue(self.convert(payload, members, content_list_name=name).validation_report.can_convert)
                 else:
@@ -697,13 +700,18 @@ class MinerUArtifactValidatorTests(unittest.TestCase):
         self.assertEqual(report.fatal_count, 0)
         self.assertTrue(report.can_convert)
         self.assertEqual(len(validated.blocks), 4)
-        result = self.convert([payload[0][:2]])
+        result = self.convert([payload[0][:1]])
         word = DocumentIRWordRenderer().render_to_bytes(result.document, template_path=None, config_path=None, image_loader=lambda _asset: None)
         document = Document(io.BytesIO(word))
-        self.assertEqual([table.cell(0, 0).text for table in document.tables], ["12 µV", "±15 V"])
+        self.assertEqual([table.cell(0, 0).text for table in document.tables], ["12 µV"])
         evidence = build_renderer_evidence(result.document, word)
         self.assertEqual(evidence["blocking_quality_flags"], [])
         self.assertEqual(evidence["mineru_validation"], result.validation_report.model_dump(mode="json"))
+        # 含非法 colspan="bad" 的可疑表允许进入 IR，但裸调渲染器按严格几何契约拒绝。
+        suspicious_result = self.convert([payload[0][:2]])
+        from app.services.renderer.errors import TableRenderError
+        with self.assertRaises(TableRenderError):
+            DocumentIRWordRenderer().render_to_bytes(suspicious_result.document, template_path=None, config_path=None, image_loader=lambda _asset: None)
         for html in ("text without table", 42):
             with self.subTest(html=html), self.assertRaises((DocumentIntegrityError, MinerUArtifactValidationError)) as caught:
                 self.convert([[{"type": "table", "html": html}]])

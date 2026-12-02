@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from app.core.errors import ApplicationError, http_status_for
 from app.domains.document_jobs.models import DocumentJobRecord
+from app.domains.document_jobs.review import ReviewBinding, ReviewSubmission, review_source_descriptor
 from app.domains.files.models import DocumentFileRecord
 from app.domains.resources.models import utc_now
 from app.services.auth.models import AuthenticatedUser
@@ -29,24 +30,54 @@ class DocumentJobDownloadAvailabilityTests(TestCase):
     def _result(self, *, file_patch=None, **job_patch):
         self.sequence += 1
         job_id = f"availability_{self.sequence}"
+        file_type = (file_patch or {}).get("file_type", "generated_word")
         file = DocumentFileRecord(
             id=f"result_{self.sequence}", tenant_id="tenant", company_id="company", job_id=job_id,
-            file_type="generated_word", storage_provider="s3", bucket="private-bucket",
-            object_key=f"document-jobs/tenant/{job_id}/generated_word/result_{self.sequence}/main.docx", original_filename="main.docx",
+            file_type=file_type, storage_provider="s3", bucket="private-bucket",
+            object_key=f"document-jobs/tenant/{job_id}/{file_type}/result_{self.sequence}/main.docx", original_filename="main.docx",
             mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            size_bytes=10, status="uploaded", expires_at=utc_now() + timedelta(hours=1),
+            size_bytes=10, checksum_sha256="sha256:" + "a" * 64, status="uploaded", expires_at=utc_now() + timedelta(hours=1),
         )
         if file_patch:
             file = DocumentFileRecord.model_validate({**file.model_dump(mode="python"), **file_patch})
         self.runtime.document_file_repository.create_document_file(file)
+        need_approved_review = (
+            job_patch.get("review_status") == "approved"
+            and job_patch.get("delivery_status") != "published"
+        )
+        initial_patch = {**job_patch, "review_status": "unreviewed"} if need_approved_review else job_patch
         job = DocumentJobRecord(
             **{
                 "id": job_id, "tenant_id": "tenant", "company_id": "company", "created_by": "owner",
                 "source_file_id": f"source_{self.sequence}", "template_version_id": "template",
-                "status": "succeeded", "stage": "completed", "result_file_id": file.id, **job_patch,
+                "status": "succeeded", "stage": "completed", "result_file_id": file.id,
+                **initial_patch,
             }
         )
         self.runtime.document_job_repository.create_document_job(job)
+        if need_approved_review:
+            submission = ReviewSubmission(
+                record_id=f"rev_{job_id}",
+                status="approved",
+                note="test approved",
+                reviewed_by="owner",
+                reviewed_at=utc_now(),
+                reviewer_role="operator",
+                binding=ReviewBinding(
+                    generation=job.retry_count,
+                    result_file_id=file.id,
+                    binding_state="verified",
+                    file_review_source_revision=file.review_source_revision,
+                    descriptor=review_source_descriptor(file),
+                    result_sha256=file.checksum_sha256,
+                    receipt_sha256=None,
+                ),
+            )
+            updated = self.runtime.document_job_repository.update_document_job_review_if_current(
+                job.id, submission=submission,
+            )
+            assert updated is not None
+            job = updated
         return job, file
 
     def test_warning_priority_and_internal_download_do_not_promote_delivery(self):
@@ -97,7 +128,7 @@ class DocumentJobDownloadAvailabilityTests(TestCase):
                 self.assertFalse(action.enabled)
                 self.assertFalse(action.retryable)
                 self.assertEqual([reason.code for reason in action.disabled_reasons],
-                                 [*codes, "preview_unavailable", "publication_unavailable"])
+                                 [*codes, "publication_disabled"])
                 self.assertEqual(action.disabled_reason_code, action.disabled_reasons[0].code)
                 self.assertEqual(action.disabled_reason, action.disabled_reasons[0].message)
 
@@ -140,7 +171,11 @@ class DocumentJobDownloadAvailabilityTests(TestCase):
 
     def test_ordinary_artifacts_remain_downloadable_without_main_document_classification(self):
         job, file = self._result(status="running", stage="uploading")
-        source = file.model_copy(update={"id": job.source_file_id, "file_type": "source_pdf"})
+        source = file.model_copy(update={
+            "id": job.source_file_id,
+            "file_type": "source_pdf",
+            "object_key": f"document-files/tenant/{job.source_file_id}/source.pdf",
+        })
         self.runtime.document_file_repository.create_document_file(source)
         _, downloaded = self.service.downloads.get_file_for_download(job.id, user=self.operator, file_id=source.id)
         policy = self.service.read_model.build_download_policy(job, downloaded)
@@ -148,7 +183,10 @@ class DocumentJobDownloadAvailabilityTests(TestCase):
         self.assertIsNone(policy.warning_code)
         self.assertIsNone(policy.warning_message)
         # 历史普通附件按原有同代规则保留，不因 generated_word 类型伪装成权威主件。
-        legacy = file.model_copy(update={"id": "legacy_word"})
+        legacy = file.model_copy(update={
+            "id": "legacy_word",
+            "object_key": f"document-jobs/tenant/{job.id}/generated_word/legacy_word/main.docx",
+        })
         self.runtime.document_file_repository.create_document_file(legacy)
         _, downloaded = self.service.downloads.get_file_for_download(job.id, user=self.operator, file_id=legacy.id)
         self.assertIsNone(self.service.read_model.build_download_policy(job, downloaded).classification)

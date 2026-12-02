@@ -192,15 +192,15 @@ def build_source_integrity(document_ir: DocumentIR) -> dict[str, Any]:
 
 
 def validate_missing_asset_notices(document_ir: DocumentIR) -> None:
-    """核对无源图缺失提示登记与实际块状态一致，禁止伪造标记或跳过正常块。"""
-    from app.services.document_ir.table_placeholder import missing_notice_table_pointers
+    """核对无源图缺失提示与可编辑表格转录登记与实际块状态一致，禁止伪造标记或跳过正常块。"""
+    from app.services.document_ir.table_placeholder import notice_or_transcript_table_pointers
 
     notices = document_ir.metadata.missing_asset_notices
     blocks = {block.id: block for block in document_ir.blocks}
     marked_ids = {block.id for block in document_ir.blocks if block.metadata.get("missing_asset_notice") is True}
     seen_ids: set[str] = set()
     placeholder_owners = {binding.owner_block_id for binding in document_ir.metadata.table_placeholders}
-    noticed_pointers = missing_notice_table_pointers(document_ir)
+    noticed_pointers = notice_or_transcript_table_pointers(document_ir)
     continuation_notice_owners = {
         fragment.render_owner_block_id
         for group in document_ir.metadata.logical_table_groups
@@ -224,6 +224,19 @@ def validate_missing_asset_notices(document_ir: DocumentIR) -> None:
             raise ValueError("DocumentIR 缺失表格提示块不得同时包含 HTML 或图片占位。")
     if marked_ids != seen_ids:
         raise ValueError("DocumentIR 块级缺失提示标记缺少对应元数据登记。")
+    for block in document_ir.blocks:
+        transcript_flag = block.metadata.get("editable_table_transcript")
+        if transcript_flag is None or transcript_flag is False:
+            continue
+        if (
+            transcript_flag is not True
+            or block.type != "table"
+            or block.metadata.get("missing_asset_notice") is not True
+            or block.id not in seen_ids
+            or (block.html or "").strip()
+            or not (block.text or "").strip()
+        ):
+            raise ValueError("DocumentIR 表格可编辑转录标记与目标块状态不一致。")
 
 
 def _legacy_list_item_ledger_summary(main_blocks: list[DocumentIRBlock]) -> dict[str, Any] | None:

@@ -11,6 +11,7 @@ from billiard.exceptions import SoftTimeLimitExceeded
 from app.core.config import Settings
 from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.models import (
+    DocumentJobCancellationExternalSource,
     DocumentJobEventRecord,
     DocumentJobEventType,
     DocumentJobRecord,
@@ -118,6 +119,80 @@ class DocumentJobLifecycle:
             trace_id=trace_id,
         )
         self.event_repository.append_document_job_event(job.id, event)
+
+    def settle_cancellation_if_ready(
+        self,
+        job_id: str,
+        *,
+        generation: int,
+        completed_source: DocumentJobCancellationExternalSource,
+        reason: str,
+        trace_id: str | None,
+        translation_batch_repository: Any | None = None,
+    ) -> DocumentJobRecord | None:
+        """在协作中止、在途翻译结束或迟到回调忽略后，推进 canceled 任务的对账状态。"""
+
+        current = self.job_repository.get_document_job(job_id)
+        if (
+            current is None
+            or current.status != "canceled"
+            or current.retry_count != generation
+            or current.cancellation_settlement is None
+            or current.cancellation_settlement.state == "settled"
+        ):
+            return current
+
+        remaining = list(current.cancellation_settlement.pending_external_sources)
+        if completed_source == "translation_batch" and translation_batch_repository is not None:
+            still_running = any(
+                batch.generation == generation and batch.status == "running"
+                for batch in translation_batch_repository.list_translation_batches(job_id)
+            )
+            if not still_running and "translation_batch" in remaining:
+                remaining.remove("translation_batch")
+        elif completed_source in remaining:
+            remaining.remove(completed_source)
+
+        now = utc_now()
+        if not remaining:
+            updated_settlement = current.cancellation_settlement.model_copy(
+                update={
+                    "state": "settled",
+                    "external_work_may_continue": False,
+                    "settled_at": now,
+                    "settlement_reason": reason,
+                    "pending_external_sources": [],
+                }
+            )
+            updated = self.job_repository.update_document_job(
+                current.id,
+                cancellation_settlement=updated_settlement,
+                updated_at=now,
+            )
+            self.record_event(
+                updated,
+                event_type="job_cancellation_settled",
+                stage="canceled",
+                level="info",
+                message="取消任务的在途外部工作已完成收敛与对账。",
+                payload={
+                    "completed_source": completed_source,
+                    "settlement_reason": reason,
+                },
+                trace_id=trace_id,
+            )
+            return updated
+
+        if remaining != current.cancellation_settlement.pending_external_sources:
+            updated_settlement = current.cancellation_settlement.model_copy(
+                update={"pending_external_sources": remaining}
+            )
+            return self.job_repository.update_document_job(
+                current.id,
+                cancellation_settlement=updated_settlement,
+                updated_at=now,
+            )
+        return current
 
     def mark_succeeded(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
         # legacy 明确主件可下载，但无 receipt 不能生成或伪造与当前来源绑定的预览。

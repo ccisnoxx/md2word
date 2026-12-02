@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from app.clients.openai_sdk import DEFAULT_MODEL
 from app.core.config import Settings
 from app.core.conversion_config import APP_CONFIG
-from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY, normalize_layout_strategy
+from app.services.renderer.layout_plan import is_single_column_strategy, normalize_layout_strategy
 from scripts.dev import formal_mineru_conversion
 from scripts.dev.run_local_mineru_conversion import configure_logging, normalize_translation_mode
 
@@ -91,7 +91,7 @@ def build_conversion_kwargs(config_path: Path = DEFAULT_CONFIG_PATH, *, repo_roo
     )
     allow_missing_asset_notices = config.get("allow_missing_asset_notices")
     if allow_missing_asset_notices is None:
-        allow_missing_asset_notices = layout_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        allow_missing_asset_notices = is_single_column_strategy(layout_strategy)
 
     return {
         "input_path": resolve_config_path(input_path, repo_root=repo_root),

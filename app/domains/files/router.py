@@ -33,6 +33,11 @@ from app.domains.files.library_search import (
     FileLibrarySort,
 )
 from app.domains.files.models import DocumentFileRecord
+from app.domains.files.orphan_reconciliation import (
+    OrphanReconcileReport,
+    OrphanReconciliationService,
+    OrphanScanReport,
+)
 from app.domains.files.quota_policy import (
     FileQuotaPolicyAuditReplayItem,
     FileQuotaPolicyDryRunReport,
@@ -65,6 +70,12 @@ from app.domains.files.schemas import (
     FileRetentionPolicyUpdateRequest,
     FileRetentionPlanResponse,
     FileLibrarySearchResponse,
+    FileOrphanCandidateResponse,
+    FileOrphanReconcileItemResponse,
+    FileOrphanReconcileRequest,
+    FileOrphanReconcileResponse,
+    FileOrphanScanRequest,
+    FileOrphanScanResponse,
     FileQuotaPolicyConfigResponse,
     FileQuotaPolicyAuditReplayItemResponse,
     FileQuotaPolicyDryRunRequest,
@@ -1143,6 +1154,10 @@ def _build_cleanup_run_response(
         physical_delete=_build_file_retention_delete_response(report.physical_delete),
         cleanup_plan=_build_signed_cleanup_plan_response(cleanup_plan),
         safety=FileRetentionCleanupRunSafetyResponse(
+            s3_delete_executed=any(
+                item.storage_provider == "s3" and item.deleted
+                for item in report.physical_delete.items
+            ),
             physical_delete_executed=report.action_mode == "cleanup_execute",
             audit_events_written=audit_events_written,
             history_recorded=history_recorded,
@@ -1297,6 +1312,134 @@ def _build_retention_policy_audit_reason(action: str, policy: FileRetentionPolic
 
 def _actor_from_user(user: AuthenticatedUser) -> ActorContext:
     return ActorContext(actor_id=user.id, actor_role=user.role, source="jwt")
+
+
+@router.post("/orphans/scan", response_model=FileOrphanScanResponse)
+def scan_orphan_artifacts(
+    payload: FileOrphanScanRequest | None = None,
+    runtime: AppRuntime = Depends(get_runtime),
+    _user: AuthenticatedUser = Depends(require_admin_user),
+) -> FileOrphanScanResponse:
+    """Admin-only 只读扫描 6 类孤儿及非权威历史产物，返回 preview_hash 供双阶段对账。"""
+
+    req = payload or FileOrphanScanRequest()
+    report = _orphan_reconciliation_service(runtime).scan(
+        categories=req.categories,
+        grace_seconds=req.grace_seconds,
+        limit_per_category=req.limit_per_category,
+        include_s3=req.include_s3,
+    )
+    return _build_file_orphan_scan_response(report)
+
+
+@router.post("/orphans/reconcile", response_model=FileOrphanReconcileResponse)
+def reconcile_orphan_artifacts(
+    payload: FileOrphanReconcileRequest,
+    runtime: AppRuntime = Depends(get_runtime),
+    user: AuthenticatedUser = Depends(require_admin_user),
+    trace_id: str = Depends(get_trace_id),
+) -> FileOrphanReconcileResponse:
+    """Admin-only 双阶段孤儿对账：默认 dry_run=True；execute 需核对 preview_hash、reason 与确认短语。"""
+
+    report = _orphan_reconciliation_service(runtime).reconcile(
+        dry_run=payload.dry_run,
+        categories=payload.categories,
+        grace_seconds=payload.grace_seconds,
+        limit_per_category=payload.limit_per_category,
+        max_items=payload.max_items,
+        include_s3=payload.include_s3,
+        preview_hash=payload.preview_hash,
+        reason=payload.reason,
+        confirmation=payload.confirmation,
+    )
+    runtime.audit_service.record(
+        actor=_actor_from_user(user),
+        action="file_orphan.reconcile",
+        target_type="document_file_orphans",
+        target_id="document_files",
+        reason=(payload.reason or "orphan_reconcile_dry_run").strip(),
+        details={
+            "dry_run": report.dry_run,
+            "categories": list(report.categories),
+            "grace_seconds": report.grace_seconds,
+            "include_s3": report.include_s3,
+            "preview_hash": report.preview_hash,
+            "totals": report.totals,
+            "safety": report.safety,
+        },
+        trace_id=trace_id,
+    )
+    return _build_file_orphan_reconcile_response(report)
+
+
+def _orphan_reconciliation_service(runtime: AppRuntime) -> OrphanReconciliationService:
+    return OrphanReconciliationService(
+        settings=runtime.settings,
+        file_repository=runtime.document_file_repository,
+        job_repository=runtime.document_job_repository,
+        file_service=runtime.file_upload_service,
+    )
+
+
+def _build_file_orphan_scan_response(report: OrphanScanReport) -> FileOrphanScanResponse:
+    return FileOrphanScanResponse(
+        generated_at=report.generated_at,
+        grace_seconds=report.grace_seconds,
+        include_s3=report.include_s3,
+        categories=list(report.categories),
+        limit_per_category=report.limit_per_category,
+        preview_hash=report.preview_hash,
+        confirmation_phrase=report.confirmation_phrase,
+        counts_by_category=dict(report.counts_by_category),
+        truncated_categories=list(report.truncated_categories),
+        candidates=[
+            FileOrphanCandidateResponse(
+                category=item.category,
+                candidate_id=item.candidate_id,
+                storage_provider=item.storage_provider,
+                file_id=item.file_id,
+                job_id=item.job_id,
+                file_type=item.file_type,
+                status=item.status,
+                object_key_fingerprint=item.object_key_fingerprint,
+                size_bytes=item.size_bytes,
+                observed_at=item.observed_at,
+                age_seconds=item.age_seconds,
+                actionable_by_default=item.actionable_by_default,
+                reason=item.reason,
+            )
+            for item in report.candidates
+        ],
+        safety=dict(report.safety),
+    )
+
+
+def _build_file_orphan_reconcile_response(report: OrphanReconcileReport) -> FileOrphanReconcileResponse:
+    return FileOrphanReconcileResponse(
+        generated_at=report.generated_at,
+        dry_run=report.dry_run,
+        grace_seconds=report.grace_seconds,
+        include_s3=report.include_s3,
+        categories=list(report.categories),
+        preview_hash=report.preview_hash,
+        confirmation_phrase=report.confirmation_phrase,
+        totals=dict(report.totals),
+        items=[
+            FileOrphanReconcileItemResponse(
+                category=item.category,
+                candidate_id=item.candidate_id,
+                file_id=item.file_id,
+                storage_provider=item.storage_provider,
+                outcome=item.outcome,
+                reason=item.reason,
+                deleted=item.deleted,
+                metadata_updated=item.metadata_updated,
+                error_code=item.error_code,
+            )
+            for item in report.items
+        ],
+        safety=dict(report.safety),
+    )
 
 
 def _externalize_url(request: Request, url: str) -> str:

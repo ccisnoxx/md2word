@@ -198,6 +198,59 @@ class TableValueReviewBindingApiTests(V2PublicationFixture, unittest.TestCase):
             self.assertEqual(len(singlefragment["value_column_review_bindings"]), 1)
             self.assertEqual(singlefragment["value_column_review_bindings"][0]["json_pointer"], "/1/1")
 
+            # P2-08：报告与 /quality 准确分离统计可操作（单片段）与只读（跨页多片段）问题数。
+            self.assertEqual(body["report"]["table_semantics_actionable_findings_count"], 1)
+            self.assertEqual(body["report"]["table_semantics_readonly_findings_count"], 1)
+            quality = client.get(f"/api/v1/document-jobs/{job.id}/quality", headers=headers).json()
+            self.assertEqual(quality["table_semantics_findings_count"], 2)
+            self.assertEqual(quality["table_semantics_actionable_findings_count"], 1)
+            self.assertEqual(quality["table_semantics_readonly_findings_count"], 1)
+
+            # P2-07：actionable=true 仅返回可核定单片段表。
+            actionable_only = client.get(
+                f"/api/v1/document-jobs/{job.id}/quality/tables",
+                params={"actionable": "true"},
+                headers=headers,
+            ).json()
+            self.assertEqual(len(actionable_only["items"]), 1)
+            self.assertEqual(actionable_only["items"][0]["table_id"], singlefragment["table_id"])
+
+    def test_readonly_only_multifragment_table_reports_zero_actionable_and_positive_readonly(self) -> None:
+        page1_part = (
+            "<table><tr><th>Parameter</th><th>MIN</th><th>TYP</th><th>MAX</th><th>UNIT</th></tr>"
+            "<tr><td>Input Offset P1</td><td>1</td><td>2</td><td>3</td><td>uV</td></tr></table>"
+        )
+        page2_part = (
+            "<table><tr><th>Parameter</th><th>MIN</th><th>TYP</th><th>MAX</th><th>UNIT</th></tr>"
+            '<tr><td>Input Offset P2</td><td colspan="2">15</td><td>30</td><td>uV</td></tr></table>'
+        )
+        content_v2 = [
+            [{"type": "table", "bbox": [40, 650, 960, 960], "content": {"table_caption": [{"type": "text", "content": "Table 1. Electrical"}], "html": page1_part}}],
+            [{"type": "table", "bbox": [40, 40, 960, 340], "content": {"table_caption": [{"type": "text", "content": "Table 1. Electrical (continued)"}], "html": page2_part}}],
+        ]
+        layout = {"pdf_info": [{"page_idx": idx, "page_size": [1000, 1000]} for idx in range(2)]}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("sample_content_list_v2.json", json.dumps(content_v2))
+            archive.writestr("layout.json", json.dumps(layout))
+        with self.runtime(source_package=buf.getvalue()) as (_runtime, execution, _, job, _, client, headers):
+            result = execution.execute_job(job.id)
+            self.assertEqual(result.status, "succeeded", result.error_message)
+            tables = client.get(f"/api/v1/document-jobs/{job.id}/quality/tables", headers=headers).json()
+            self.assertEqual(tables["report"]["table_semantics_findings_count"], 1)
+            self.assertEqual(tables["report"]["table_semantics_actionable_findings_count"], 0)
+            self.assertEqual(tables["report"]["table_semantics_readonly_findings_count"], 1)
+            quality = client.get(f"/api/v1/document-jobs/{job.id}/quality", headers=headers).json()
+            self.assertEqual(quality["table_semantics_findings_count"], 1)
+            self.assertEqual(quality["table_semantics_actionable_findings_count"], 0)
+            self.assertEqual(quality["table_semantics_readonly_findings_count"], 1)
+            actionable_only = client.get(
+                f"/api/v1/document-jobs/{job.id}/quality/tables",
+                params={"actionable": "true"},
+                headers=headers,
+            ).json()
+            self.assertEqual(actionable_only["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

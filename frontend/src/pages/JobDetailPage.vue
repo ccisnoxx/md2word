@@ -31,7 +31,13 @@
                 size="small"
                 text
                 type="primary"
-                @click="link.kind === 'review' ? openDocumentReview() : openTab(link.tab!)"
+                @click="
+                  link.kind === 'review'
+                    ? openDocumentReview()
+                    : link.kind === 'retry-delete'
+                      ? handleDelete(job)
+                      : openTab(link.tab!)
+                "
               >
                 {{ link.label }}
               </el-button>
@@ -332,7 +338,8 @@ async function handleOpenNewGeneration(): Promise<void> {
 
 type TopBannerAction =
   | { key: string; label: string; kind: "tab"; tab: string }
-  | { key: string; label: string; kind: "review" };
+  | { key: string; label: string; kind: "review" }
+  | { key: string; label: string; kind: "retry-delete" };
 
 type TopBannerConfig = {
   type: "error" | "warning" | "info" | "success";
@@ -345,6 +352,21 @@ const topBanner = computed<TopBannerConfig | null>(() => {
   const current = job.value;
   if (!current) {
     return null;
+  }
+  if (current.deletion_state === "delete_failed") {
+    const summary = current.deletion_summary;
+    const detail = summary
+      ? `已完成 ${summary.deleted_count} 项、保留 ${summary.kept_count} 项、失败 ${summary.failed_count} 项（第 ${summary.attempt_count} 次尝试${summary.last_error_code ? `，最近错误码：${summary.last_error_code}` : ""}）。`
+      : "部分关联文件物理删除未完成，任务已隔离；排查存储故障后可直接重试删除剩余文件。";
+    return {
+      type: "error",
+      title: "任务部分删除失败（delete_failed），需重试删除以收敛终态",
+      description: detail,
+      actions: [
+        ...(isAdmin.value ? [{ key: "retry-delete", label: "重试删除", kind: "retry-delete" as const }] : []),
+        { key: "events", label: "查看事件", kind: "tab", tab: "events" },
+      ],
+    };
   }
   if (current.status === "failed") {
     return {
@@ -382,10 +404,16 @@ const topBanner = computed<TopBannerConfig | null>(() => {
     };
   }
   if (current.status === "canceled" || dispositionAlertType.value === "warning") {
+    const settlement = current.cancellation_settlement;
+    const settlementNote = settlement
+      ? settlement.external_work_may_continue
+        ? "外部工作可能仍在继续（待对账），后续检查点或回调到达时会自动忽略并收敛。"
+        : "取消已对账完成，当前无在途外部解析或翻译工作。"
+      : "";
     return {
       type: "warning",
       title: dispositionTitle.value,
-      description: dispositionDescription.value,
+      description: settlementNote ? `${dispositionDescription.value} ${settlementNote}` : dispositionDescription.value,
       actions: [{ key: "diagnostics", label: "查看诊断", kind: "tab", tab: "diagnostics" }],
     };
   }

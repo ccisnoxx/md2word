@@ -79,7 +79,7 @@ class DocumentJobPreviewService:
         except (ValueError, TypeError, AttributeError):
             raise ApplicationError("invalid_request", "预览重试 request ID 必须是 UUID。") from None
         if (job.status != "succeeded" or job.stage != "completed" or job.prepared_result is None
-                or job.result_file_id != job.prepared_result.file.id or job.deleted_at is not None
+                or job.result_file_id != job.prepared_result.file.id or job.is_deleting_or_deleted
                 or job.archived_at is not None or job.delivery_status == "published"
                 or "word_preview" not in job.request_snapshot):
             raise ApplicationError("conflict", "当前任务或主件不支持预览单独重试。")

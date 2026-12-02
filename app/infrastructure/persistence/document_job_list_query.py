@@ -10,6 +10,7 @@ from app.domains.document_jobs.list_query import (
 )
 from app.domains.document_jobs.list_query_facts import table_evidence_snapshot_key
 from app.domains.document_jobs.models import DocumentJobRecord, DocumentJobTranslationQaStatus
+from app.domains.document_jobs.new_generation import hydrate_job_from_payload
 from app.domains.files.models import DocumentFileRecord
 
 _JOB_TEXT = ("id", "tenant_id", "company_id", "created_by", "status", "mode", "review_status", "stage",
@@ -259,7 +260,7 @@ def query_document_jobs_sql(connection: Any, query: DocumentJobListQuery, *, mys
         (as_of, *values, query.page_size, (query.page - 1) * query.page_size))
     items, observations = [], {}
     for row in rows:
-        item = DocumentJobRecord.model_validate_json(row["payload"])
+        item = hydrate_job_from_payload(row["payload"])
         items.append(item)
         observations[item.id] = (DocumentFileRecord.model_validate_json(row["observed_payload"])
                                  if row["observed_payload"] is not None else None)

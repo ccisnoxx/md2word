@@ -1,6 +1,7 @@
 """显式成功新代的唯一规则、不可变接受事实与私有账本；不执行对象 I/O。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from typing import Annotated, Any, Literal, Self
@@ -271,12 +272,92 @@ def new_generation_file_ids(job: DocumentJobRecord, submission: NewGenerationSub
     return tuple(sorted(identities))
 
 
-def new_generation_eligibility_reason(job: DocumentJobRecord, *, max_retries: int) -> str | None:
+@dataclass(frozen=True, slots=True)
+class GenerationCounters:
+    """拆分后的任务代次计数：retry_count 仍为单调总代次号，三者分别记录技术失败重试与人工新代。"""
+
+    failure_retry_count: int
+    current_generation_retry_count: int
+    manual_generation_count: int
+
+
+def derive_generation_counters(
+    job: DocumentJobRecord,
+    *,
+    generation_payload: dict[str, Any] | None = None,
+) -> GenerationCounters:
+    """推导唯一一致的失败重试与人工新代计数；兼容缺字段历史记录与直接改写 retry_count 的夹具。"""
+    if (
+        job.failure_retry_count is not None
+        and job.current_generation_retry_count is not None
+        and job.manual_generation_count is not None
+        and job.failure_retry_count + job.manual_generation_count == job.retry_count
+    ):
+        return GenerationCounters(
+            failure_retry_count=job.failure_retry_count,
+            current_generation_retry_count=job.current_generation_retry_count,
+            manual_generation_count=job.manual_generation_count,
+        )
+    if generation_payload is not None:
+        entries = decode_generation_requests(generation_payload)
+        manual_count = len(entries)
+        latest_manual_gen = max(
+            (entry.acceptance.accepted_generation for entry in entries.values()),
+            default=0,
+        )
+        return GenerationCounters(
+            failure_retry_count=max(0, job.retry_count - manual_count),
+            current_generation_retry_count=max(0, job.retry_count - latest_manual_gen),
+            manual_generation_count=manual_count,
+        )
+    manual_count = job.manual_generation_count or 0
+    explicit_failure = job.failure_retry_count or 0
+    unattributed = max(0, job.retry_count - explicit_failure - manual_count)
+    return GenerationCounters(
+        failure_retry_count=explicit_failure + unattributed,
+        current_generation_retry_count=(job.current_generation_retry_count or 0) + unattributed,
+        manual_generation_count=manual_count,
+    )
+
+
+def hydrate_job_from_payload(payload: dict[str, Any] | str) -> DocumentJobRecord:
+    """从存储 JSON 还原任务记录；仅对含历史新代账本且缺新计数字段的老记录只读水化计数。"""
+    data = json.loads(payload) if isinstance(payload, str) else payload
+    job = DocumentJobRecord.model_validate(data)
+    if (
+        (
+            job.failure_retry_count is None
+            or job.current_generation_retry_count is None
+            or job.manual_generation_count is None
+        )
+        and data.get(GENERATION_REQUESTS_ENVELOPE)
+    ):
+        counters = derive_generation_counters(job, generation_payload=data)
+        return job.model_copy(
+            update={
+                "failure_retry_count": counters.failure_retry_count,
+                "current_generation_retry_count": counters.current_generation_retry_count,
+                "manual_generation_count": counters.manual_generation_count,
+            }
+        )
+    return job
+
+
+def new_generation_eligibility_reason(
+    job: DocumentJobRecord,
+    *,
+    max_manual_generations: int,
+    max_total_generations: int | None = None,
+    generation_payload: dict[str, Any] | None = None,
+) -> str | None:
     if job.delivery_status == "published" or job.current_publication_id is not None:
         return "publication_immutable"
-    if job.status != "succeeded" or job.archived_at is not None or job.deleted_at is not None:
+    if job.status != "succeeded" or job.archived_at is not None or job.is_deleting_or_deleted:
         return "new_generation_state_invalid"
-    if job.retry_count >= max_retries:
+    counters = derive_generation_counters(job, generation_payload=generation_payload)
+    if counters.manual_generation_count >= max_manual_generations:
+        return "new_generation_budget_exhausted"
+    if max_total_generations is not None and job.retry_count >= max_total_generations:
         return "new_generation_budget_exhausted"
     return None
 
@@ -334,12 +415,23 @@ def _validate_table_value_column_files(
 
 
 def accept_new_generation(
-    job: DocumentJobRecord, submission: NewGenerationSubmission, *, current_files: dict[str, DocumentFileRecord],
-    max_retries: int, now: datetime,
+    job: DocumentJobRecord,
+    submission: NewGenerationSubmission,
+    *,
+    current_files: dict[str, DocumentFileRecord],
+    max_manual_generations: int,
+    max_total_generations: int | None = None,
+    generation_payload: dict[str, Any] | None = None,
+    now: datetime,
 ) -> tuple[DocumentJobRecord, NewGenerationLedgerEntry]:
     """仅供查账后且已持有 job/有序文件锁的新 key 调用。"""
 
-    reason = new_generation_eligibility_reason(job, max_retries=max_retries)
+    reason = new_generation_eligibility_reason(
+        job,
+        max_manual_generations=max_manual_generations,
+        max_total_generations=max_total_generations,
+        generation_payload=generation_payload,
+    )
     if reason is not None:
         raise NewGenerationConflict(reason)
     if observed_review_source(job, current_files.get(job.result_file_id)) != submission.expected_source:
@@ -357,8 +449,15 @@ def accept_new_generation(
         raise NewGenerationConflict("new_generation_source_unavailable")
     replay = submission.table_value_column_replay
     evidence_sha256 = _validate_table_value_column_files(job, submission, source, current_files, now) if replay else None
+    counters = derive_generation_counters(job, generation_payload=generation_payload)
     generation = job.retry_count + 1
-    patch = dict(retry_count=generation, status="pending", stage="uploaded", progress=0,
+    next_manual_count = counters.manual_generation_count + 1
+    patch = dict(
+        retry_count=generation,
+        failure_retry_count=counters.failure_retry_count,
+        current_generation_retry_count=0,
+        manual_generation_count=next_manual_count,
+        status="pending", stage="uploaded", progress=0,
         result_file_id=None, prepared_result=None, word_preview_state=None, mineru_raw_result_file_id=None,
         source_document_ir_file_id=None, document_ir_file_id=None, image_asset_file_ids=[],
         mineru_batch_id=None, mineru_data_id=None, mineru_callback_seed=None, mineru_upload_binding=None, failed_stage=None,
@@ -382,7 +481,8 @@ def accept_new_generation(
         request_snapshot_sha256=submission.expected_request_snapshot_sha256, accepted_generation=generation,
         accepted_at=now, audit_id=submission.audit_id)
     details = {"request_id": receipt.request_id, "source_generation": job.retry_count,
-        "accepted_generation": generation, "reason_code": "new_generation_accepted",
+        "accepted_generation": generation, "manual_generation_count": next_manual_count,
+        "reason_code": "new_generation_accepted",
         "source_sha256": source.checksum_sha256, "submission_sha256": receipt.submission_sha256}
     table_value_column_entry = None
     if replay is not None:

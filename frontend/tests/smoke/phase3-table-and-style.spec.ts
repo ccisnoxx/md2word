@@ -280,7 +280,7 @@ test.describe("Phase 3 专家级表格核定与样式工坊升级", () => {
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/jobs/docjob_review_p3/review");
-    await page.getByRole("button", { name: /表格值列核定模式/ }).click();
+    await page.getByRole("button", { name: /进入表格值列核定/ }).click();
 
     const drawer = page.locator(".table-value-review-drawer");
     await expect(drawer).toBeVisible();
@@ -298,11 +298,12 @@ test.describe("Phase 3 专家级表格核定与样式工坊升级", () => {
       json_pointer: "/2/0",
       corrections: [{ source_row_index: 3, source_cell_index: 1, content_sha256: HEX_4, pdf_binding: null }],
     }));
-    await drawer.getByRole("button", { name: "导入并回填指纹" }).click();
+    await drawer.getByRole("button", { name: "导入并校验回填" }).click();
     await expect(drawer.getByText("人工核定不能提交自动出处（pdf_binding）")).toBeVisible();
 
     // 导入合法指纹 JSON 并选择候选列 TYP
     await jsonTextarea.fill(JSON.stringify({
+      fragment_id: "frag_p3",
       source_pdf_sha256: HEX_1,
       content_list_sha256: HEX_2,
       raw_html_sha256: HEX_3,
@@ -310,7 +311,7 @@ test.describe("Phase 3 专家级表格核定与样式工坊升级", () => {
       page_index: 2,
       corrections: [{ source_row_index: 3, source_cell_index: 1, content_sha256: HEX_4, original_column_range: [1, 3] }],
     }));
-    await drawer.getByRole("button", { name: "导入并回填指纹" }).click();
+    await drawer.getByRole("button", { name: "导入并校验回填" }).click();
     await drawer.getByRole("button", { name: "列 3 (TYP)" }).click();
 
     await drawer.getByPlaceholder(/对照原表截图核定/).fill("对照原表截图核定 75 uV 归属 TYP 列");

@@ -62,18 +62,21 @@ class DocumentJobDownloadAvailabilityApiTests(TestCase):
                     self._assert_download_policy(default, warning_code)
                     self.assertEqual(client.get(default["download_url"]).status_code, 200)
 
-            runtime.document_job_repository.update_document_job(job_id, quality_status="passed")
             approved = self._qa(client, headers, job_id)
             self.assertEqual(approved.status_code, 200, approved.text)
             for quality in ("passed", "warning", "pending"):
                 with self.subTest(approved_quality=quality):
-                    runtime.document_job_repository.update_document_job(job_id, quality_status=quality)
+                    # 剥离未配置的 checks_v1 初始槽，使各 quality_status 结论在发布资格读投影中真实生效。
+                    current = runtime.document_job_repository.get_document_job(job_id)
+                    updated_summary = {key: value for key, value in current.quality_summary.items() if key != "checks_v1"}
+                    updated_job = current.model_copy(update={"quality_status": quality, "quality_summary": updated_summary})
+                    with runtime.document_job_repository._locked_job(job_id) as (connection, _):
+                        runtime.document_job_repository._write_job(connection, updated_job)
                     for actor, eligible in ((admin, quality != "pending"), (headers, False)):
                         publish = self._detail(client, actor, job_id)["available_actions"]["publish"]
                         self.assertEqual(publish["eligible"], eligible)
                         self.assertFalse(publish["enabled"])
-                        self.assertEqual([reason["code"] for reason in publish["disabled_reasons"]][-2:],
-                                         ["preview_unavailable", "publication_unavailable"])
+                        self.assertEqual(publish["disabled_reasons"][-1]["code"], "publication_disabled")
                         self.assertTrue(publish["disabled_reason"])
                     operator = self._detail(client, headers, job_id)["available_actions"]["publish"]
                     self.assertEqual(operator["disabled_reason_code"], "admin_required")
@@ -93,10 +96,12 @@ class DocumentJobDownloadAvailabilityApiTests(TestCase):
                     patch.object(runtime.file_upload_service, "_s3_client", side_effect=AssertionError("GET 不探测 S3")):
                 detail = self._detail(client, headers, job_id)
                 queue = client.get("/api/v1/document-jobs", headers=headers).json()["items"][0]
+                incident = client.get("/api/v1/document-job-incidents", headers=headers).json()["items"][0]["job"]
+            # /diagnostics 返回文件列表时保留现行受控预览清单核验行为（不探测 S3，不产生任何写副作用）。
+            with patch.object(runtime.file_upload_service, "_s3_client", side_effect=AssertionError("GET 不探测 S3")):
                 diagnostic_response = client.get(f"/api/v1/document-job-incidents/{job_id}/diagnostics", headers=headers)
                 self.assertEqual(diagnostic_response.status_code, 200, diagnostic_response.text)
                 diagnostic = diagnostic_response.json()["item"]["job"]
-                incident = client.get("/api/v1/document-job-incidents", headers=headers).json()["items"][0]["job"]
             for projected in (queue, diagnostic, incident):
                 self.assertEqual(projected["available_actions"], detail["available_actions"])
             self.assertEqual(runtime.document_job_repository.get_document_job(job.id), before)

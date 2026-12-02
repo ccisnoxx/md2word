@@ -175,7 +175,11 @@ class DocumentJobPublication:
                     raise NewGenerationConflict("table_value_column_review_disabled")
                 if translation_mode_for_document_job_mode(job.mode) != "direct":
                     raise NewGenerationConflict("table_value_column_review_mode_unsupported")
-            reason = new_generation_eligibility_reason(job, max_retries=self.settings.p0_document_job_max_retries)
+            reason = new_generation_eligibility_reason(
+                job,
+                max_manual_generations=self.settings.document_job_max_manual_generations,
+                max_total_generations=self.settings.document_job_max_total_generations,
+            )
             if reason is not None:
                 raise NewGenerationConflict(reason)
             result_file = self.access.review_api_file(job, conflict_reason="new_generation_source_changed")
@@ -197,7 +201,8 @@ class DocumentJobPublication:
                     source_file=source, audit_id="audit_" + uuid4().hex, trace_id=trace_id,
                     table_value_column_replay=replay, table_value_column_request_sha256=review_sha256,
                     table_value_column_files=replay_files),
-                max_retries=self.settings.p0_document_job_max_retries)
+                max_manual_generations=self.settings.document_job_max_manual_generations,
+                max_total_generations=self.settings.document_job_max_total_generations)
         except NewGenerationConflict as error:
             message = (LEGACY_INTERNAL_ONLY_MESSAGE if error.reason_code == "legacy_internal_only"
                        else "新代请求条件已变化，请重新读取。")
@@ -367,7 +372,7 @@ class DocumentJobPublication:
             record = next((item for item in records if item.id == publication_id), None)
             if record is None:
                 raise ApplicationError("not_found", "发布记录不存在。", reason_code="publication_result_unavailable")
-            if (job.deleted_at is not None or job.delivery_status != "published" or job.current_publication_id != record.id
+            if (job.is_deleting_or_deleted or job.delivery_status != "published" or job.current_publication_id != record.id
                     or job.result_file_id != record.result_file_id or job.retry_count != record.generation):
                 raise ApplicationError("conflict", "发布记录与任务来源不一致。", reason_code="publication_download_source_changed")
             if expected_result is not None and expected_result != (record.result_file_id, record.result_sha256):
@@ -410,7 +415,7 @@ class DocumentJobPublication:
         """字节读取和 presign I/O 之后重查同一记录与保留身份；归档不影响读取。"""
         current = self.job_repository.get_document_job(job.id)
         if (current is None or current.current_publication_id != record.id or current.result_file_id != file.id
-                or current.retry_count != record.generation or current.delivery_status != "published" or current.deleted_at is not None
+                or current.retry_count != record.generation or current.delivery_status != "published" or current.is_deleting_or_deleted
                 or (current.tenant_id, current.company_id) != (record.tenant_id, record.company_id)
                 or self.file_repository.get_document_file(file.id) != file
                 or self.job_repository.list_document_job_publications(job.id) != [record]
@@ -508,7 +513,7 @@ class DocumentJobPublication:
                 raise PublicationConflict("publication_already_exists")
             if not self.settings.document_publication_enabled:
                 raise ApplicationError("service_unavailable", "文档发布写入当前已停用。", reason_code="publication_disabled")
-            if job.deleted_at is not None or job.archived_at is not None or job.status != "succeeded" or job.stage != "completed":
+            if job.is_deleting_or_deleted or job.archived_at is not None or job.status != "succeeded" or job.stage != "completed":
                 raise PublicationConflict("publication_state_conflict")
             quality = effective_quality_status(job)
             if quality not in {"passed", "warning"}:

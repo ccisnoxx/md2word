@@ -18,13 +18,36 @@ from app.services.renderer.datasheet_semantics import (
 )
 
 
-LayoutStrategy = Literal["legacy_source_layout/v1", "single_column_flow/v1"]
+LayoutStrategy = Literal[
+    "legacy_source_layout/v1",
+    "single_column_flow/v1",
+    "strict_single_column/v1",
+]
 LEGACY_LAYOUT_STRATEGY: LayoutStrategy = "legacy_source_layout/v1"
 SINGLE_COLUMN_LAYOUT_STRATEGY: LayoutStrategy = "single_column_flow/v1"
-SUPPORTED_LAYOUT_STRATEGIES = frozenset({LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY})
+STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY: LayoutStrategy = "strict_single_column/v1"
+SUPPORTED_LAYOUT_STRATEGIES = frozenset({
+    LEGACY_LAYOUT_STRATEGY,
+    SINGLE_COLUMN_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+})
+SINGLE_COLUMN_FAMILY_STRATEGIES = frozenset({
+    SINGLE_COLUMN_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+})
 # 特征/应用等以短条目列表为主的双栏区块标题正则（由三语 YAML 外置词表确定性编译）。
 FEATURE_LIST_SECTION_HEADING_RE = feature_list_heading_regex()
 _LIST_GLYPH_PREFIX_RE = re.compile(r"^\s*(?:[•■●▪◆○*]|[-–—])\s*")
+
+
+def is_single_column_strategy(value: object) -> bool:
+    """判断策略是否属于单栏重排策略族（包含 strict_single_column/v1 与 single_column_flow/v1）。"""
+    return isinstance(value, str) and value in SINGLE_COLUMN_FAMILY_STRATEGIES
+
+
+def allows_compact_feature_two_col(value: object) -> bool:
+    """仅历史 single_column_flow/v1 允许对特征/应用短列表保留局部双栏。"""
+    return value == SINGLE_COLUMN_LAYOUT_STRATEGY
 
 
 def normalize_layout_strategy(value: object) -> LayoutStrategy:
@@ -118,7 +141,7 @@ def build_image_plan(
 ) -> tuple[ImageSpan, ...]:
     """仅用最终 IR 判定图片组；单栏策略支持同页 2×N 曲线图按行优先配对并与图注不确定解耦。"""
 
-    single_column = normalize_layout_strategy(layout_strategy) == SINGLE_COLUMN_LAYOUT_STRATEGY
+    single_column = is_single_column_strategy(normalize_layout_strategy(layout_strategy))
     gap_threshold = 0.12 if single_column else IMAGE_GROUP_THRESHOLDS["gap"]
     pages = {page.index: page for page in document_ir.pages}
     source = sorted(document_ir.blocks, key=lambda block: block.order)
@@ -287,7 +310,8 @@ def build_layout_plan(
     landscape_pages = {page.index for page in document_ir.pages if _page_is_landscape(page)}
     page_indices = set(page_sizes)
     page_indices.update(_block_page_index(block) for block in document_ir.blocks)
-    single_column = strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+    single_column = is_single_column_strategy(strategy)
+    allow_compact_two_col = allows_compact_feature_two_col(strategy)
     pages: list[LayoutPage] = []
     for page_index in sorted(index for index in page_indices if index is not None):
         page_blocks = [block for block in document_ir.blocks if _block_page_index(block) == page_index]
@@ -296,7 +320,11 @@ def build_layout_plan(
             footer_blocks = sorted([block for block in page_blocks if _block_role(block) == "page_footer"], key=lambda item: item.order)
             page_number_blocks = sorted([block for block in page_blocks if _block_role(block) == "page_number"], key=lambda item: item.order)
             body_blocks = sorted([block for block in page_blocks if _block_role(block) == "body"], key=lambda item: item.order)
-            regions = _build_single_column_regions(body_blocks, page_sizes.get(page_index, (None, None))[0])
+            regions = _build_single_column_regions(
+                body_blocks,
+                page_sizes.get(page_index, (None, None))[0],
+                allow_compact_feature_two_col=allow_compact_two_col,
+            )
             # 纵向单栏策略下，普通正文与表格页固定纵向，绝不因表格宽或内容长自动切横向页。
             landscape = page_index in landscape_pages if any(is_exclusive_degraded_block(b) for b in body_blocks) else False
         else:
@@ -421,11 +449,21 @@ def _is_feature_list_two_col_region(blocks: list[DocumentIRBlock], page_width: f
     return short_list_items >= 3
 
 
-def _build_single_column_regions(body_blocks: list[DocumentIRBlock], page_width: float | None) -> list[LayoutRegion]:
-    """主体保持单栏自然流，仅对符合条件的特征/应用列表双栏区保留局部双栏。"""
+def _build_single_column_regions(
+    body_blocks: list[DocumentIRBlock],
+    page_width: float | None,
+    *,
+    allow_compact_feature_two_col: bool = False,
+) -> list[LayoutRegion]:
+    """主体保持单栏自然流；严格单栏策略恒为单栏，仅显式启用局部特征双栏策略时保留特征/应用短列表双栏区。"""
     if not body_blocks:
         return []
-    if page_width is None or page_width <= 0 or any(is_exclusive_degraded_block(block) for block in body_blocks):
+    if (
+        not allow_compact_feature_two_col
+        or page_width is None
+        or page_width <= 0
+        or any(is_exclusive_degraded_block(block) for block in body_blocks)
+    ):
         return [LayoutRegion(kind="one_col", blocks=body_blocks)]
     two_col_bands = _detect_two_col_bands(body_blocks, page_width)
     if not two_col_bands:

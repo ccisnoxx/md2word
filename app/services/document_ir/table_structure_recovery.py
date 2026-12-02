@@ -167,9 +167,12 @@ def preserve_table_structures(
                                          unavailable_fragments=unavailable, reviewable_fragments=frozenset(choices))
     closure, removed, pages = set(), set(), []
     missing_notice_ids: set[str] = set()
+    editable_transcript_ids: set[str] = set()
     if unavailable:
         if allow_missing_notice:
-            # 单栏对象级容错模式：无可用源图时不整页栅格化，仅将缺失表格降为可见缺失提示并阻断发布。
+            # 单栏对象级容错模式：无可用源图时不整页栅格化；若源 HTML 含可读文本优先落可编辑逐格转录，空表落缺失提示。
+            from app.services.renderer.table_renderer import extract_editable_table_transcript
+
             existing_notice_blocks = {notice.block_id for notice in document.metadata.missing_asset_notices}
             for identity in unavailable:
                 fragment, reason, _native = choices[identity]
@@ -178,7 +181,17 @@ def preserve_table_structures(
                     blocks[fragment.block_id][1].html = None
                 owner_block = blocks[fragment.render_owner_block_id][1]
                 owner_block.metadata["missing_asset_notice"] = True
-                missing_notice_ids.add(fragment.fragment_id)
+                transcript_lines = (
+                    extract_editable_table_transcript(fragment.raw_html)
+                    if fragment.block_id is not None
+                    else []
+                )
+                if transcript_lines:
+                    owner_block.text = "\n".join(transcript_lines)
+                    owner_block.metadata["editable_table_transcript"] = True
+                    editable_transcript_ids.add(fragment.fragment_id)
+                else:
+                    missing_notice_ids.add(fragment.fragment_id)
                 if owner_block.id not in existing_notice_blocks:
                     span = fragment.source_span
                     document.metadata.missing_asset_notices.append(
@@ -204,7 +217,9 @@ def preserve_table_structures(
         covered = span.page_index in closure
         if reason == "empty_table_html" and fragment.fragment_id not in unavailable:
             continue
-        if fragment.fragment_id in missing_notice_ids:
+        if fragment.fragment_id in editable_transcript_ids:
+            method = "editable_transcript"
+        elif fragment.fragment_id in missing_notice_ids:
             method = "missing_notice"
         elif covered:
             method = "pdf_page"
@@ -223,7 +238,7 @@ def preserve_table_structures(
         # 被来源校验标为坏表的片段必须拥有实际的保留方式。
         raise TablePlaceholderError("table_structure_recovery_unavailable")
     document.metadata.table_structure_reviews = reviews
-    if missing_notice_ids:
+    if missing_notice_ids or editable_transcript_ids:
         decode_placeholders(document)
     return [item for item in placeholders if item.asset_id in assets], removed, pages
 
@@ -359,6 +374,23 @@ def validate_structure_reviews(document: DocumentIR) -> None:
                                 )
                             )
                         )):
+                    continue
+            elif review.preserved_as == "editable_transcript":
+                from app.services.renderer.table_renderer import (
+                    extract_editable_table_transcript,
+                    table_editable_transcript_lines,
+                )
+                notice = notices_by_block.get(review.block_id)
+                lines = table_editable_transcript_lines(block)
+                source_matches = (
+                    (translated and review.reason == "render_failed")
+                    or block.text == "\n".join(extract_editable_table_transcript(fragment.raw_html))
+                )
+                if (binding is None and fragment.structure_recovery == review.reason
+                        and fragment.block_id is not None and not (block.html or "").strip()
+                        and notice is not None and block.metadata.get("missing_asset_notice") is True
+                        and block.metadata.get("editable_table_transcript") is True
+                        and bool(lines) and source_matches):
                     continue
             elif review.preserved_as == "missing_notice":
                 notice = notices_by_block.get(review.block_id)

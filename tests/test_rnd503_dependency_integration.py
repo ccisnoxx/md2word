@@ -17,7 +17,7 @@ class Rnd503DependencyIntegrationTests(TestCase):
                 with self.subTest(shape=shape, entry=entry), helper._runtime() as (
                     _root, runtime, execution, job, _client, _headers,
                 ):
-                    job, ir = helper._install_formula_ir(runtime, execution, job, source="$x^2+3$")
+                    job, ir = helper._install_formula_ir(runtime, execution, job, source="$x^2+3$", legacy_history=True)
                     payload = json.loads(ir.model_dump_json())
                     if shape in {"absent", "none"}:
                         for key in ("mineru_validation", "mineru_validation_input"):

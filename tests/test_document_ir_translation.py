@@ -613,7 +613,11 @@ class DocumentIRTranslationTests(unittest.TestCase):
         document = self._make_document_ir()
         document.blocks = [DocumentIRBlock(id="value", type="paragraph", order=0, text="5 V")]
         provider, recorder = Mock(), Mock()
-        service = DocumentIRTranslationService(provider, max_chars_per_request=10)
+        service = DocumentIRTranslationService(
+            provider,
+            max_chars_per_request=10,
+            oversized_item_policy="strict",
+        )
         with self.assertRaises(DocumentIRTranslationError) as context:
             service.translate(document, term_version=None, call_recorder=recorder)
         self.assertEqual(context.exception.code, "translation_request_budget_exceeded")

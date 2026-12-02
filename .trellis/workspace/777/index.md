@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 67
-- **Last Active**: 2026-12-01
+- **Total Sessions**: 72
+- **Last Active**: 2026-12-02
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~203 | Active |
+| `journal-2.md` | ~374 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,11 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 72 | 2026-12-02 | 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09） | `efc30c9b`, `f994d9b1` | `main` |
+| 71 | 2026-12-02 | 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态 | `daff60c3`, `493cd092` | `main` |
+| 70 | 2026-12-02 | 第三批实施：翻译超长单元安全拆分、表格上下文逐表回退与大文档复核直达 | `2ff11e9f` | `main` |
+| 69 | 2026-12-02 | 第二批 Word 原生排版增强实施完成并归档 | `92cca2a` | `main` |
+| 68 | 2026-12-01 | 第一批稳定化：产品契约与失败边界（P1-01~P1-04） | `43af7e85` | `main` |
 | 67 | 2026-12-01 | PR #93 收口修复：译后降级复核一致、跨页表核定只读收敛与巡检基线写保护 | `17e8e1fa`, `48ca2ab6`, `8f63b02d` | `main` |
 | 66 | 2026-11-17 | 提高参数值列的行取证覆盖率 | `0b1c688526e02e9d2647f396e15837d7577f4ca5` | `codex/table-value-row-evidence` |
 | 65 | 2026-11-17 | 坏表结构的可复核回退交付 | `e03815a3` | `main` |

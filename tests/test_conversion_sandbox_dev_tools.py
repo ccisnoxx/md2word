@@ -232,7 +232,7 @@ class LocalMinerUConversionCliTests(TestCase):
         self.assertEqual(kwargs["input_path"], "mineru-package")
         self.assertEqual(kwargs["output_path"], "out.docx")
         self.assertEqual(kwargs["layout_config_path"], "layout.yaml")
-        self.assertEqual(kwargs["layout_strategy"], "single_column_flow/v1")
+        self.assertEqual(kwargs["layout_strategy"], "strict_single_column/v1")
         self.assertIs(kwargs["allow_missing_asset_notices"], True)
         self.assertEqual(kwargs["translation_mode"], "en2zh")
         self.assertEqual(kwargs["translation_trace_output"], "trace.json")

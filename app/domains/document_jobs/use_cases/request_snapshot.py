@@ -110,6 +110,7 @@ class DocumentJobRequestSnapshots:
             "word_preview": self.settings.word_preview_policy().model_dump(mode="json"),
             "page_quality": self.settings.page_quality_policy().model_dump(mode="json"),
             "layout_strategy": self.settings.default_render_layout_strategy,
+            "wide_table_landscape_enabled": self.settings.render_wide_table_landscape_enabled,
         }
         mineru_language = resolve_bound_mineru_language(
             mode, document_language, self.settings.mineru_language, preserved_source=preserved_source,
@@ -181,6 +182,10 @@ class DocumentJobRequestSnapshots:
                 request_snapshot["layout_strategy"] = source_job.request_snapshot["layout_strategy"]
             else:
                 request_snapshot.pop("layout_strategy", None)
+            if "wide_table_landscape_enabled" in source_job.request_snapshot:
+                request_snapshot["wide_table_landscape_enabled"] = source_job.request_snapshot["wide_table_landscape_enabled"]
+            else:
+                request_snapshot.pop("wide_table_landscape_enabled", None)
             request_snapshot["clone"] = self.build_clone_snapshot(source_job, config_strategy, reason)
             return {
                 "template_version_id": template.template_version_id,

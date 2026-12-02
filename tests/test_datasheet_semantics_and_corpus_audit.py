@@ -792,6 +792,262 @@ class DatasheetSemanticsAndCorpusAuditTests(unittest.TestCase):
             forced_report = (out_dir / "report.md").read_text(encoding="utf-8")
             self.assertIn("强制覆写", forced_report)
 
+    def test_v10_multiformat_discovery_supports_legacy_v2_and_premerged_packages(self) -> None:
+        """验证巡检可同时发现 legacy content_list.json、v2 与 v2_premerged 样本并准确统计来源分布。"""
+        legacy_blocks = [
+            {"type": "text", "text": "1. Legacy Overview", "text_level": 1, "page_idx": 0, "bbox": [40, 40, 400, 65]},
+            {"type": "text", "text": "Legacy MinerU package paragraph body.", "page_idx": 0, "bbox": [40, 80, 500, 110]},
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>Pin</td><td>Name</td></tr><tr><td>1</td><td>VCC</td></tr></table>",
+                "table_caption": ["Table 1 Legacy Pinout"],
+                "page_idx": 0,
+                "bbox": [40, 130, 500, 240],
+            },
+        ]
+        v2_pages = [[
+            {
+                "type": "title",
+                "bbox": [40, 40, 400, 65],
+                "content": {"title_content": _text_node("1. V2 Overview"), "level": 1},
+            },
+            {
+                "type": "paragraph",
+                "bbox": [40, 80, 500, 110],
+                "content": {"paragraph_content": _text_node("Modern MinerU v2 sample body.")},
+            },
+        ]]
+        p0_pre = (
+            "<table><tr><td>Pin</td><td>Signal</td><td>Desc</td></tr>"
+            "<tr><td>1</td><td>VDD</td><td>Supply</td></tr></table>"
+        )
+        p1_pre = (
+            "<table><tr><td>Pin</td><td>Signal</td><td>Desc</td></tr>"
+            "<tr><td>2</td><td>GND</td><td>Ground</td></tr></table>"
+        )
+        merged_html = (
+            "<table><tr><td>Pin</td><td>Signal</td><td>Desc</td></tr>"
+            "<tr><td>1</td><td>VDD</td><td>Supply</td></tr>"
+            "<tr><td>2</td><td>GND</td><td>Ground</td></tr></table>"
+        )
+        premerged_pages = [
+            [
+                {
+                    "type": "paragraph",
+                    "bbox": [40, 20, 960, 70],
+                    "content": {"paragraph_content": _text_node("Before premerged table.")},
+                },
+                {
+                    "type": "table",
+                    "bbox": [100, 100, 900, 600],
+                    "content": {
+                        "table_caption": _text_node("Table 1. Pin Map"),
+                        "html": merged_html,
+                        "image_source": {"path": "images/"},
+                    },
+                },
+            ],
+            [
+                {
+                    "type": "table",
+                    "bbox": [100, 100, 900, 400],
+                    "content": {"html": "", "image_source": {"path": "images/"}},
+                },
+                {
+                    "type": "paragraph",
+                    "bbox": [40, 460, 960, 520],
+                    "content": {"paragraph_content": _text_node("After premerged table.")},
+                },
+            ],
+        ]
+
+        def _ltbl(idx: int, bbox: list[int], html_val: str | None, *, caption: str | None = None, deleted: bool = False):
+            children = []
+            if caption:
+                children.append({"type": "table_caption", "lines": [{"spans": [{"type": "text", "content": caption}]}]})
+            body: dict = {
+                "type": "table_body",
+                "index": idx,
+                "bbox": bbox,
+                "lines": [] if deleted else [{"spans": [{"type": "table", "html": html_val}]}],
+            }
+            if deleted:
+                body["lines_deleted"] = True
+            children.append(body)
+            return {"type": "table", "index": idx, "bbox": bbox, "blocks": children}
+
+        premerged_layout = {
+            "_version_name": "3.4.4",
+            "pdf_info": [
+                {
+                    "page_idx": 0,
+                    "page_size": [500, 800],
+                    "preproc_blocks": [_ltbl(0, [50, 80, 450, 480], p0_pre, caption="Table 1. Pin Map")],
+                    "para_blocks": [_ltbl(0, [50, 80, 450, 480], merged_html, caption="Table 1. Pin Map")],
+                },
+                {
+                    "page_idx": 1,
+                    "page_size": [500, 800],
+                    "preproc_blocks": [_ltbl(0, [50, 80, 450, 320], p1_pre)],
+                    "para_blocks": [_ltbl(0, [50, 80, 450, 320], None, deleted=True)],
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            corpus_dir = tmp_dir / "corpus"
+            out_dir = tmp_dir / "out"
+
+            # 1. legacy 解压目录
+            legacy_dir = corpus_dir / "legacy_vendor"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "legacy_content_list.json").write_text(json.dumps(legacy_blocks, ensure_ascii=False), encoding="utf-8")
+
+            # 2. 同时含 v2 与 legacy 的目录：必须 v2 优先且仅算 1 个样本
+            both_dir = corpus_dir / "v2_with_legacy"
+            _write_mineru_package_dir(both_dir, v2_pages)
+            (both_dir / "legacy_content_list.json").write_text(json.dumps(legacy_blocks, ensure_ascii=False), encoding="utf-8")
+
+            # 3. v2_premerged zip 包（含 layout.json）
+            premerged_zip = corpus_dir / "premerged_vendor.zip"
+            with zipfile.ZipFile(premerged_zip, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("sample_content_list_v2.json", json.dumps(premerged_pages, ensure_ascii=False))
+                archive.writestr("layout.json", json.dumps(premerged_layout, ensure_ascii=False))
+
+            code = run_corpus_audit.main([
+                "--corpus-dir", str(corpus_dir),
+                "--output-dir", str(out_dir),
+                "--strict",
+                "--no-write-docx",
+            ])
+            self.assertEqual(code, 0)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["totals"]["sample_count"], 3)
+            self.assertEqual(summary["totals"]["persisted_passed"], 3)
+            self.assertEqual(summary["totals"]["physical_passed"], 3)
+            by_id = {item["sample_id"]: item for item in summary["samples"]}
+            self.assertEqual(by_id["legacy_vendor"]["mineru_input_format"], "legacy")
+            self.assertEqual(by_id["v2_with_legacy"]["mineru_input_format"], "v2")
+            self.assertEqual(by_id["premerged_vendor.zip"]["mineru_input_format"], "v2_premerged")
+            self.assertTrue(by_id["premerged_vendor.zip"]["has_layout_json"])
+            self.assertEqual(summary["totals"]["format_counts"], {"v2": 1, "legacy": 1, "v2_premerged": 1})
+
+    def test_v11_offline_multimode_audit_and_legacy_baseline_compatibility(self) -> None:
+        """验证 --mode all 离线五模式巡检严格通过且无正文/路径泄露，并兼容旧版 corpus-audit/v1 基线。"""
+        pages = [[
+            {
+                "type": "title",
+                "bbox": [40, 40, 420, 66],
+                "content": {"title_content": _text_node("1. Overview"), "level": 1},
+            },
+            {
+                "type": "paragraph",
+                "bbox": [40, 80, 500, 110],
+                "content": {"paragraph_content": _text_node("Operating supply voltage is 3.3 V with low ripple.")},
+            },
+            {
+                "type": "table",
+                "bbox": [40, 130, 520, 260],
+                "content": {
+                    "table_caption": _text_node("Table 1 Summary"),
+                    "html": "<table><tr><th>Param</th><th>Value</th></tr><tr><td>Supply</td><td>3.3 V</td></tr></table>",
+                },
+            },
+        ]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            corpus_dir = tmp_dir / "corpus"
+            out_dir = tmp_dir / "out"
+            _write_mineru_package_dir(corpus_dir / "sample_one", pages)
+
+            # 1. --mode all 五模式全通过
+            code = run_corpus_audit.main([
+                "--corpus-dir", str(corpus_dir),
+                "--output-dir", str(out_dir),
+                "--mode", "all",
+                "--table-context-mode", "best_effort",
+                "--strict",
+                "--no-write-docx",
+            ])
+            self.assertEqual(code, 0)
+            summary_raw = (out_dir / "summary.json").read_text(encoding="utf-8")
+            report_raw = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertNotIn(str(Path.home()), summary_raw)
+            self.assertNotIn(str(Path.home()), report_raw)
+            self.assertNotIn("Operating supply voltage", summary_raw)
+            summary = json.loads(summary_raw)
+            self.assertEqual(summary["modes"], ["direct", "en2zh", "ru2zh", "zh2en", "zh2ru"])
+            self.assertEqual(summary["translation_provider"], "offline_deterministic")
+            self.assertEqual(summary["totals"]["sample_count"], 5)
+            self.assertEqual(summary["totals"]["persisted_passed"], 5)
+            self.assertEqual(summary["totals"]["physical_passed"], 5)
+
+            # 2. 构造不含新字段的历史 corpus-audit/v1 基线，验证直转对比向后兼容且无误报退化
+            legacy_baseline = {
+                "schema_version": "corpus-audit/v1",
+                "corpus_label": "corpus",
+                "layout_strategy": "strict_single_column/v1",
+                "totals": {"sample_count": 1, "persisted_passed": 1, "persisted_failed": 0},
+                "top_issues": {},
+                "samples": [
+                    {
+                        "sample_id": "sample_one",
+                        "persisted_ok": True,
+                        "table_placeholders": 0,
+                        "table_blockers": 0,
+                        "missing_notice_tables": 0,
+                        "missing_notice_images": 0,
+                        "formula_fallbacks": 0,
+                        "empty_paragraphs": 0,
+                        "uncaptioned_images": 0,
+                        "tbl_header_count": 1,
+                        "tbl_header_eligible_count": 1,
+                        "toc_heading_style_ok": None,
+                    }
+                ],
+            }
+            legacy_baseline_path = tmp_dir / "legacy_baseline.json"
+            legacy_baseline_path.write_text(json.dumps(legacy_baseline, ensure_ascii=False), encoding="utf-8")
+            compat_code = run_corpus_audit.main([
+                "--corpus-dir", str(corpus_dir),
+                "--output-dir", str(out_dir),
+                "--baseline", str(legacy_baseline_path),
+                "--strict",
+                "--no-write-docx",
+            ])
+            self.assertEqual(compat_code, 0)
+
+    def test_v12_strict_gate_blocks_on_physical_audit_failure_and_protects_baseline(self) -> None:
+        """验证当 DOCX 实物校验失败时，严格门禁返回 2、登记 physical_audit_failed 且拒绝覆写既有基线。"""
+        fake_summary = run_corpus_audit.build_corpus_summary(
+            corpus_label="synthetic",
+            layout_strategy="strict_single_column/v1",
+            samples=[
+                {
+                    "entry_id": "broken_phys",
+                    "sample_id": "broken_phys",
+                    "mineru_input_format": "v2",
+                    "mode": "direct",
+                    "persisted_ok": True,
+                    "physical_ok": False,
+                    "physical_failures": ["strict_single_column_violation:two_col=1,column_breaks=1"],
+                    "column_breaks": 1,
+                    "two_col_sections": 1,
+                }
+            ],
+        )
+        failures = run_corpus_audit.evaluate_audit_gate(
+            fake_summary,
+            None,
+            strict=True,
+            fail_on_regression=False,
+            filtered=False,
+        )
+        self.assertEqual([item["code"] for item in failures], ["physical_audit_failed"])
+        self.assertEqual(failures[0]["samples"], ["broken_phys"])
+
 
 if __name__ == "__main__":
     unittest.main()

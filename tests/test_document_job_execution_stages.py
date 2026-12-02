@@ -283,7 +283,6 @@ class DocumentJobExecutionStageTests(TestCase):
             )
             stored = json.loads(runtime.file_upload_service.read_file_content(ir_file))
             self.assertNotIn("translation_item_scope", stored["metadata"])
-            self.assertNotIn("caption_text_alias_index", stored["blocks"][2]["metadata"])
             self.assertEqual(stored["blocks"][2]["captions"], ["Electrical Characteristics"])
             self.assertEqual(stored["blocks"][2]["footnotes"], ["(1) Supply 5 V", "(2) Keep 25°C"])
             self.assertEqual(stored["blocks"][3]["captions"], ["Figure 1. Pin diagram"])

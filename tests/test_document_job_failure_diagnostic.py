@@ -157,6 +157,8 @@ class FailureDiagnosticApiTests(TestCase):
                 Path(directory), auth_jwt_secret_key="test-jwt-secret",
                 auth_internal_users_json=fixtures.build_auth_users_json(), document_jobs_worker_backend="eager",
             )
+            # 显式使用 legacy_source_layout/v1 验证不可读图片资产触发 ir_converting 转换失败诊断。
+            runtime.settings.default_render_layout_strategy = "legacy_source_layout/v1"
             runtime.document_job_execution_service.fake_mineru_client.result_zip_bytes = zip_bytes
             with TestClient(create_app(runtime)) as client:
                 headers = fixtures.build_auth_header(client)

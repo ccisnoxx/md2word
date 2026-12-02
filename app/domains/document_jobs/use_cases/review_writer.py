@@ -71,7 +71,7 @@ class DocumentReviewWriter:
             return ApplicationError("conflict", message,
                 reason_code=reason if expected_source is not None else None)
 
-        if job.deleted_at is not None or job.delivery_status == "published":
+        if job.is_deleting_or_deleted or job.delivery_status == "published":
             raise conflict("已删除或已发布任务不能修改复核。", "review_state_conflict")
         result_file, actual_hash, verified = None, None, None
         if expected_source is not None:

@@ -78,6 +78,23 @@
           </el-descriptions-item>
         </el-descriptions>
       </WorkbenchPanelCard>
+
+      <WorkbenchPanelCard
+        title="启动恢复状态"
+        subtitle="进程启动恢复模式、就绪态及扫描/重投/失败计数。"
+        card-class="status-panel"
+      >
+        <template #actions>
+          <el-tag :type="startupRecoveryTagType" size="small" effect="plain">
+            {{ startupRecoveryStatusLabel }}
+          </el-tag>
+        </template>
+        <el-descriptions :column="1" border size="small">
+          <el-descriptions-item v-for="item in startupRecoveryItems" :key="item.label" :label="item.label">
+            <span class="mono">{{ item.value }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+      </WorkbenchPanelCard>
     </section>
 
     <section class="status-panels status-panels-wide app-page-shell" aria-label="任务和资源状态">
@@ -139,7 +156,7 @@ import { computed, onMounted, ref } from "vue";
 import { Refresh } from "@element-plus/icons-vue";
 
 import { healthApi } from "@/api/health";
-import type { HealthMetricsResponse, HealthReadyResponse } from "@/api/types";
+import type { HealthMetricsResponse, HealthReadyResponse, StartupRecoverySummary } from "@/api/types";
 import ApiErrorAlert from "@/components/ApiErrorAlert.vue";
 import WorkbenchMetricStrip, { type WorkbenchMetricItem } from "@/components/WorkbenchMetricStrip.vue";
 import WorkbenchPageHeader from "@/components/WorkbenchPageHeader.vue";
@@ -297,6 +314,51 @@ const storageItems = computed<DetailItem[]>(() => [
   detailItem("artifact_disk_free", formatOptionalBytes(numberCheck("artifact_disk_free_bytes"))),
   detailItem("tmp_dir_exists", booleanCheck("tmp_dir_exists")),
 ]);
+
+const startupRecoverySummary = computed<StartupRecoverySummary | null>(() => {
+  const raw = checkValue("startup_recovery");
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  return raw as StartupRecoverySummary;
+});
+
+const startupRecoveryStatusLabel = computed(() => {
+  const status = String(checkValue("startup_recovery_status") || startupRecoverySummary.value?.status || "not_started");
+  const map: Record<string, string> = {
+    not_started: "未开始",
+    running: "恢复中",
+    succeeded: "已完成",
+    degraded: "部分降级",
+    failed: "恢复失败",
+    skipped: "已跳过",
+  };
+  return map[status] || status;
+});
+
+const startupRecoveryTagType = computed<"success" | "warning" | "danger" | "info">(() => {
+  const status = String(checkValue("startup_recovery_status") || startupRecoverySummary.value?.status || "not_started");
+  if (status === "succeeded") return "success";
+  if (status === "failed") return "danger";
+  if (status === "degraded" || status === "running") return "warning";
+  return "info";
+});
+
+const startupRecoveryItems = computed<DetailItem[]>(() => {
+  const summary = startupRecoverySummary.value;
+  return [
+    detailItem("startup_recovery_mode", checkValue("startup_recovery_mode") || summary?.mode),
+    detailItem("startup_recovery_status", startupRecoveryStatusLabel.value),
+    detailItem("startup_recovery_ready", booleanCheck("startup_recovery_ready") ?? summary?.ready),
+    detailItem("startup_recovery_gate_ready", booleanCheck("startup_recovery_gate_ready")),
+    detailItem("startup_recovery_scanned_jobs", summary?.scanned_jobs ?? 0),
+    detailItem("startup_recovery_queued_jobs", summary?.queued_jobs ?? 0),
+    detailItem("startup_recovery_ignored_callbacks", summary?.ignored_callback_messages ?? 0),
+    detailItem("startup_recovery_failed_jobs", summary?.failed_jobs ?? 0),
+    detailItem("startup_recovery_duration_ms", summary?.duration_ms != null ? `${summary.duration_ms} ms` : missingText()),
+    detailItem("startup_recovery_note", summary?.error_code || summary?.skipped_reason || missingText()),
+  ];
+});
 
 const jobMetricItems = computed<MetricItem[]>(() => [
   { label: jobStatusText.pending, value: jobCount("pending") },

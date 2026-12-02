@@ -166,7 +166,7 @@ class RolloutMysqlTests(V2PublicationFixture, TestCase):
                 })
 
                 def accept(request):
-                    return jobs.accept_document_job_new_generation(current.id, submission=request, max_retries=3)
+                    return jobs.accept_document_job_new_generation(current.id, submission=request, max_manual_generations=3)
 
                 with ThreadPoolExecutor(max_workers=2) as pool, self._pause_after_write(jobs, "_write_job") as (
                     acquired, release,
@@ -219,7 +219,7 @@ class RolloutMysqlTests(V2PublicationFixture, TestCase):
                         claim = pool.submit(files.reserve_document_file_deletion, report.id, claim_id="fixture-claim", now=now)
                         holder = acquired.get(timeout=8)
                         contender = pool.submit(
-                            jobs.accept_document_job_new_generation, current.id, submission=submission, max_retries=3,
+                            jobs.accept_document_job_new_generation, current.id, submission=submission, max_manual_generations=3,
                         )
                         self._observe_primary_wait(holder=holder, table="document_files")
                         if outcome == "expire":
@@ -249,7 +249,7 @@ class RolloutMysqlTests(V2PublicationFixture, TestCase):
                 acquired, release,
             ):
                 acceptance = pool.submit(
-                    jobs.accept_document_job_new_generation, current.id, submission=submission, max_retries=3,
+                    jobs.accept_document_job_new_generation, current.id, submission=submission, max_manual_generations=3,
                 )
                 holder = acquired.get(timeout=8)
                 claim = pool.submit(files.reserve_document_file_deletion, report.id, claim_id="fixture-claim", now=utc_now())
@@ -274,7 +274,7 @@ class RolloutMysqlTests(V2PublicationFixture, TestCase):
             with self.backend.connect() as connection, connection.cursor() as cursor:
                 cursor.execute("SELECT payload FROM document_jobs WHERE job_id = %s FOR UPDATE", (current.id,))
                 with self.assertRaises(pymysql.OperationalError) as timed_out:
-                    timed.accept_document_job_new_generation(current.id, submission=submission, max_retries=3)
+                    timed.accept_document_job_new_generation(current.id, submission=submission, max_manual_generations=3)
                 self.assertEqual(timed_out.exception.args[0], 1205)
             self._assert_no_acceptance(current)
             self.assertIsNone(jobs.get_document_job_generation_request(
@@ -296,11 +296,11 @@ class RolloutMysqlTests(V2PublicationFixture, TestCase):
                 self.config, initialize=False, connect_factory=lost_ack_connection,
             ))
             with self.assertRaises(NewGenerationCommitUnknownError):
-                lost.accept_document_job_new_generation(current.id, submission=submission, max_retries=3)
+                lost.accept_document_job_new_generation(current.id, submission=submission, max_manual_generations=3)
             receipt, _ = jobs.get_document_job_generation_request(
                 current.id, request_id=submission.request_id, actor_id=submission.actor_id,
             )
-            retry, _, replayed = jobs.accept_document_job_new_generation(current.id, submission=submission, max_retries=3)
+            retry, _, replayed = jobs.accept_document_job_new_generation(current.id, submission=submission, max_manual_generations=3)
             self.assertTrue(replayed)
             self.assertEqual(retry, receipt)
             self._assert_single_acceptance(current, submission)

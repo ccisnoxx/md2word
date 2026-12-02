@@ -49,7 +49,25 @@
         </ul>
       </section>
 
-      <ApiErrorAlert :error="blockDetailError" />
+      <el-alert
+        v-if="blockDetailError?.reasonCode === 'review_content_limit_exceeded'"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="degraded-notice-alert"
+        title="当前文档块内容体积超出单次复核安全上限（1 MiB）"
+        description="为防止超大内容阻塞浏览器与接口，请直接下载 Word 草稿或打开源 PDF 对照核验；如为超大表格，可在下方表格证据区按需分页展开发现。"
+      />
+      <ApiErrorAlert v-else :error="blockDetailError" />
+      <el-alert
+        v-if="isTranslationJob && blockDetail?.content_snapshot.translation.reason_code === 'review_content_limit_exceeded'"
+        type="info"
+        :closable="false"
+        show-icon
+        class="degraded-notice-alert"
+        title="本任务翻译调用日志累计体积超出 64 MiB 保护上限，已仅对批次与术语日志局部降级"
+        description="源文、最终译文、表格证据与 Word 预览不受影响，仍可正常对照复核与签核。"
+      />
       <el-skeleton v-if="blockDetailLoading && !blockDetail" :rows="6" animated />
 
       <template v-else>
@@ -134,7 +152,7 @@
           </div>
 
           <div v-else class="part-list">
-            <article v-for="(pair, idx) in contentPairs" :key="pair.key" class="part-card">
+            <article v-for="(pair, idx) in visibleContentPairs" :key="pair.key" class="part-card">
               <header class="part-head">
                 <span class="part-kind">{{ partKindLabel(pair.kind) }}</span>
                 <span class="mono part-field">{{ pair.field }}{{ pair.index !== null ? `[${pair.index}]` : "" }}</span>
@@ -162,6 +180,12 @@
               </p>
               <span v-if="idx === -1" />
             </article>
+          </div>
+
+          <div v-if="contentPairs.length > LARGE_PART_COLLAPSE_THRESHOLD" class="load-more-parts">
+            <el-button size="small" text type="primary" @click="contentPairsExpanded = !contentPairsExpanded">
+              {{ contentPairsExpanded ? `收起至前 ${LARGE_PART_INITIAL_COUNT} 个分片` : `展开全部 ${contentPairs.length} 个分片` }}
+            </el-button>
           </div>
 
           <div v-if="blockDetail?.next_cursor" class="load-more-parts">
@@ -249,7 +273,7 @@
                   </el-tag>
                   <el-tag
                     size="small"
-                    :type="tableItem.render_state === 'missing_notice' ? 'danger' : 'info'"
+                    :type="tableItem.render_state === 'missing_notice' || tableItem.render_state === 'editable_transcript' ? 'danger' : 'info'"
                     effect="plain"
                   >
                     {{ tableRenderStateText[tableItem.render_state] || tableItem.render_state }}
@@ -266,6 +290,9 @@
               <p v-if="tableItem.render_state === 'missing_notice'" class="missing-notice-banner">
                 该表格结构异常且无可用源图，Word 草稿中已输出可见缺失提示并阻断正式发布，请对照源 PDF 手动补表。
               </p>
+              <p v-else-if="tableItem.render_state === 'editable_transcript'" class="missing-notice-banner">
+                该表格结构异常，Word 草稿中已保留 | 分隔的可编辑逐行文本转录（可在 Word 中一键“文本转换成表格”）并阻断正式发布，请对照源 PDF 核对后再排版。
+              </p>
               <p class="table-grid-stats">
                 表头行：{{ tableItem.source_grid.header_rows.length ? tableItem.source_grid.header_rows.map((r) => r + 1).join("、") : "无" }} ·
                 跨行合并：{{ tableItem.source_grid.rowspan_count }} ·
@@ -273,35 +300,90 @@
                 占位图：{{ tableItem.placeholders.length }}
               </p>
 
-              <div v-if="tableItem.value_column_findings?.length" class="semantics-block">
-                <h4>疑似数值跨列归属发现（{{ tableItem.value_column_findings.length }} 处，批准前需人工确认）</h4>
+              <el-alert
+                v-if="tableItem.detail_truncated"
+                type="info"
+                :closable="false"
+                show-icon
+                class="truncated-table-alert"
+                title="超大表格明细已按响应保护上限自动摘要展示"
+                :description="truncatedTableDescription(tableItem)"
+              />
+
+              <div v-if="mergedValueFindings(tableItem).length" class="semantics-block">
+                <h4>
+                  疑似数值跨列归属发现（已展示 {{ visibleValueFindings(tableItem).length }} / {{ mergedValueFindings(tableItem).length }} 处，批准前需人工确认）
+                </h4>
                 <p v-if="isMultiFragmentValueReviewReadOnly(tableItem)" class="multifragment-readonly-note">
                   该问题位于跨页逻辑表（共 {{ tableItem.source_spans.length }} 个片段），当前不支持自动重放核定，请在生成的 Word 中人工修改。
                 </p>
                 <ul class="semantics-list">
-                  <li v-for="finding in tableItem.value_column_findings" :key="finding.finding_id">
+                  <li v-for="finding in visibleValueFindings(tableItem)" :key="finding.finding_id">
                     <span>第 {{ finding.source_row_index + 1 }} 行 · 值 <strong>{{ finding.value }}</strong>{{ finding.unit ? ` ${finding.unit}` : "" }}</span>
                     <span class="semantics-cols">
                       候选列：{{ finding.columns.map((c) => `列${c.column + 1}(${c.label})`).join(" / ") }}
                     </span>
                   </li>
                 </ul>
+                <div v-if="mergedValueFindings(tableItem).length > LARGE_FINDING_INITIAL_COUNT" class="semantics-actions">
+                  <el-button
+                    size="small"
+                    text
+                    type="primary"
+                    @click="expandedTableFindings[tableItem.table_id] = !expandedTableFindings[tableItem.table_id]"
+                  >
+                    {{
+                      expandedTableFindings[tableItem.table_id]
+                        ? `收起至前 ${LARGE_FINDING_INITIAL_COUNT} 处`
+                        : `展开已加载的全部 ${mergedValueFindings(tableItem).length} 处`
+                    }}
+                  </el-button>
+                </div>
               </div>
 
-              <div v-if="tableItem.unresolved_value_columns?.length" class="semantics-block">
-                <h4>待人工核定的未解析数值列（{{ tableItem.unresolved_value_columns.length }} 处）</h4>
+              <div v-if="mergedUnresolvedColumns(tableItem).length" class="semantics-block">
+                <h4>
+                  待人工核定的未解析数值列（已展示 {{ visibleUnresolvedColumns(tableItem).length }} / {{ mergedUnresolvedColumns(tableItem).length }} 处）
+                </h4>
                 <p
-                  v-if="isMultiFragmentValueReviewReadOnly(tableItem) && !tableItem.value_column_findings?.length"
+                  v-if="isMultiFragmentValueReviewReadOnly(tableItem) && !mergedValueFindings(tableItem).length"
                   class="multifragment-readonly-note"
                 >
                   该问题位于跨页逻辑表（共 {{ tableItem.source_spans.length }} 个片段），当前不支持自动重放核定，请在生成的 Word 中人工修改。
                 </p>
                 <ul class="semantics-list">
-                  <li v-for="item in tableItem.unresolved_value_columns" :key="item.finding_id">
+                  <li v-for="item in visibleUnresolvedColumns(tableItem)" :key="item.finding_id">
                     <span>第 {{ item.source_row_index + 1 }} 行 · 第 {{ item.source_cell_index + 1 }} 格</span>
                     <span class="semantics-cols">{{ tableUnresolvedReasonLabel(item.reason_code) }}</span>
                   </li>
                 </ul>
+                <div v-if="mergedUnresolvedColumns(tableItem).length > LARGE_FINDING_INITIAL_COUNT" class="semantics-actions">
+                  <el-button
+                    size="small"
+                    text
+                    type="primary"
+                    @click="expandedTableUnresolved[tableItem.table_id] = !expandedTableUnresolved[tableItem.table_id]"
+                  >
+                    {{
+                      expandedTableUnresolved[tableItem.table_id]
+                        ? `收起至前 ${LARGE_FINDING_INITIAL_COUNT} 处`
+                        : `展开已加载的全部 ${mergedUnresolvedColumns(tableItem).length} 处`
+                    }}
+                  </el-button>
+                </div>
+              </div>
+
+              <div v-if="canLoadMoreTableFindings(tableItem)" class="semantics-actions">
+                <el-button
+                  size="small"
+                  :loading="Boolean(tableFindingsPages?.[tableItem.table_id]?.loading)"
+                  @click="$emit('load-more-table-findings', tableItem.table_id)"
+                >
+                  {{ tableFindingsPages?.[tableItem.table_id]?.loadedOnce ? "继续加载剩余发现" : "按需分页查看全部发现" }}
+                </el-button>
+                <span v-if="tableFindingsPages?.[tableItem.table_id]?.error" class="reference-status is-error">
+                  {{ tableFindingsPages[tableItem.table_id].error }}
+                </span>
               </div>
             </article>
           </div>
@@ -312,11 +394,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 
 import type {
   DocumentJobTableReferenceResponse,
   DocumentQualityTableItemResponse,
+  DocumentQualityTableValueFindingResponse,
+  DocumentQualityUnresolvedValueColumnResponse,
   DocumentReviewBatchResponse,
   DocumentReviewBlockDetailResponse,
   DocumentReviewBlockItemResponse,
@@ -334,6 +418,11 @@ import {
   tableUnresolvedReasonLabel,
   tokenCategoryText,
 } from "./documentReviewFormat";
+import type { TableFindingsPageState } from "./useDocumentReviewSession";
+
+const LARGE_PART_COLLAPSE_THRESHOLD = 30;
+const LARGE_PART_INITIAL_COUNT = 20;
+const LARGE_FINDING_INITIAL_COUNT = 20;
 
 const props = defineProps<{
   selectedBlock: DocumentReviewBlockItemResponse | null;
@@ -345,18 +434,40 @@ const props = defineProps<{
   tableRefObjectUrls: Record<string, string>;
   tableRefLoading: Record<string, boolean>;
   tableRefErrors: Record<string, string>;
+  tableFindingsPages?: Record<string, TableFindingsPageState>;
   isTranslationJob: boolean;
 }>();
 
 const emit = defineEmits<{
   "load-more-detail": [];
+  "load-more-table-findings": [tableId: string];
   "open-lightbox": [payload: { url: string; title: string }];
   "propose-term": [payload: { sourceTerm: string; targetTerm: string; excerpt: string; contextSummary: string }];
 }>();
 
+const contentPairsExpanded = ref(false);
+const expandedTableFindings = reactive<Record<string, boolean>>({});
+const expandedTableUnresolved = reactive<Record<string, boolean>>({});
+
+watch(
+  () => props.selectedBlock?.block_id,
+  () => {
+    contentPairsExpanded.value = false;
+    for (const key of Object.keys(expandedTableFindings)) {
+      delete expandedTableFindings[key];
+    }
+    for (const key of Object.keys(expandedTableUnresolved)) {
+      delete expandedTableUnresolved[key];
+    }
+  },
+);
+
 const locationBadge = computed(() => formatReviewLocationBadge(props.selectedBlock?.location));
 
-const isSelectedBlockMissingNotice = computed(() => props.selectedBlock?.render_degradation === "missing_notice");
+const isSelectedBlockMissingNotice = computed(
+  () => props.selectedBlock?.render_degradation === "missing_notice"
+    || props.selectedBlock?.render_degradation === "editable_transcript",
+);
 
 const isDegradedTranslationTableBlock = computed(() =>
   Boolean(
@@ -369,6 +480,65 @@ const isDegradedTranslationTableBlock = computed(() =>
 
 function isMultiFragmentValueReviewReadOnly(tableItem: DocumentQualityTableItemResponse): boolean {
   return (tableItem.source_spans?.length ?? 0) > 1 && !(tableItem.value_column_review_bindings?.length);
+}
+
+function truncatedTableDescription(tableItem: DocumentQualityTableItemResponse): string {
+  const parts: string[] = [];
+  if (tableItem.omitted_output_row_count) {
+    parts.push(`已省略 ${tableItem.omitted_output_row_count} 行输出网格明细`);
+  }
+  if (tableItem.omitted_findings_count) {
+    parts.push(`已折叠 ${tableItem.omitted_findings_count} 条数值列发现，可点击下方按钮按需分页展开`);
+  }
+  return parts.length ? `${parts.join("；")}。` : "已保留表格核心网格指标、参考截图与前段发现摘要。";
+}
+
+function mergedValueFindings(tableItem: DocumentQualityTableItemResponse): DocumentQualityTableValueFindingResponse[] {
+  const base = tableItem.value_column_findings ?? [];
+  const paged = props.tableFindingsPages?.[tableItem.table_id]?.valueColumnFindings ?? [];
+  if (!paged.length) {
+    return base;
+  }
+  const seen = new Set(base.map((item) => item.finding_id));
+  return [...base, ...paged.filter((item) => !seen.has(item.finding_id))];
+}
+
+function mergedUnresolvedColumns(
+  tableItem: DocumentQualityTableItemResponse,
+): DocumentQualityUnresolvedValueColumnResponse[] {
+  const base = tableItem.unresolved_value_columns ?? [];
+  const paged = props.tableFindingsPages?.[tableItem.table_id]?.unresolvedValueColumns ?? [];
+  if (!paged.length) {
+    return base;
+  }
+  const seen = new Set(base.map((item) => item.finding_id));
+  return [...base, ...paged.filter((item) => !seen.has(item.finding_id))];
+}
+
+function visibleValueFindings(tableItem: DocumentQualityTableItemResponse): DocumentQualityTableValueFindingResponse[] {
+  const all = mergedValueFindings(tableItem);
+  if (expandedTableFindings[tableItem.table_id] || all.length <= LARGE_FINDING_INITIAL_COUNT) {
+    return all;
+  }
+  return all.slice(0, LARGE_FINDING_INITIAL_COUNT);
+}
+
+function visibleUnresolvedColumns(
+  tableItem: DocumentQualityTableItemResponse,
+): DocumentQualityUnresolvedValueColumnResponse[] {
+  const all = mergedUnresolvedColumns(tableItem);
+  if (expandedTableUnresolved[tableItem.table_id] || all.length <= LARGE_FINDING_INITIAL_COUNT) {
+    return all;
+  }
+  return all.slice(0, LARGE_FINDING_INITIAL_COUNT);
+}
+
+function canLoadMoreTableFindings(tableItem: DocumentQualityTableItemResponse): boolean {
+  const state = props.tableFindingsPages?.[tableItem.table_id];
+  if (state?.loadedOnce) {
+    return Boolean(state.nextCursor);
+  }
+  return Boolean(tableItem.detail_truncated && (tableItem.omitted_findings_count ?? 0) > 0);
 }
 
 type ContentPair = {
@@ -435,6 +605,13 @@ const contentPairs = computed<ContentPair[]>(() => {
     }
   }
   return pairs;
+});
+
+const visibleContentPairs = computed<ContentPair[]>(() => {
+  if (contentPairsExpanded.value || contentPairs.value.length <= LARGE_PART_COLLAPSE_THRESHOLD) {
+    return contentPairs.value;
+  }
+  return contentPairs.value.slice(0, LARGE_PART_INITIAL_COUNT);
 });
 
 const termParts = computed<DocumentReviewTermResponse[]>(() =>
@@ -885,8 +1062,16 @@ function triggerTermProposal(prefillSource = "", prefillTarget = ""): void {
   color: var(--app-color-text-muted);
 }
 
-.degraded-notice-alert {
+.degraded-notice-alert,
+.truncated-table-alert {
   margin-bottom: 4px;
+}
+
+.semantics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .multifragment-readonly-note {

@@ -155,3 +155,23 @@ Provider JSON/传输/截断保留 `translation_provider_invalid_response/failed/
 错误：renderer 才识别 `<eq>`，translator 仍把 High/Low 裸发 Provider；或把 entire cell 都当公式而跳过其它正文。
 
 正确：共享入口确定数学，明确数学子树保留，其它数学对照原 Codec 的实际整体保护范围；不能证明安全则调用前失败。数学原文、Prompt、任意异常链和位置 ID 不进入普通错误摘要。
+
+## 超长翻译单元安全拆分与表格上下文逐表回退（P1-05 / P2-06）
+
+### 1. 范围与所有权
+
+- 超长翻译单元安全拆分由 `app/domains/translation/item_splitter.py` 唯一拥有，消费 `ProtectedTokenCodec.protected_spans(text)` 与共享 `scan_math_spans(..., standalone_footnote_markers=True)` 合并生成不可劈裂原子区间（绝不复制正则或保护规则）。
+- 表格翻译上下文三态与逐表回退由 `app/domains/translation/table_context.py`（`TableContextBuildResult`）唯一拥有，计划期与执行期均仅基于完整 `document_ir` 与固定 `max_table_context_chars` 做确定性判定，保证不漂移。
+
+### 2. 合同与不变量
+
+- **逻辑 ID 与根计划零变化**：外部逻辑 `item_id`、`TranslationRootPlan`、`source_item_ledger` 与 `TranslationIntegrityEvidence` 顶层字段集合全部保持原状；超长单元仅在独占单 item 批执行内部按 `换行 → 句末 → 标点 → 空白 → 纯自然语言字符` 优先级安全切分，每片编码后严格 `<= effective_chunk_max_chars` 且前后空白无损记录。
+- **整项二次复核**：每个分片独立编码、调用 Provider、经 `TranslationIntegrityValidator.validate()` 核验并记一次分片审计；全片通过后按原顺序与前后空白无损拼接，再经 `TranslationIntegrityValidator.validate_reassembled_item(source_item, restored_text)` 重算完整逻辑项编码与逐项技术 token inventory（要求与未拆原文 100% 一致）后才签发标准 `stage="restored"`、`item_count=1` 的 `TranslationIntegrityEvidence`。
+- **不可拆超限单元策略**：默认 `translation_oversized_item_policy="split_or_preserve"` 对单个不可劈裂受保护原子或超 `translation_max_chunks_per_item` 上限的单元执行零 Provider 调用的原文保留直通，并登记非阻断质量警告码 `translation_oversized_item_preserved_source`；显式设为 `"strict"` 时保留失败关闭行为，抛 `translation_request_budget_exceeded`。
+- **分片审计与复核聚合**：分片调用的 `ai-call-log/v1` 与 `ai_debug_archive` 仅在顶层追加可选脱敏 `chunk_execution`（`parent_item_id`、`chunk_index`、`chunk_count`、`leading_ws`、`trailing_ws`）；`review_content._log_evidence()` 按 `batch_id + attempt_count` 校验 `0..K-1` 完整分片并通过叶子 `translation_batch_result.json` 核验整项 `source_sha256`/`restored_sha256` 及去重 `glossary_trace`；无 `chunk_execution` 的历史日志保持 100% 原校验逻辑。`translation_qa._read_debug_archive_texts()` 按 `(parent_item_id, chunk_index)` 顺序拼接还原完整原文与译文。
+- **表格上下文三态与逐表回退**：`translation_table_context_mode` 支持 `off` / `best_effort`（默认）/ `strict`（向后兼容旧布尔参数 `translation_table_context_enabled`）。在 `best_effort` 模式下，单表网格解析、DOM↔Grid 映射失败或整表上下文超 `translation_table_context_max_table_chars` 时仅回退跳过该表及其表注释，其余正常表继续携带上下文；单项最小骨架超出剩余请求预算时仅放弃该项上下文。存在任一回退时在 `ai-call-log/v1` 顶层可选写入脱敏 `table_context` 覆盖摘要并登记非阻断质量警告码 `table_context_unavailable`；`strict` 模式仍保留单表异常或超预算即失败关闭行为。
+
+### 3. 定向回归
+
+- `tests.test_translation_oversized_item_split`：覆盖超长段落/超长 HTML 单元格安全拆分、技术 Token 与公式零劈裂、同步与 Worker 批次执行、`/review/blocks` 分片证据聚合、`translation_qa` 拼接还原、`suspected_truncation` 单项自适应缩片重试及 `split_or_preserve` vs `strict`。
+- `tests.test_translation_table_context`：覆盖 `strict` 失败关闭、`best_effort` 混排逐表回退与超预算单项回退、`off` 模式及旧布尔参数兼容。

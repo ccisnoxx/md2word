@@ -22,6 +22,10 @@ from app.clients import openai_sdk
 from app.core.config import Settings
 from app.infrastructure.pdf_crop import poppler_tools_available
 from app.domains.audit.repository import AuditEventRepositoryProtocol
+from app.domains.document_jobs.recovery import (
+    StartupRecoverySnapshot,
+    StartupRecoveryStateTracker,
+)
 from app.domains.document_jobs.repository import (
     DocumentJobCallbackMessageStoreProtocol,
     DocumentJobRepositoryProtocol,
@@ -78,6 +82,7 @@ class HealthService:
         default_template_id_getter: Callable[[], str] | None = None,
         ai_provider_config_service: Any | None = None,
         mineru_config_service: Any,
+        startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
     ) -> None:
         self.settings = settings
         self.effective_repository_backend = effective_repository_backend
@@ -90,6 +95,7 @@ class HealthService:
         self.default_template_id_getter = default_template_id_getter
         self.ai_provider_config_service = ai_provider_config_service
         self.mineru_config_service = mineru_config_service
+        self.startup_recovery_tracker = startup_recovery_tracker
         self.started_at = utc_now()
 
     def _is_writable(self, path: Path | None = None) -> bool:
@@ -141,6 +147,14 @@ class HealthService:
         )
         document_job_observation = self._build_document_job_observation()
         document_job_callback_observation = self._build_document_job_callback_observation()
+        startup_recovery = self._startup_recovery_snapshot()
+        if self.settings.startup_recovery_gate_ready:
+            if startup_recovery.status == "failed":
+                p0_document_jobs["blockers"].append("startup_recovery_failed")
+            elif not startup_recovery.ready:
+                p0_document_jobs["blockers"].append("startup_recovery_not_ready")
+            p0_document_jobs["blockers"] = list(dict.fromkeys(p0_document_jobs["blockers"]))
+            p0_document_jobs["ready"] = not p0_document_jobs["blockers"]
 
         checks: dict[str, Any] = {
             "readiness_required_checks": list(READINESS_REQUIRED_CHECKS),
@@ -176,9 +190,15 @@ class HealthService:
             "document_jobs_automatic_execution_enabled": p0_document_jobs["automatic_execution_enabled"],
             "p0_document_jobs_blockers": p0_document_jobs["blockers"],
             "p0_document_jobs_warnings": p0_document_jobs["warnings"],
+            "startup_recovery_mode": startup_recovery.mode,
+            "startup_recovery_status": startup_recovery.status,
+            "startup_recovery_ready": startup_recovery.ready,
+            "startup_recovery_gate_ready": self.settings.startup_recovery_gate_ready,
+            "startup_recovery": startup_recovery.to_dict(),
             "document_jobs_running_stale_count": document_job_observation["stale_count"],
             "document_jobs_timed_out_count": document_job_observation["timed_out_count"],
             "document_jobs_running_oldest_age_seconds": document_job_observation["oldest_age_seconds"],
+            "document_jobs_canceled_unsettled_count": document_job_observation["canceled_unsettled_count"],
             "document_job_callback_pending_messages": document_job_callback_observation["status_counts"].get("pending", 0),
             "document_job_callback_running_messages": document_job_callback_observation["status_counts"].get("running", 0),
             "document_job_callback_processed_messages": document_job_callback_observation["status_counts"].get("processed", 0),
@@ -245,6 +265,10 @@ class HealthService:
             warnings.append("document_job_callback_replayable_messages_present")
         if document_job_callback_observation["status_counts"].get("failed", 0) > 0:
             warnings.append("document_job_callback_failed_messages_present")
+        if startup_recovery.status == "degraded":
+            warnings.append("startup_recovery_degraded")
+        elif startup_recovery.status == "failed":
+            warnings.append("startup_recovery_failed")
 
         blockers = list(dict.fromkeys(blockers))
         warnings = list(dict.fromkeys(warnings))
@@ -358,13 +382,28 @@ class HealthService:
         stale_count = 0
         timed_out_count = 0
         oldest_age_seconds = 0
+        canceled_unsettled_count = 0
         if self.document_job_repository is None:
             return {
                 "stale_count": stale_count,
                 "timed_out_count": timed_out_count,
                 "oldest_age_seconds": oldest_age_seconds,
+                "canceled_unsettled_count": canceled_unsettled_count,
             }
+        settle_alert_threshold = self.settings.cancellation_settlement_alert_after_seconds
         for job in self.document_job_repository.list_document_jobs():
+            if job.is_deleting_or_deleted:
+                continue
+            if (
+                job.status == "canceled"
+                and job.cancellation_settlement is not None
+                and job.cancellation_settlement.state == "pending_settlement"
+            ):
+                req_at = job.cancellation_settlement.requested_at
+                if req_at.tzinfo is None:
+                    req_at = req_at.replace(tzinfo=now.tzinfo)
+                if (now - req_at).total_seconds() >= settle_alert_threshold:
+                    canceled_unsettled_count += 1
             if job.archived_at is not None or job.status not in {"pending", "queued", "running"}:
                 continue
             age_seconds = max(0, int((now - job.updated_at).total_seconds()))
@@ -377,6 +416,7 @@ class HealthService:
             "stale_count": stale_count,
             "timed_out_count": timed_out_count,
             "oldest_age_seconds": oldest_age_seconds,
+            "canceled_unsettled_count": canceled_unsettled_count,
         }
 
     def _build_document_job_callback_observation(self) -> dict[str, Any]:
@@ -506,6 +546,9 @@ class HealthService:
         p0_blockers = self._string_list_check(checks, "p0_document_jobs_blockers")
         document_jobs_stale_count = self._int_check(checks, "document_jobs_running_stale_count")
         document_jobs_timed_out_count = self._int_check(checks, "document_jobs_timed_out_count")
+        canceled_unsettled_count = self._int_check(checks, "document_jobs_canceled_unsettled_count")
+        startup_recovery_status = str(checks.get("startup_recovery_status") or "")
+        startup_recovery_summary = checks.get("startup_recovery") if isinstance(checks.get("startup_recovery"), dict) else {}
 
         if blockers:
             alerts.append(
@@ -531,6 +574,33 @@ class HealthService:
                     count=len(p0_blockers),
                     suggested_route="/system-status",
                     suggested_action="修复 document_jobs worker、认证、MinerU 或 callback 配置后再开放上传创建任务。",
+                )
+            )
+        if startup_recovery_status == "failed":
+            alerts.append(
+                HealthOpsAlertItem(
+                    code="startup_recovery_failed",
+                    severity="critical",
+                    source="readiness",
+                    title="启动恢复执行失败",
+                    description=f"应用启动恢复异常中断（error_code={startup_recovery_summary.get('error_code') or 'unknown'}），可能存在未自动重投的活跃任务。",
+                    count=max(1, int(startup_recovery_summary.get("failed_jobs") or 1)),
+                    suggested_route="/system-status",
+                    suggested_action="检查服务端启动恢复日志、数据库连接与 Worker 队列，并通过运维看板手动检查待重放任务。",
+                )
+            )
+        elif startup_recovery_status == "degraded":
+            failed_recovery_jobs = max(1, int(startup_recovery_summary.get("failed_jobs") or 1))
+            alerts.append(
+                HealthOpsAlertItem(
+                    code="startup_recovery_degraded",
+                    severity="warning",
+                    source="readiness",
+                    title="启动恢复部分降级",
+                    description=f"启动恢复已完成，但有 {failed_recovery_jobs} 个任务重投失败。",
+                    count=failed_recovery_jobs,
+                    suggested_route="/system-status",
+                    suggested_action="查看启动恢复日志与失败任务详情，按需在运维看板执行手动 replay。",
                 )
             )
         if warnings:
@@ -622,6 +692,19 @@ class HealthService:
                     count=document_jobs_stale_count,
                     suggested_route="/jobs?status_group=active&sort=updated_at_desc",
                     suggested_action="查看任务详情、工作进程和 MinerU 回调配置；本接口不会重投递任务。",
+                )
+            )
+        if canceled_unsettled_count > 0:
+            alerts.append(
+                HealthOpsAlertItem(
+                    code="canceled_job_external_work_unsettled",
+                    severity="warning",
+                    source="jobs",
+                    title="存在取消后外部工作长期未收敛对账的任务",
+                    description="已取消任务的外部解析或在途翻译超过对账观察窗口尚未收到忽略回调或中断收敛。",
+                    count=canceled_unsettled_count,
+                    suggested_route="/jobs?status=canceled&sort=updated_at_desc",
+                    suggested_action="检查对应任务的取消对账详情、MinerU 回调及翻译 Worker 日志。",
                 )
             )
         if running_jobs > 0:
@@ -736,6 +819,20 @@ class HealthService:
         if isinstance(value, int):
             return max(0, value)
         return 0
+
+    def _startup_recovery_snapshot(self) -> StartupRecoverySnapshot:
+        """读取当前进程启动恢复状态快照；未挂载 tracker 时按配置推导初始只读态。"""
+
+        if self.startup_recovery_tracker is not None:
+            return self.startup_recovery_tracker.snapshot()
+        mode = self.settings.startup_recovery_mode
+        if mode == "disabled":
+            return StartupRecoverySnapshot(
+                mode="disabled",
+                status="skipped",
+                skipped_reason="startup_recovery_disabled",
+            )
+        return StartupRecoverySnapshot(mode=mode, status="not_started")
 
     def build_ready_response(self) -> HealthReadyResponse:
         return HealthReadyResponse(

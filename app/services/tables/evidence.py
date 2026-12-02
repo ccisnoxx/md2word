@@ -24,11 +24,14 @@ Checksum = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 Status = Literal["pending", "passed", "warning", "blocked"]
 NATIVE_BLOCKERS = frozenset({"table_fragment_missing", "table_render_layout_incompatible"})
 NATIVE_WARNINGS = frozenset({
-    "table_render_header_not_removed", "table_render_continuation_uncertain", "table_merge_geometry_repaired",
+    "table_render_header_not_removed",
+    "table_render_continuation_uncertain",
+    "table_merge_geometry_repaired",
+    "table_wide_exceeds_landscape",
 })
 REFERENCE_WARNINGS = frozenset({"missing_table_reference", "invalid_table_reference"})
 ISSUE_CODES = CODES | NATIVE_BLOCKERS | NATIVE_WARNINGS | REFERENCE_WARNINGS | {
-    "table_noneditable_placeholder", "table_missing_source_notice",
+    "table_noneditable_placeholder", "table_missing_source_notice", "table_editable_transcript_fallback",
 }
 
 
@@ -194,7 +197,11 @@ class EvidenceFlag(EvidenceModel):
     def _fixed_code(self) -> Self:
         allowed = {"table_validator": CODES, "table_rendering": NATIVE_BLOCKERS | NATIVE_WARNINGS,
                    "table_reference": REFERENCE_WARNINGS,
-                   "table_placeholder": {"table_noneditable_placeholder", "table_missing_source_notice"}}
+                   "table_placeholder": {
+                       "table_noneditable_placeholder",
+                       "table_missing_source_notice",
+                       "table_editable_transcript_fallback",
+                   }}
         if (self.code not in allowed[self.producer]
                 or self.producer == "table_rendering" and self.severity != ("blocker" if self.code in NATIVE_BLOCKERS else "warning")
                 or self.producer == "table_reference" and self.severity != "warning"):
@@ -240,7 +247,8 @@ class TableEvidence(EvidenceModel):
     outputs: list[NativeOutput]
     placeholders: list[PlaceholderEvidence]
     missing_notice_fragment_ids: list[FragmentId] = Field(default_factory=list, exclude_if=lambda value: not value)
-    render_state: Literal["native", "placeholder", "mixed", "missing_notice", "excluded_margin_artifact"]
+    editable_transcript_fragment_ids: list[FragmentId] = Field(default_factory=list, exclude_if=lambda value: not value)
+    render_state: Literal["native", "placeholder", "mixed", "editable_transcript", "missing_notice", "excluded_margin_artifact"]
     flags: list[EvidenceFlag]
     status: Status
     value_column_corrections: Annotated[list[ValueColumnCorrectionEvidence], Field(min_length=1)] | None = Field(
@@ -316,26 +324,32 @@ class TableEvidence(EvidenceModel):
         native = [item for output in self.outputs for item in output.fragments]
         placeholder_ids = [item.fragment_id for item in self.placeholders]
         missing_ids = list(self.missing_notice_fragment_ids)
+        editable_ids = list(self.editable_transcript_fragment_ids)
         native_ids = [item.fragment_id for item in native]
         if (len(set(native_ids)) != len(native_ids) or len(set(placeholder_ids)) != len(placeholder_ids)
                 or len(set(missing_ids)) != len(missing_ids)
-                or not set(native_ids + placeholder_ids + missing_ids) <= fragments.keys()
+                or len(set(editable_ids)) != len(editable_ids)
+                or not set(native_ids + placeholder_ids + missing_ids + editable_ids) <= fragments.keys()
                 or not set(missing_ids).isdisjoint(placeholder_ids)
+                or not set(editable_ids).isdisjoint(placeholder_ids)
+                or not set(editable_ids).isdisjoint(missing_ids)
                 or any(item.logical_group_id != self.table_id or item.owner_block_id not in self.member_block_ids for item in self.placeholders)
                 or any(item.render_owner_block_id not in self.member_block_ids for item in native)):
             _invalid("table_evidence_input")
-        has_non_native = bool(self.placeholders or missing_ids)
+        non_native_kinds = sum(bool(items) for items in (self.placeholders, editable_ids, missing_ids))
+        has_non_native = non_native_kinds > 0
         expected_state = (
             "mixed" if self.outputs and has_non_native
             else "native" if self.outputs
-            else "mixed" if self.placeholders and missing_ids
+            else "mixed" if non_native_kinds > 1
             else "placeholder" if self.placeholders
+            else "editable_transcript" if editable_ids
             else "missing_notice" if missing_ids
             else "excluded_margin_artifact"
         )
         if self.render_state != expected_state:
             _invalid("table_evidence_input")
-        if self.render_state != "excluded_margin_artifact" and set(native_ids + placeholder_ids + missing_ids) != fragments.keys():
+        if self.render_state != "excluded_margin_artifact" and set(native_ids + placeholder_ids + missing_ids + editable_ids) != fragments.keys():
             _invalid("table_evidence_input")
         for output in self.outputs:
             owners = {item.fragment_id: item for item in output.fragments if item.block_id is not None}
@@ -348,7 +362,9 @@ class TableEvidence(EvidenceModel):
                 coverage = source.upstream_coverage
                 if coverage is None:
                     if item.upstream_covered_rows is not None or (
-                        item.fragment_id not in placeholder_ids and item.fragment_id not in missing_ids
+                        item.fragment_id not in placeholder_ids
+                        and item.fragment_id not in missing_ids
+                        and item.fragment_id not in editable_ids
                     ):
                         _invalid("table_evidence_input")
                     continue
@@ -385,6 +401,16 @@ class TableEvidence(EvidenceModel):
         expected_placeholder = [EvidenceFlag(producer="table_placeholder", code="table_noneditable_placeholder",
             severity="warning" if item.structure_recovery is not None else "blocker",
             identity=item.placeholder_id, fragment_id=item.fragment_id) for item in self.placeholders]
+        expected_placeholder.extend(
+            EvidenceFlag(
+                producer="table_placeholder",
+                code="table_editable_transcript_fallback",
+                severity="blocker",
+                identity="table-observation:" + canonical_sha256(["table_editable_transcript_fallback", fid]),
+                fragment_id=fid,
+            )
+            for fid in editable_ids
+        )
         expected_placeholder.extend(
             EvidenceFlag(
                 producer="table_placeholder",

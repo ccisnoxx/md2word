@@ -3,7 +3,7 @@
 <template>
   <el-drawer
     v-model="controller.visible.value"
-    title="表格值列核定模式（同源 MinerU 重算新代）"
+    :title="controller.hasEditableFragments.value ? '表格值列核定模式（同源 MinerU 重算新代）' : '表格语义问题对照（仅只读）'"
     direction="rtl"
     size="min(920px, 96vw)"
     :append-to-body="true"
@@ -57,9 +57,9 @@
       </div>
 
       <template v-else>
-        <!-- 片段切换 -->
-        <div v-if="controller.fragments.value.length > 1" class="fragment-tabs">
-          <el-radio-group v-model="controller.activeFragmentId.value" size="small">
+        <!-- 片段切换与服务端剩余问题表续拉 -->
+        <div v-if="controller.fragments.value.length > 1 || hasMoreIssueTables" class="fragment-tabs">
+          <el-radio-group v-if="controller.fragments.value.length > 1" v-model="controller.activeFragmentId.value" size="small">
             <el-radio-button
               v-for="frag in controller.fragments.value"
               :key="frag.fragmentId"
@@ -68,6 +68,16 @@
               {{ frag.tableId }} · P{{ frag.pageIndex + 1 }} ({{ frag.corrections.length }}){{ frag.readOnlyReason ? " · 只读" : "" }}
             </el-radio-button>
           </el-radio-group>
+          <el-button
+            v-if="hasMoreIssueTables"
+            size="small"
+            plain
+            type="primary"
+            :loading="loadingMoreIssueTables"
+            @click="$emit('load-more-issue-tables')"
+          >
+            继续加载剩余问题表
+          </el-button>
         </div>
 
         <template v-if="activeFragment">
@@ -114,8 +124,14 @@
                 :style="panImageStyle"
               />
             </div>
+            <div v-else-if="activeRefLoading" class="stage-unavailable">
+              正在按需加载该片段的受鉴权原始参考截图…
+            </div>
+            <div v-else-if="activeRefError" class="stage-unavailable is-error">
+              原始参考截图加载失败：{{ activeRefError }}（可打开源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页对照）。
+            </div>
             <div v-else class="stage-unavailable">
-              未找到该片段的可展示参考截图（请先在主工作台选中对应表格块或打开源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页对照）。
+              未找到该片段的可展示参考截图（请打开源 PDF 第 {{ activeFragment.pageIndex + 1 }} 页对照）。
             </div>
           </section>
 
@@ -295,7 +311,7 @@
       <div class="drawer-footer">
         <el-button @click="controller.close()">关闭</el-button>
         <el-button
-          v-if="!controller.lastResult.value"
+          v-if="!controller.lastResult.value && controller.hasEditableFragments.value"
           type="primary"
           :loading="controller.submitting.value"
           :disabled="!controller.canSubmit.value"
@@ -330,7 +346,16 @@ const props = defineProps<{
   controller: TableValueColumnReviewController;
   tableReferences: DocumentJobTableReferenceResponse[];
   tableRefObjectUrls: Record<string, string>;
+  tableRefLoading?: Record<string, boolean>;
+  tableRefErrors?: Record<string, string>;
+  hasMoreIssueTables?: boolean;
+  loadingMoreIssueTables?: boolean;
   latestExpectedSource?: ReviewExpectedSourceRequest | null;
+}>();
+
+const emit = defineEmits<{
+  "load-more-issue-tables": [];
+  "request-fragment-reference": [fragmentId: string];
 }>();
 
 const zoomPercent = ref(100);
@@ -342,14 +367,26 @@ let dragOriginY = 0;
 
 const activeFragment = computed(() => props.controller.activeFragment.value);
 
-const activeRefUrl = computed(() => {
+const activeRefPath = computed(() => {
   const fragmentId = activeFragment.value?.fragmentId;
   if (!fragmentId) {
     return "";
   }
   const matchedRef = props.tableReferences.find((item) => item.fragment_id === fragmentId && item.content_path);
-  return matchedRef?.content_path ? props.tableRefObjectUrls[matchedRef.content_path] || "" : "";
+  return matchedRef?.content_path || "";
 });
+
+const activeRefUrl = computed(() =>
+  activeRefPath.value ? props.tableRefObjectUrls[activeRefPath.value] || "" : "",
+);
+
+const activeRefLoading = computed(() =>
+  Boolean(activeRefPath.value && props.tableRefLoading?.[activeRefPath.value]),
+);
+
+const activeRefError = computed(() =>
+  activeRefPath.value ? props.tableRefErrors?.[activeRefPath.value] || "" : "",
+);
 
 const reasonExplanation = computed(() => tableReplayReasonLabel(props.controller.error.value?.reasonCode));
 
@@ -398,10 +435,16 @@ function selectCandidate(item: TableValueCorrectionDraft, candidate: DocumentQua
 }
 
 watch(
-  () => activeFragment.value?.fragmentId,
-  () => {
-    resetPanZoom();
+  [() => props.controller.visible.value, () => activeFragment.value?.fragmentId],
+  ([visible, fragmentId], [, prevFragmentId]) => {
+    if (fragmentId !== prevFragmentId) {
+      resetPanZoom();
+    }
+    if (visible && fragmentId) {
+      emit("request-fragment-reference", fragmentId);
+    }
   },
+  { immediate: true },
 );
 </script>
 
@@ -512,12 +555,24 @@ watch(
   pointer-events: none;
 }
 
+.fragment-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .stage-unavailable {
   padding: 16px;
   border-radius: var(--app-radius-sm);
   background: var(--app-color-surface);
   color: var(--app-color-text-muted);
   font-size: 12px;
+}
+
+.stage-unavailable.is-error {
+  color: var(--app-color-danger, #dc2626);
 }
 
 .correction-list {

@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/backend/translation-integrity-validator.md", "reason": "核验分片重组后整项二次完整性复核与 TranslationIntegrityEvidence 顶层零漂移。"}
+{"file": ".trellis/spec/backend/translation-batch-lifecycle.md", "reason": "核验逻辑 item_id、批次树校验、截断重试与分片日志聚合兼容性。"}
+{"file": ".trellis/spec/backend/protected-token-codec.md", "reason": "核验超长单元拆分绝不切裂技术 token/公式跨度。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "核验三态表上下文与旧布尔兼容、超长策略及缓存开关默认值与边界。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核验脱敏摘要不含正文/HTML、新受控警告码与局部降级不掩盖权限/过期错误。"}
+{"file": ".trellis/spec/frontend/ui-quality-guidelines.md", "reason": "核验前端深链接定位、2000+ 表过滤加载、按需参考图与只读按钮分流。"}
+{"file": ".trellis/tasks/12-02-batch3-translation-and-large-doc-review/prd.md", "reason": "逐条核对 R1~R5、AC1~AC6 及范围外约束。"}
+{"file": ".trellis/tasks/12-02-batch3-translation-and-large-doc-review/design.md", "reason": "核对实现与设计契约、历史兼容及回滚开关完全一致。"}

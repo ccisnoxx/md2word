@@ -12,7 +12,8 @@ from app.domains.files.repository import DocumentFileReaderProtocol
 from app.infrastructure.persistence.file.backend import FilePersistenceBackend
 from app.domains.files.result_registration import (
     expired_file, materialized_file, patched_file, ensure_file_mutation_allowed,
-    reserved_file_deletion, finished_file_deletion, ensure_new_file_identity, ensure_result_descriptor_matches,
+    reserved_file_deletion, reclaimed_file_deletion, finished_file_deletion,
+    ensure_new_file_identity, ensure_result_descriptor_matches,
 )
 from app.infrastructure.persistence.file.record_lock import record_lock
 
@@ -109,12 +110,45 @@ class FileDocumentFileRepository:
             self._write_file(connection, updated)
             return updated
 
-    def finish_document_file_deletion(self, file_id: str, *, claim_id: str, now: datetime) -> DocumentFileRecord:
+    def reclaim_document_file_deletion(
+        self,
+        file_id: str,
+        *,
+        new_claim_id: str,
+        now: datetime,
+        expected_claim_id: str | None = None,
+        lease_seconds: int = 300,
+        allow_pending_upload: bool = False,
+    ) -> DocumentFileRecord:
         with self._locked_file(file_id) as (connection, existing):
             if existing is None:
                 raise FileNotFoundError(f"文件不存在: {file_id}")
             if self._is_protected(connection, file_id):
                 raise ValueError("文件被不可变发布记录引用，不能删除。")
-            updated = finished_file_deletion(existing, claim_id=claim_id, now=now)
+            updated = reclaimed_file_deletion(
+                existing,
+                new_claim_id=new_claim_id,
+                now=now,
+                expected_claim_id=expected_claim_id,
+                lease_seconds=lease_seconds,
+                allow_pending_upload=allow_pending_upload,
+            )
+            self._write_file(connection, updated)
+            return updated
+
+    def finish_document_file_deletion(
+        self,
+        file_id: str,
+        *,
+        claim_id: str,
+        now: datetime,
+        metadata_patch: dict[str, Any] | None = None,
+    ) -> DocumentFileRecord:
+        with self._locked_file(file_id) as (connection, existing):
+            if existing is None:
+                raise FileNotFoundError(f"文件不存在: {file_id}")
+            if self._is_protected(connection, file_id):
+                raise ValueError("文件被不可变发布记录引用，不能删除。")
+            updated = finished_file_deletion(existing, claim_id=claim_id, now=now, metadata_patch=metadata_patch)
             self._write_file(connection, updated)
             return updated

@@ -62,8 +62,11 @@ DocumentJobEventType = Literal[
     "job_archived",
     "job_unarchived",
     "job_deleted",
+    "job_delete_failed",
     "job_cloned",
     "job_canceled",
+    "job_cancel_external_work_may_continue",
+    "job_cancellation_settled",
     "stage_started",
     "stage_succeeded",
     "stage_failed",
@@ -131,6 +134,94 @@ class DocumentJobMinerUUpload(BaseModel):
     parse_generation: int = Field(ge=0)
 
 
+DocumentJobDeletionState = Literal["active", "delete_requested", "deleting", "delete_failed", "deleted"]
+DocumentJobDeletionItemStatus = Literal["pending", "deleting", "deleted", "already_missing", "kept", "failed"]
+DocumentJobDeletionKeepCategory = Literal[
+    "already_deleted",
+    "publication_protected",
+    "shared_resource",
+    "pending_upload",
+    "unsupported_storage",
+    "s3_kill_switch",
+    "s3_dry_run",
+    "missing_object_key",
+]
+
+
+class DocumentJobDeletionPlanItem(BaseModel):
+    """持久化于任务 payload 内的单个文件删除计划条目与最近执行状态。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_id: str
+    file_type: str | None = None
+    storage_provider: str | None = None
+    object_key: str | None = None
+    expected_checksum: str | None = None
+    version_id: str | None = None
+    action: Literal["delete", "keep"]
+    keep_category: DocumentJobDeletionKeepCategory | None = None
+    delete_status: DocumentJobDeletionItemStatus = "pending"
+    attempt_count: int = Field(default=0, ge=0)
+    claim_id: str | None = None
+    last_error_code: str | None = None
+    reason: str = ""
+    s3_receipt: dict[str, Any] | None = None
+
+
+class DocumentJobDeletionPlanRecord(BaseModel):
+    """持久化于任务 payload 内的可恢复删除状态机计划。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    plan_id: str
+    requested_by: str
+    delete_reason: str
+    requested_at: datetime
+    started_at: datetime | None = None
+    updated_at: datetime
+    completed_at: datetime | None = None
+    attempt_count: int = Field(default=0, ge=0)
+    last_error_code: str | None = None
+    items: list[DocumentJobDeletionPlanItem] = Field(default_factory=list)
+
+
+DocumentJobCancellationSettlementState = Literal["settled", "pending_settlement"]
+DocumentJobCancellationExternalSource = Literal["mineru_parse", "translation_batch"]
+
+
+class DocumentJobCancellationPropagationAction(BaseModel):
+    """单条取消传播动作的脱敏记录（不伪造上游未支持的远端取消）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_type: Literal["job_queue", "translation_batch", "mineru_provider", "translation_provider"]
+    target_id: str | None = None
+    outcome: Literal[
+        "revoked",
+        "canceled",
+        "cooperative_abort_scheduled",
+        "unsupported_by_provider",
+        "not_applicable",
+        "failed",
+    ]
+    detail: str = ""
+
+
+class DocumentJobCancellationSettlement(BaseModel):
+    """任务取消对账状态：区分“无外部在途工作已收敛”与“外部工作可能仍在继续待对账”。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: DocumentJobCancellationSettlementState = "settled"
+    external_work_may_continue: bool = False
+    requested_at: datetime
+    settled_at: datetime | None = None
+    settlement_reason: str | None = None
+    pending_external_sources: list[DocumentJobCancellationExternalSource] = Field(default_factory=list)
+    propagation_actions: list[DocumentJobCancellationPropagationAction] = Field(default_factory=list)
+
+
 class DocumentJobRecord(BaseModel):
     """一次 PDF 到 Word 业务任务；P0 先只作为 metadata 权威记录。"""
 
@@ -163,15 +254,21 @@ class DocumentJobRecord(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     retry_count: int = 0
+    failure_retry_count: StrictInt | None = Field(default=None, ge=0)
+    current_generation_retry_count: StrictInt | None = Field(default=None, ge=0)
+    manual_generation_count: StrictInt | None = Field(default=None, ge=0)
     timeout_at: datetime | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
     canceled_at: datetime | None = None
+    cancellation_settlement: DocumentJobCancellationSettlement | None = None
     archived_at: datetime | None = None
     archived_by: str | None = None
     deleted_at: datetime | None = None
     deleted_by: str | None = None
     delete_reason: str | None = None
+    deletion_state: DocumentJobDeletionState | None = None
+    deletion_plan: DocumentJobDeletionPlanRecord | None = None
     quality_status: DocumentJobQualityStatus = "pending"
     current_publication_id: str | None = None
     current_review_record_id: str | None = None
@@ -188,6 +285,18 @@ class DocumentJobRecord(BaseModel):
     request_snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def effective_deletion_state(self) -> DocumentJobDeletionState:
+        """统一推导删除状态机当前态，兼容无 deletion_state 字段的历史记录。"""
+        if self.deletion_state is not None:
+            return self.deletion_state
+        return "deleted" if self.deleted_at is not None else "active"
+
+    @property
+    def is_deleting_or_deleted(self) -> bool:
+        """只要任务已进入删除流程或已删除，即对所有非删除动作与默认列表隔离。"""
+        return self.effective_deletion_state != "active"
 
     @property
     def bound_mineru_language(self) -> str | None:

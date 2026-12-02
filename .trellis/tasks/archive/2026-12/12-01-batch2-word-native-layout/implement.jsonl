@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "单栏策略族、PAGE-001/002、TABLE-003/004、COL-003、IMAGE-001 与 RND-503 图片报告历史兼容契约。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "可恢复渲染异常白名单、failure_context、SAFE_MESSAGE_ERRORS 与翻译降级后复核追溯契约。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "新增宽表横向开关与图片双层预算配置项的边界校验与注入规则。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "最小有效定向测试、OpenAPI 一致性与文档同步纪律。"}
+{"file": ".trellis/tasks/12-01-batch2-word-native-layout/design.md", "reason": "第二批 P2-01 ~ P2-05 与 B2-06 详细架构设计、算法公式、历史兼容矩阵与不变量。"}

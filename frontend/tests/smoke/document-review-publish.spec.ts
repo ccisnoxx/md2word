@@ -459,7 +459,7 @@ test.describe("Phase 2 统一文档复核、发布闭环与就地术语提议", 
     // direct 模式翻译隔离：不出现「从此段提议术语」按钮，展示表格参考图与数值列发现
     await expect(page.getByText("Table 1. Electrical Characteristics")).toBeVisible();
     await expect(page.getByRole("button", { name: "从此段提议术语" })).toHaveCount(0);
-    await expect(page.getByText("疑似数值跨列归属发现（1 处，批准前需人工确认）")).toBeVisible();
+    await expect(page.getByText("疑似数值跨列归属发现（已展示 1 / 1 处，批准前需人工确认）")).toBeVisible();
     await expect(page.getByRole("img", { name: "Word 预览第 4 页" })).toBeVisible();
 
     // 点击表格参考图缩略图打开灯箱

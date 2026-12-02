@@ -67,13 +67,35 @@ class Settings(BaseSettings):
     oss_file_retention_days: int = 90
     pdf_upload_max_pages: int = 200
     p0_document_job_timeout_seconds: int = 1200
+    # 同一人工代次内的技术失败重试次数上限（与人工新代配额解耦）。
     p0_document_job_max_retries: int = 2
+    # 单任务人工新代（含表格值列核定同包重放）配额上限。
+    document_job_max_manual_generations: int = Field(default=5, ge=0, le=20)
+    # 单任务总代次（retry_count）绝对安全上限，防止重试与人工新代叠加失控。
+    document_job_max_total_generations: int = Field(default=20, ge=1, le=50)
     page_degradation_max_ratio: float = Field(default=0.5, gt=0, le=1)
     page_degradation_allow_single_page: bool = False
-    # 每轮都要完整重渲染，上限防止耗尽 Worker 时限；0 表示关闭渲染阶段降级。
+    # 每轮都要完整重渲染，上限防止耗尽 Worker 时限；0 表示关闭全部渲染阶段降级，同时限制页级降级轮数。
     render_degradation_max_attempts: int = Field(default=5, ge=0, le=20)
-    # 新任务默认采用纵向单栏自然重排；可通过环境变量切回 legacy_source_layout/v1。
-    default_render_layout_strategy: Literal["legacy_source_layout/v1", "single_column_flow/v1"] = "single_column_flow/v1"
+    # 单栏对象级写期兜底硬上限（与复核降级链跳数上限 32 对齐）；预检阶段可单跳批量收敛任意多坏对象。
+    render_object_degradation_max_rounds: int = Field(default=32, ge=1, le=32)
+    # 渲染阶段对象预检与降级重渲染总耗时预算（秒），避免异常大文档耗尽 Worker 时限。
+    render_degradation_time_budget_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
+    # 新任务默认采用严格纵向单栏流；可通过环境变量切回 single_column_flow/v1 或 legacy_source_layout/v1。
+    default_render_layout_strategy: Literal[
+        "legacy_source_layout/v1",
+        "single_column_flow/v1",
+        "strict_single_column/v1",
+    ] = "strict_single_column/v1"
+    # 仅在 strict_single_column/v1 下生效：超宽原生表超出纵向最小可读宽度时自动切入单表横向单栏节。
+    render_wide_table_landscape_enabled: bool = True
+    # 图片双层资源预算：入库受控缩放与渲染期组级/累计媒体守卫共用同一套阈值。
+    image_max_pixels: int = Field(default=25_000_000, ge=100_000, le=100_000_000)
+    image_max_width: int = Field(default=12_000, ge=256, le=32_768)
+    image_max_height: int = Field(default=12_000, ge=256, le=32_768)
+    image_max_decoded_bytes: int = Field(default=64 * 1024 * 1024, ge=1 * 1024 * 1024, le=512 * 1024 * 1024)
+    image_max_group_bytes: int = Field(default=32 * 1024 * 1024, ge=1 * 1024 * 1024, le=256 * 1024 * 1024)
+    docx_max_media_bytes: int = Field(default=128 * 1024 * 1024, ge=4 * 1024 * 1024, le=512 * 1024 * 1024)
     document_jobs_worker_backend: Literal["disabled", "celery", "eager"] = "disabled"
     document_table_value_pdf_binding_enabled: bool = False
     document_table_value_pdf_binding_company_allowlist: frozenset[
@@ -155,7 +177,30 @@ class Settings(BaseSettings):
     translation_provider_backend: Literal["disabled", "openai_compatible"] = "disabled"
     translation_provider_timeout_seconds: float = 120.0
     translation_provider_max_output_tokens: int = 12000
-    translation_table_context_enabled: bool = False
+    # 表格翻译上下文三态策略：默认 best_effort（单表异常/超预算仅跳过该表上下文，不拖垮整份文档）。
+    translation_table_context_mode: Literal["off", "best_effort", "strict"] = "best_effort"
+    # 兼容旧布尔环境变量：仅当未显式设置 translation_table_context_mode 时生效（true -> best_effort, false -> off）。
+    translation_table_context_enabled: bool | None = None
+    # 单张表格上下文总字符估算上限，超限时在 best_effort 模式下仅跳过该表上下文。
+    translation_table_context_max_table_chars: int = Field(default=64_000, ge=1024, le=2_000_000)
+    # 进程内大文档复核不可变 ReviewManifest 有界 LRU 缓存容量；设为 0 时立即旁路缓存。
+    review_manifest_cache_size: int = Field(default=16, ge=0, le=128)
+    # 单文件删除预留（deletion_claim）租约时长（秒），超期后允许接管续删以恢复中断删除。
+    file_deletion_claim_lease_seconds: int = Field(default=300, ge=10, le=86_400)
+    # 任务级 deleting 状态租约时长（秒），超期后允许管理员经原接口接管续删。
+    document_job_deletion_lease_seconds: int = Field(default=300, ge=10, le=86_400)
+    # 孤儿产物扫描与对账最小宽限期（秒），避免误伤正在上传或执行中的活跃对象。
+    orphan_reconciliation_grace_seconds: int = Field(default=3600, ge=0, le=2_592_000)
+    # 已取消任务外部工作未对账完成（pending_settlement）的告警阈值（秒）。
+    cancellation_settlement_alert_after_seconds: int = Field(default=600, ge=30, le=86_400)
+    # API 进程启动恢复执行模式：background（默认后台追踪）、blocking（监听前同步完成）、disabled（禁用）。
+    startup_recovery_mode: Literal["background", "blocking", "disabled"] = "background"
+    # 是否将启动恢复未就绪纳入 /health/ready 阻断项（默认关闭保兼容，生产可按需开启）。
+    startup_recovery_gate_ready: bool = False
+    # 物理上不可安全拆分的单个超限受保护翻译单元策略：默认原样保留并记录非阻断警告，strict 则失败关闭。
+    translation_oversized_item_policy: Literal["split_or_preserve", "strict"] = "split_or_preserve"
+    # 单个超长翻译单元允许内部拆分的最大分片数硬上限。
+    translation_max_chunks_per_item: int = Field(default=32, ge=2, le=256)
     ai_provider_config_path: str = "var/config/ai_provider_config.json"
     translation_debug_archive_enabled: bool = False
     translation_debug_archive_retention_days: int = 1
@@ -366,3 +411,25 @@ class Settings(BaseSettings):
             if host and host not in hosts:
                 hosts.append(host)
         return tuple(hosts)
+
+    @property
+    def effective_translation_table_context_mode(self) -> Literal["off", "best_effort", "strict"]:
+        """解析生效的表格翻译上下文三态策略，兼容旧布尔开关。"""
+        if "translation_table_context_mode" in self.model_fields_set:
+            return self.translation_table_context_mode
+        if self.translation_table_context_enabled is not None:
+            return "best_effort" if self.translation_table_context_enabled else "off"
+        return self.translation_table_context_mode
+
+    def image_resource_budget(self):
+        """构造入库与渲染共用的不可变图片资源预算。"""
+        from app.services.document_ir.mineru_package import ImageResourceBudget
+
+        return ImageResourceBudget(
+            max_image_pixels=self.image_max_pixels,
+            max_image_width=self.image_max_width,
+            max_image_height=self.image_max_height,
+            max_image_decoded_bytes=self.image_max_decoded_bytes,
+            max_image_group_bytes=self.image_max_group_bytes,
+            max_docx_media_bytes=self.docx_max_media_bytes,
+        )

@@ -283,7 +283,7 @@ def submit_review(job: Any, submission: ReviewSubmission, prior: ReviewRecord | 
         return job, None
     b = submission.binding
     reason = None
-    if job.deleted_at is not None or job.delivery_status == "published":
+    if job.is_deleting_or_deleted or job.delivery_status == "published":
         reason = "review_state_conflict"
     elif (job.retry_count != b.generation or job.result_file_id != b.result_file_id
             or receipt_identity(job) != b.receipt_sha256):

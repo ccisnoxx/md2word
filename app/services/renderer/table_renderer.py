@@ -3,16 +3,19 @@ from __future__ import annotations
 # app/services/renderer/table_renderer.py: 提供 DocumentIR Word 渲染器的 HTML 表格与表注 helper。
 
 from collections.abc import Iterator, Sequence
+import io
 import math
 import re
 from typing import Any, Literal
 import unicodedata
+from xml.etree import ElementTree as ET
+import zipfile
 
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Emu, Mm, Pt
+from docx.shared import Cm, Emu, Mm, Pt, Twips
 from docx.text.run import Run
 
 from app.conversion.docx_rules.table_expansion import expanded_table_rows, requires_table_expansion
@@ -20,8 +23,19 @@ from app.conversion.runtime.table_html_parser import HtmlCell, HtmlTable, parse_
 from app.services.document_ir.models import DocumentIRBlock
 from app.services.document_ir.table_annotations import annotation_items, is_table_context_annotation
 from app.services.renderer.block_evidence import LocalTarget, paragraph_target
-from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutStrategy
-from app.services.renderer.template_config import TemplateConfigPackage, TemplateParagraphStyleConfig
+from app.services.renderer.errors import TableRenderError
+from app.services.renderer.layout_plan import (
+    LEGACY_LAYOUT_STRATEGY,
+    SINGLE_COLUMN_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+    LayoutStrategy,
+    is_single_column_strategy,
+)
+from app.services.renderer.template_config import (
+    TemplateConfigPackage,
+    TemplateParagraphStyleConfig,
+    TemplateTableContentStyleConfig,
+)
 from app.services.tables.html_normalizer import MAX_GRID_SLOTS
 from app.services.tables.models import TableCell, TableGrid
 
@@ -35,6 +49,374 @@ TH_TAG_RE = re.compile(r"</?th\b[^>]*>", re.IGNORECASE)
 MULTI_COL_CELL_MARGIN_DXA = 60
 DENSE_MULTI_COL_CELL_MARGIN_DXA = 40
 DENSE_MULTI_COL_THRESHOLD = 10
+DEFAULT_PAGE_TB_MARGIN_EMU = 914400
+DEFAULT_PAGE_LR_MARGIN_EMU = 1143000
+A4_PORTRAIT_WIDTH_EMU = int(Mm(210))
+A4_PORTRAIT_HEIGHT_EMU = int(Mm(297))
+WIDE_TABLE_LANDSCAPE_MIN_COLUMNS = 8
+MIN_READABLE_COL_EMU = int(Mm(10))
+MAX_READABLE_COL_EMU = int(Mm(38))
+DEFAULT_TABLE_FONT_SIZE_PT = 9.0
+ROW_SPLIT_HEIGHT_RATIO = 0.35
+ROW_SPLIT_MIN_LINES = 6
+ROW_MUST_SPLIT_HEIGHT_RATIO = 0.75
+MERGED_ROW_MUST_SPLIT_HEIGHT_RATIO = 0.65
+_DEFAULT_CELL_MARGIN_DXA = 108
+_CELL_VERTICAL_PADDING_EMU = int(Twips(80))
+_W_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+MAX_TRANSCRIPT_ROWS = 200
+MAX_TRANSCRIPT_CHARS = 16_000
+TRANSCRIPT_TRUNCATED_NOTICE = "【转录内容超出上限已截断，完整内容请对照原 PDF】"
+_TRANSCRIPT_UNSAFE_TAGS = frozenset({"script", "style", "noscript", "iframe", "object", "embed", "svg"})
+_XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _quantize_twip_emu(value: int) -> int:
+    """将 EMU 尺寸量化至 OOXML 整数 twip 精度，确保计划、写入与持久化 XML 读回逐 EMU 一致。"""
+    return int(Twips(Emu(int(value)).twips))
+
+
+def template_section_margins_emu(template_content: bytes | None) -> tuple[int, int, int, int]:
+    """读取模板 DOCX 首节默认页边距 (top, bottom, left, right)（EMU），缺省回退 Word/python-docx 默认值（上下 1 英寸、左右 1.25 英寸）。"""
+    default = (
+        DEFAULT_PAGE_TB_MARGIN_EMU,
+        DEFAULT_PAGE_TB_MARGIN_EMU,
+        DEFAULT_PAGE_LR_MARGIN_EMU,
+        DEFAULT_PAGE_LR_MARGIN_EMU,
+    )
+    if not template_content:
+        return default
+    try:
+        with zipfile.ZipFile(io.BytesIO(template_content)) as archive:
+            root = ET.fromstring(archive.read("word/document.xml"))
+    except (zipfile.BadZipFile, KeyError, ET.ParseError):
+        return default
+    sect_pr = root.find(".//w:sectPr", _W_NS)
+    if sect_pr is None:
+        return default
+    pg_mar = sect_pr.find("w:pgMar", _W_NS)
+    if pg_mar is None:
+        return default
+
+    def _side(name: str, fallback: int) -> int:
+        raw = pg_mar.get(qn(f"w:{name}"))
+        if raw is not None and raw.lstrip("-").isdigit():
+            return max(0, int(Twips(int(raw))))
+        return fallback
+
+    return (
+        _side("top", DEFAULT_PAGE_TB_MARGIN_EMU),
+        _side("bottom", DEFAULT_PAGE_TB_MARGIN_EMU),
+        _side("left", DEFAULT_PAGE_LR_MARGIN_EMU),
+        _side("right", DEFAULT_PAGE_LR_MARGIN_EMU),
+    )
+
+
+def section_usable_dimensions_emu(
+    page_setup: Any,
+    *,
+    landscape: bool,
+    template_margins_emu: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int]:
+    """根据页面配置与模板默认边距计算单栏正文可用宽高（EMU），与 page_layout_renderer 完全同构。"""
+    def _get(name: str) -> float | None:
+        return page_setup.get(name) if isinstance(page_setup, dict) else getattr(page_setup, name, None)
+
+    raw_w = _get("page_width_cm")
+    raw_h = _get("page_height_cm")
+    portrait_w = _quantize_twip_emu(int(Cm(raw_w))) if raw_w is not None else _quantize_twip_emu(A4_PORTRAIT_WIDTH_EMU)
+    portrait_h = _quantize_twip_emu(int(Cm(raw_h))) if raw_h is not None else _quantize_twip_emu(A4_PORTRAIT_HEIGHT_EMU)
+    short_side, long_side = min(portrait_w, portrait_h), max(portrait_w, portrait_h)
+    page_w = long_side if landscape else short_side
+    page_h = short_side if landscape else long_side
+
+    default_top, default_bottom, default_left, default_right = (
+        template_margins_emu
+        if template_margins_emu is not None
+        else (
+            DEFAULT_PAGE_TB_MARGIN_EMU,
+            DEFAULT_PAGE_TB_MARGIN_EMU,
+            DEFAULT_PAGE_LR_MARGIN_EMU,
+            DEFAULT_PAGE_LR_MARGIN_EMU,
+        )
+    )
+    top = _quantize_twip_emu(int(Cm(_get("top_margin")))) if _get("top_margin") is not None else default_top
+    bottom = _quantize_twip_emu(int(Cm(_get("bottom_margin")))) if _get("bottom_margin") is not None else default_bottom
+    left = _quantize_twip_emu(int(Cm(_get("left_margin")))) if _get("left_margin") is not None else default_left
+    right = _quantize_twip_emu(int(Cm(_get("right_margin")))) if _get("right_margin") is not None else default_right
+    return max(1, page_w - left - right), max(1, page_h - top - bottom)
+
+
+def section_usable_dimensions_from_sect_pr(sect_pr: Any) -> tuple[tuple[int, int], tuple[int, int]]:
+    """从实际 DOCX 节 XML 反推同一页面的纵向与横向单栏正文可用宽高（EMU），供持久化验真复用。"""
+    pg_sz = sect_pr.find("w:pgSz", _W_NS)
+    pg_mar = sect_pr.find("w:pgMar", _W_NS)
+    if pg_sz is None or pg_mar is None:
+        return (
+            section_usable_dimensions_emu({}, landscape=False),
+            section_usable_dimensions_emu({}, landscape=True),
+        )
+    w_emu = int(Twips(int(pg_sz.get(qn("w:w")))))
+    h_emu = int(Twips(int(pg_sz.get(qn("w:h")))))
+    short_side, long_side = min(w_emu, h_emu), max(w_emu, h_emu)
+    top = int(Twips(int(pg_mar.get(qn("w:top"), "1440"))))
+    bottom = int(Twips(int(pg_mar.get(qn("w:bottom"), "1440"))))
+    left = int(Twips(int(pg_mar.get(qn("w:left"), "1800"))))
+    right = int(Twips(int(pg_mar.get(qn("w:right"), "1800"))))
+    portrait = (max(1, short_side - left - right), max(1, long_side - top - bottom))
+    landscape = (max(1, long_side - left - right), max(1, short_side - top - bottom))
+    return portrait, landscape
+
+
+def estimate_table_min_readable_width_emu(
+    grids: Sequence[TableGrid],
+    columns: int,
+    *,
+    font_size_pt: float,
+    cell_margin_dxa: int | None,
+) -> int:
+    """计算密集多列表的最小可读总宽（EMU），用于严格单栏下的单表横向单栏节预算判定。"""
+    if columns < WIDE_TABLE_LANDSCAPE_MIN_COLUMNS:
+        return 0
+    half_em_emu = max(1.0, font_size_pt * 12700.0 * 0.54)
+    margin_emu = int(Twips((cell_margin_dxa if cell_margin_dxa is not None else _DEFAULT_CELL_MARGIN_DXA) * 2))
+    max_unbreakable = [0] * columns
+    max_short_line = [0] * columns
+    for grid in grids:
+        for cell in grid.cells:
+            if cell.colspan != 1 or not (0 <= cell.column < columns):
+                continue
+            raw_text = cell_runs_plain_text(cell.runs).strip()
+            if not raw_text:
+                continue
+            for raw_line in raw_text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                line_w = weighted_text_length(line)
+                if line_w <= 20 and line_w > max_short_line[cell.column]:
+                    max_short_line[cell.column] = line_w
+                for token in line.split():
+                    tok_w = weighted_text_length(token)
+                    if tok_w > max_unbreakable[cell.column]:
+                        max_unbreakable[cell.column] = tok_w
+    total_emu = 0
+    for col in range(columns):
+        token_chars = min(max(max_unbreakable[col], int(max_short_line[col] * 0.75)), 18)
+        needed = int(round((token_chars + 1.5) * half_em_emu)) + margin_emu
+        total_emu += max(MIN_READABLE_COL_EMU, min(MAX_READABLE_COL_EMU, needed))
+    return total_emu
+
+
+def estimate_wrapped_line_count(text: str, *, cell_inner_width_emu: int, font_size_pt: float) -> int:
+    """结合单元格实际内宽、字号与中英文折行特性，确定性估算文本折行行数。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return 1
+    half_em_emu = max(1.0, font_size_pt * 12700.0 * 0.54)
+    capacity = max(2.0, cell_inner_width_emu / half_em_emu)
+    total_lines = 0
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
+            total_lines += 1
+            continue
+        cur_w = 0.0
+        lines_in_para = 1
+        index = 0
+        length = len(line)
+        while index < length:
+            ch = line[index]
+            if ch.isspace():
+                if cur_w > 0.0 and cur_w + 1.0 <= capacity:
+                    cur_w += 1.0
+                elif cur_w > 0.0:
+                    lines_in_para += 1
+                    cur_w = 0.0
+                index += 1
+                continue
+            if unicodedata.east_asian_width(ch) in {"W", "F"}:
+                if cur_w > 0.0 and cur_w + 2.0 > capacity:
+                    lines_in_para += 1
+                    cur_w = 2.0
+                else:
+                    cur_w += 2.0
+                index += 1
+                continue
+            end = index
+            token_w = 0.0
+            while end < length and not line[end].isspace() and unicodedata.east_asian_width(line[end]) not in {"W", "F"}:
+                token_w += 1.0
+                end += 1
+            if cur_w == 0.0:
+                if token_w <= capacity:
+                    cur_w = token_w
+                else:
+                    extra = int(math.ceil(token_w / capacity)) - 1
+                    lines_in_para += extra
+                    rem = token_w - extra * capacity
+                    cur_w = rem if rem > 0 else capacity
+            elif cur_w + token_w <= capacity:
+                cur_w += token_w
+            else:
+                lines_in_para += 1
+                if token_w <= capacity:
+                    cur_w = token_w
+                else:
+                    extra = int(math.ceil(token_w / capacity)) - 1
+                    lines_in_para += extra
+                    rem = token_w - extra * capacity
+                    cur_w = rem if rem > 0 else capacity
+            index = end
+        total_lines += lines_in_para
+    return max(1, total_lines)
+
+
+def plan_row_cant_split_by_layout(
+    fragment_plans: Sequence[Any],
+    header_rows: int,
+    *,
+    column_widths_emu: Sequence[int],
+    cell_margin_dxa: int | None,
+    font_size_pt: float,
+    line_spacing: float,
+    usable_height_emu: int,
+) -> tuple[bool, ...]:
+    """结合最终列宽、单元格边距、字号与页面可用高度估算逐行高度并决策 cantSplit。"""
+    rendered = [item for item in fragment_plans if item.render is not None and item.status != "header_only"]
+    total_rows = max((item.output_end for item in rendered), default=0)
+    if total_rows <= 0:
+        return ()
+    flags = [True] * total_rows
+    margin_lr_emu = int(Twips((cell_margin_dxa if cell_margin_dxa is not None else _DEFAULT_CELL_MARGIN_DXA) * 2))
+    line_height_emu = max(1.0, font_size_pt * 12700.0 * max(1.15, line_spacing))
+    split_height_emu = usable_height_emu * ROW_SPLIT_HEIGHT_RATIO
+    must_split_height_emu = usable_height_emu * ROW_MUST_SPLIT_HEIGHT_RATIO
+    merged_must_split_emu = usable_height_emu * MERGED_ROW_MUST_SPLIT_HEIGHT_RATIO
+
+    for fragment in rendered:
+        for source_row, owners in iter_grid_rows(fragment.render.grid, block_index=fragment.block_index):
+            if source_row < fragment.removed_header_rows:
+                continue
+            output_row = fragment.output_start + source_row - fragment.removed_header_rows
+            if output_row < header_rows or output_row >= total_rows:
+                continue
+            has_vmerge = any(owner.rowspan > 1 for owner in owners)
+            max_cell_lines = 1
+            max_cell_height_emu = 0.0
+            max_vmerge_total_emu = 0.0
+            for owner in owners:
+                span_width = sum(column_widths_emu[owner.column : owner.column + owner.colspan])
+                inner_width = max(int(Mm(4)), span_width - margin_lr_emu)
+                text = cell_runs_plain_text(owner.runs).strip()
+                lines = estimate_wrapped_line_count(text, cell_inner_width_emu=inner_width, font_size_pt=font_size_pt)
+                cell_height = lines * line_height_emu + _CELL_VERTICAL_PADDING_EMU
+                if owner.rowspan > 1:
+                    if cell_height > max_vmerge_total_emu:
+                        max_vmerge_total_emu = cell_height
+                    # 跨行合并单元格高度保守按 rowspan 均摊至当前行，避免短合并行被误拆。
+                    per_row_height = cell_height / owner.rowspan
+                    if per_row_height > max_cell_height_emu:
+                        max_cell_height_emu = per_row_height
+                else:
+                    if lines > max_cell_lines:
+                        max_cell_lines = lines
+                    if cell_height > max_cell_height_emu:
+                        max_cell_height_emu = cell_height
+            if has_vmerge:
+                # 常规短纵向合并行保持不可拆；仅当本行独立高度或合并单元格总高明显逼近整页时放开分页。
+                allow_split = (
+                    max_cell_height_emu >= merged_must_split_emu
+                    or max_vmerge_total_emu >= must_split_height_emu
+                )
+            else:
+                allow_split = (
+                    max_cell_height_emu >= must_split_height_emu
+                    or max_cell_height_emu >= split_height_emu
+                    or max_cell_lines >= ROW_SPLIT_MIN_LINES
+                )
+            flags[output_row] = not allow_split
+    return tuple(flags)
+
+
+def compute_table_layout_policy_dict(
+    unit: Any,
+    *,
+    table_content_style: Any,
+    layout_strategy: LayoutStrategy,
+    portrait_usable: tuple[int, int],
+    landscape_usable: tuple[int, int],
+    wide_table_landscape_enabled: bool,
+) -> dict[str, Any] | None:
+    """为单栏策略族的逻辑原生表计算唯一冻结的表格排版策略；旧策略返回 None 保持零漂移。"""
+    if not is_single_column_strategy(layout_strategy):
+        return None
+    style_obj = (
+        TemplateTableContentStyleConfig.model_validate(table_content_style)
+        if isinstance(table_content_style, dict)
+        else table_content_style
+    )
+    probe_config = TemplateConfigPackage(table_content=style_obj)
+    resolved_config = table_config_for_columns(probe_config, unit.columns)
+    resolved_style = resolved_config.table_content
+    cell_margin_dxa = single_column_cell_margin_dxa(unit.columns)
+    font_size_pt = resolved_style.font_size
+    estimate_font_pt = (
+        font_size_pt
+        if font_size_pt is not None
+        else (
+            EXTRA_COMPACT_TABLE_FONT_SIZE
+            if unit.columns >= 9
+            else COMPACT_TABLE_FONT_SIZE
+            if unit.columns >= WIDE_TABLE_COLUMN_COUNT
+            else DEFAULT_TABLE_FONT_SIZE_PT
+        )
+    )
+    unit_grids = [fragment.render.grid for fragment in unit.fragments if fragment.render is not None]
+    page_orientation: Literal["portrait", "landscape"] = "portrait"
+    usable_w, usable_h = portrait_usable
+    wide_table_warning = False
+    if layout_strategy == STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY and wide_table_landscape_enabled:
+        min_readable_w = estimate_table_min_readable_width_emu(
+            unit_grids,
+            unit.columns,
+            font_size_pt=estimate_font_pt,
+            cell_margin_dxa=cell_margin_dxa,
+        )
+        if min_readable_w > portrait_usable[0]:
+            page_orientation = "landscape"
+            usable_w, usable_h = landscape_usable
+            if min_readable_w > landscape_usable[0]:
+                wide_table_warning = True
+                cell_margin_dxa = DENSE_MULTI_COL_CELL_MARGIN_DXA
+                if resolved_style.min_font_size is not None:
+                    min_half_pt = math.ceil(resolved_style.min_font_size * 2) / 2
+                    font_size_pt = min(font_size_pt, min_half_pt) if font_size_pt is not None else min_half_pt
+                    estimate_font_pt = font_size_pt
+    column_widths_emu = content_driven_column_widths(unit_grids, unit.columns, usable_w)
+    row_cant_split = list(
+        plan_row_cant_split_by_layout(
+            unit.fragments,
+            unit.header_rows,
+            column_widths_emu=column_widths_emu,
+            cell_margin_dxa=cell_margin_dxa,
+            font_size_pt=estimate_font_pt,
+            line_spacing=resolved_style.line_spacing or 1.0,
+            usable_height_emu=usable_h,
+        )
+    )
+    return {
+        "policy_version": "table-layout-policy/v1",
+        "width_strategy": "content_driven",
+        "page_orientation": page_orientation,
+        "usable_width_emu": int(usable_w),
+        "column_widths_emu": [int(w) for w in column_widths_emu],
+        "header_rows": int(unit.header_rows),
+        "row_cant_split": row_cant_split,
+        "cell_margin_dxa": cell_margin_dxa,
+        "font_size_pt": font_size_pt,
+        "wide_table_warning": wide_table_warning,
+    }
 
 
 def weighted_text_length(text: str) -> int:
@@ -139,6 +521,107 @@ def prepare_table_input(block: DocumentIRBlock, config: TemplateConfigPackage):
     return model, strategy
 
 
+def _sanitize_transcript_cell(text: str) -> str:
+    """清除 XML 1.0 非法控制字符与孤立代理项，并折叠多余空白。"""
+    cleaned = _XML_ILLEGAL_CHARS_RE.sub("", text or "")
+    return " ".join(cleaned.split())
+
+
+def extract_editable_table_transcript(html: str | None) -> list[str]:
+    """从结构异常的表格 HTML 确定性提取 | 分隔逐行纯文本转录，供 Word 文本转表格与人工校对。"""
+    if not isinstance(html, str) or not html.strip():
+        return []
+    from bs4 import BeautifulSoup, NavigableString, Tag
+
+    soup = BeautifulSoup(html, "html.parser")
+    for unsafe in list(soup.find_all(_TRANSCRIPT_UNSAFE_TAGS)):
+        unsafe.decompose()
+
+    def _direct_cell_text(cell: Tag) -> str:
+        parts: list[str] = []
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, NavigableString):
+                parts.append(str(node))
+                return
+            if not isinstance(node, Tag):
+                return
+            # 嵌套子表由外层行循环单独提取，避免子表单元格被重复拼进父格。
+            if node.name == "table" and node is not cell:
+                return
+            if node.name == "br":
+                parts.append(" ")
+                return
+            for child in node.children:
+                _walk(child)
+
+        _walk(cell)
+        return _sanitize_transcript_cell("".join(parts))
+
+    raw_lines: list[str] = []
+    rows = soup.find_all("tr")
+    if rows:
+        for tr in rows:
+            cells = [cell for cell in tr.find_all(["th", "td"]) if cell.find_parent("tr") is tr]
+            if not cells:
+                continue
+            values = [_direct_cell_text(cell) for cell in cells]
+            if any(values):
+                raw_lines.append(" | ".join(values))
+    if not raw_lines:
+        for line in soup.get_text("\n").splitlines():
+            cleaned = _sanitize_transcript_cell(line)
+            if cleaned:
+                raw_lines.append(cleaned)
+    if not raw_lines:
+        return []
+
+    lines: list[str] = []
+    used_chars = 0
+    truncated = False
+    for line in raw_lines:
+        if len(lines) >= MAX_TRANSCRIPT_ROWS:
+            truncated = True
+            break
+        remaining = MAX_TRANSCRIPT_CHARS - used_chars
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(line) > remaining:
+            piece = line[:remaining].rstrip()
+            if piece:
+                lines.append(piece)
+                used_chars += len(piece)
+            truncated = True
+            break
+        lines.append(line)
+        used_chars += len(line)
+    if truncated:
+        lines.append(TRANSCRIPT_TRUNCATED_NOTICE)
+    return lines
+
+
+def table_editable_transcript_lines(block: DocumentIRBlock) -> list[str]:
+    """读取已持久化到 block.text 的可编辑表格转录行。"""
+    if not isinstance(block.text, str) or not block.text.strip():
+        return []
+    return [line for line in block.text.splitlines() if line.strip()]
+
+
+def table_editable_transcript_notice_text(block: DocumentIRBlock, *, translated: bool = False) -> str:
+    """生成失败表可编辑逐格转录回退的确定性可见阻断提示，供渲染器与证据校验共用。"""
+    page_hint = f"第 {block.page_index + 1} 页" if block.page_index is not None else "未知页"
+    if translated:
+        return (
+            f"【原 PDF {page_hint}表格结构异常，已保留可编辑文本转录（| 分隔，可在 Word 中一键“文本转换成表格”），"
+            "译文未按原表结构完整回填，请对照原 PDF 核对后再排版】"
+        )
+    return (
+        f"【原 PDF {page_hint}表格结构异常，已保留可编辑文本转录（| 分隔，可在 Word 中一键“文本转换成表格”），"
+        "请对照原 PDF 核对后再排版】"
+    )
+
+
 def table_missing_notice_text(block: DocumentIRBlock, *, translated: bool = False) -> str:
     """生成无可用源图坏表的确定性可见缺失提示，供渲染器与证据校验共用。"""
     page_hint = f"第 {block.page_index + 1} 页" if block.page_index is not None else "未知页"
@@ -189,17 +672,6 @@ def table_config_for_columns(
         return template_config
     table_content = template_config.table_content.model_copy(update=style_updates)
     return template_config.model_copy(update={"table_content": table_content})
-
-
-class TableRenderError(ValueError):
-    """仅投影固定原因和当前 IR 数组索引，不回显 HTML、任意 ID 或内部异常。"""
-
-    def __init__(self, code: Literal["table_render_input", "table_render_geometry", "table_render_failed",
-                                     "table_build_limit", "table_html_encoding", "table_html_unsupported_structure"],
-                 *, block_index: int) -> None:
-        self.code = code
-        self.block_index = block_index
-        super().__init__(f"表格渲染失败：{code}，块索引={block_index}。")
 
 
 def iter_grid_rows(grid: TableGrid, *, block_index: int) -> Iterator[tuple[int, list[TableCell]]]:
@@ -289,14 +761,29 @@ class WordTableRendererMixin:
         )
         if table_strategy == "fallback":
             if block.metadata.get("missing_asset_notice") is True:
-                paragraph = document.add_paragraph()
-                self._fill_paragraph(
-                    paragraph,
-                    table_missing_notice_text(block, translated=translated),
-                    template_config.table_note,
-                    terminology=None,
-                )
-                targets.append(paragraph_target(paragraph, "body"))
+                if block.metadata.get("editable_table_transcript") is True:
+                    notice_paragraph = document.add_paragraph()
+                    self._fill_paragraph(
+                        notice_paragraph,
+                        table_editable_transcript_notice_text(block, translated=translated),
+                        template_config.table_note,
+                        terminology=None,
+                    )
+                    targets.append(paragraph_target(notice_paragraph, "body"))
+                    for line in table_editable_transcript_lines(block):
+                        row_paragraph = document.add_paragraph()
+                        self._apply_paragraph_style(row_paragraph, template_config.normal)
+                        self._add_text_run(row_paragraph, line, template_config.normal)
+                        targets.append(paragraph_target(row_paragraph, "body"))
+                else:
+                    paragraph = document.add_paragraph()
+                    self._fill_paragraph(
+                        paragraph,
+                        table_missing_notice_text(block, translated=translated),
+                        template_config.table_note,
+                        terminology=None,
+                    )
+                    targets.append(paragraph_target(paragraph, "body"))
             elif not preserve_positions or block.caption_text_alias_index is None:
                 self._set_formula_source(document, block.id, "text")
                 paragraph = document.add_paragraph()
@@ -427,6 +914,7 @@ class WordTableRendererMixin:
         *,
         column_widths: Sequence[int] | None = None,
         single_column_flow: bool = False,
+        cell_margin_dxa: int | None = None,
     ) -> Any:
         table = document.add_table(rows=rows, cols=cols)
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -444,7 +932,7 @@ class WordTableRendererMixin:
             self._set_table_borders(table, template_config.table_style.border_color)
         if single_column_flow:
             self._set_table_fixed_layout(table)
-            margin_dxa = single_column_cell_margin_dxa(cols)
+            margin_dxa = cell_margin_dxa if cell_margin_dxa is not None else single_column_cell_margin_dxa(cols)
             if margin_dxa is not None:
                 self._set_table_cell_margins(table, left_right_dxa=margin_dxa, top_bottom_dxa=40)
         self._configure_data_table_rows(table)
@@ -750,9 +1238,15 @@ class WordTableRendererMixin:
             label_run = paragraph.add_run(placeholder_label(binding) + "\n" + source_label(binding) + "\n")
             self._apply_run_style(label_run, config.table_note)
             try:
+                self._reserve_docx_media_bytes(context, len(content))
                 shape = paragraph.add_run().add_picture(io.BytesIO(content), width=self._available_table_width(document))
                 shape._inline.docPr.set("descr", binding.placeholder_id)
-            except Exception:
+            except TablePlaceholderError:
+                raise
+            except Exception as error:
+                from app.services.document_ir.integrity import DocumentIntegrityError
+                if isinstance(error, DocumentIntegrityError):
+                    raise
                 raise TablePlaceholderError("table_placeholder_integrity_failed") from None
             end = OxmlElement("w:bookmarkEnd")
             end.set(qn("w:id"), str(2_000_000 + index))

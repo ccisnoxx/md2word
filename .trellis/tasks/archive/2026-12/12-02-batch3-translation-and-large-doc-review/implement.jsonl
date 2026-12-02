@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/backend/translation-integrity-validator.md", "reason": "TR-403 翻译完整性证据结构、source_sha256/restored_sha256 与非漂移契约。"}
+{"file": ".trellis/spec/backend/translation-batch-lifecycle.md", "reason": "翻译批次树校验、单 item 批语义、attempt_count 与 source_item_ledger 不可破坏边界。"}
+{"file": ".trellis/spec/backend/protected-token-codec.md", "reason": "受保护技术 token 与公式跨度定义，确保 item_splitter 绝不劈裂保护区间。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "新增翻译超长策略、表格上下文三态配置、复核 Manifest 缓存大小的配置校验与兼容规则。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "脱敏错误码白名单、非阻断警告码与局部组件降级契约。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "定向最小测试、OpenAPI 同步与文档一致性纪律。"}
+{"file": ".trellis/spec/frontend/ui-quality-guidelines.md", "reason": "前端复核工作台与人工核定抽屉交互、状态分流与组件规范。"}
+{"file": ".trellis/tasks/12-02-batch3-translation-and-large-doc-review/design.md", "reason": "第三批 P1-05/P1-06/P2-06/P2-07/P2-08 详细架构设计、5 条红线与兼容回滚矩阵。"}

@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/word-generation-rules.md", "reason": "P1-01 严格单栏策略与既有单栏/旧版布局合同、P1-02/03 渲染期降级边界与 V7 缺失资产底线。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "P1-03 可恢复渲染异常白名单、failure_context 脱敏、SAFE_MESSAGE_ERRORS 与翻译降级后复核一致性合同。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "P1-01/02/04 新增运行时配置项默认值、边界校验与 Worker 消费一致性。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "P1-04 零 DDL 迁移在 file/sqlite/mysql 三套仓储中持久化与推导代次计数器。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "最小有效定向测试、OpenAPI 快照同步与无 GitHub CI 门禁约束。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "核对配置、仓储、用例、API 响应、OpenAPI 与前端展示跨层一致性。"}
+{"file": ".trellis/tasks/12-01-batch1-product-contract-and-failure-boundary/design.md", "reason": "第一批 P1-01 ~ P1-04 详细技术设计与唯一 Owner 边界。"}

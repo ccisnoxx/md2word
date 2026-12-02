@@ -59,6 +59,8 @@ class TranslationCallAuditRecorder:
         *,
         duration_ms: int,
         integrity: TranslationIntegrityEvidence | None = None,
+        chunk_execution: dict | None = None,
+        table_context_summary: dict | None = None,
     ) -> None:
         """保存成功调用的 metadata-only 审计记录，并按任务开关保存全文归档。"""
 
@@ -72,10 +74,13 @@ class TranslationCallAuditRecorder:
             error=None,
             integrity=integrity,
             publication_provenance=result.publication_provenance,
+            chunk_execution=chunk_execution,
+            table_context_summary=table_context_summary,
         )
         self._write_debug_archive(
             call_id=call_id, request=request, result=result, error=None,
             publication_provenance=result.publication_provenance,
+            chunk_execution=chunk_execution,
         )
 
     def record_failure(
@@ -86,6 +91,8 @@ class TranslationCallAuditRecorder:
         error: Exception,
         duration_ms: int,
         integrity: TranslationIntegrityEvidence | None = None,
+        chunk_execution: dict | None = None,
+        table_context_summary: dict | None = None,
     ) -> None:
         """保存失败调用的 metadata-only 审计记录，必要时保留全文现场。"""
 
@@ -125,10 +132,13 @@ class TranslationCallAuditRecorder:
             error=error_payload,
             integrity=integrity,
             publication_provenance=publication_provenance,
+            chunk_execution=chunk_execution,
+            table_context_summary=table_context_summary,
         )
         self._write_debug_archive(
             call_id=call_id, request=request, result=result, error=error_payload,
             publication_provenance=publication_provenance,
+            chunk_execution=chunk_execution,
         )
 
     def _new_call_id(self) -> str:
@@ -147,6 +157,8 @@ class TranslationCallAuditRecorder:
         error: dict | None,
         integrity: TranslationIntegrityEvidence | None,
         publication_provenance: dict | None,
+        chunk_execution: dict | None = None,
+        table_context_summary: dict | None = None,
     ) -> None:
         provider = self._provider_summary(publication_provenance)
         payload = {
@@ -177,6 +189,10 @@ class TranslationCallAuditRecorder:
             "duration_ms": duration_ms,
             "created_at": utc_now().isoformat(),
         }
+        if chunk_execution is not None:
+            payload["chunk_execution"] = dict(chunk_execution)
+        if table_context_summary is not None:
+            payload["table_context"] = dict(table_context_summary)
         record = self.file_service.register_generated_content(
             tenant_id=self.job.tenant_id,
             company_id=self.job.company_id,
@@ -209,6 +225,7 @@ class TranslationCallAuditRecorder:
         result: TranslationProviderResult | None,
         error: dict | None,
         publication_provenance: dict | None,
+        chunk_execution: dict | None = None,
     ) -> None:
         if not self.save_full_text:
             return
@@ -225,6 +242,8 @@ class TranslationCallAuditRecorder:
             "error": error,
             "created_at": utc_now().isoformat(),
         }
+        if chunk_execution is not None:
+            payload["chunk_execution"] = dict(chunk_execution)
         expires_at = utc_now() + timedelta(days=max(1, self.settings.translation_debug_archive_retention_days))
         record = self.file_service.register_generated_content(
             tenant_id=self.job.tenant_id,

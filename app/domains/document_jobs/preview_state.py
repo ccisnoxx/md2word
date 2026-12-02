@@ -168,7 +168,7 @@ def matches_source(job: Any, request: PreviewClaimRequest, now: datetime) -> boo
         job.retry_count == request.generation and receipt is not None
         and receipt.file.id == request.result_file_id and receipt.file.checksum_sha256 == request.docx_sha256
         and receipt.generation == request.generation and receipt.file.expires_at is not None
-        and receipt.file.expires_at > now and job.deleted_at is None and job.archived_at is None
+        and receipt.file.expires_at > now and not job.is_deleting_or_deleted and job.archived_at is None
         and job.delivery_status != "published"
         and ((job.status == "succeeded" and job.stage == "completed" and job.result_file_id == request.result_file_id)
              if request.independent else (job.status == "running" and job.stage == "uploading"
@@ -436,7 +436,7 @@ def current_preview_ids(job: Any) -> set[str]:
     state = job.word_preview_state
     receipt = job.prepared_result
     if (state is None or receipt is None or job.status != "succeeded" or job.stage != "completed"
-            or job.deleted_at is not None or state.source_generation != job.retry_count
+            or job.is_deleting_or_deleted or state.source_generation != job.retry_count
             or state.source_result_file_id != job.result_file_id or receipt.file.id != job.result_file_id
             or state.source_docx_sha256 != receipt.file.checksum_sha256):
         return set()

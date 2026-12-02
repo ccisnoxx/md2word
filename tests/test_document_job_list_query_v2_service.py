@@ -253,20 +253,22 @@ class DocumentJobListV2ServiceTests(TestCase):
             app.dependency_overrides[get_runtime] = lambda: SimpleNamespace(document_job_use_cases=service)
             app.dependency_overrides[require_current_user] = lambda: USER
             with TestClient(app) as client, patch.object(jobs, "list_document_jobs", side_effect=AssertionError("不得全量读取")), patch.object(
-                DocumentJobRecord, "model_validate_json", wraps=DocumentJobRecord.model_validate_json) as decode, patch_use_case_clock(return_value=NOW):
+                DocumentJobRecord, "model_validate_json", wraps=DocumentJobRecord.model_validate_json) as decode_json, patch.object(
+                DocumentJobRecord, "model_validate", wraps=DocumentJobRecord.model_validate) as decode, patch_use_case_clock(return_value=NOW):
                 response = client.get("/api/v1/document-jobs", params={"translation_qa_status": "approved", "page_size": 1})
                 self.assertEqual(response.status_code, 200, response.text)
                 payload = response.json()
                 self.assertEqual(payload["total"], 1)
                 self.assertEqual(payload["items"][0]["review_status"], "approved")
                 self.assertIn("publish", payload["items"][0]["available_actions"])
-                self.assertEqual(decode.call_count, len(payload["items"]))
+                self.assertEqual(decode_json.call_count + decode.call_count, len(payload["items"]))
+                decode_json.reset_mock()
                 decode.reset_mock()
                 response = client.get("/api/v1/document-jobs", params={"translation_qa_status": "approved", "page": 99, "page_size": 1})
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.json()["items"], [])
                 self.assertEqual(response.json()["total"], 1)
-                self.assertEqual(decode.call_count, 0)
+                self.assertEqual(decode_json.call_count + decode.call_count, 0)
 
 
 from tests.document_job_list_query_v2_publication_fixtures import V2PublicationFixture
@@ -303,6 +305,11 @@ class DocumentJobListV2PublicationTests(V2PublicationFixture, TestCase):
 
     def test_modern_table_layout_risk_remains_pending_and_cannot_publish(self):
         with self.runtime(quality="passed", pages=True) as (runtime, execution, provider, job, user, client, headers):
+            # 显式使用 legacy_source_layout/v1 验证未分类表格布局风险仍保持 pending 且不可发布。
+            job = runtime.document_job_repository.update_document_job(
+                job.id,
+                request_snapshot={**job.request_snapshot, "layout_strategy": "legacy_source_layout/v1"},
+            )
             job = self.install_publication_resources(runtime, execution, job)
             job = execution.execute_job(job.id)
             self.assertEqual(job.status, "succeeded", job.error_message)

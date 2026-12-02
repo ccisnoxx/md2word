@@ -15,6 +15,7 @@ from app.domains.translation.integrity import TranslationIntegrityError
 from app.services.document_ir.artifact_validator import MinerUArtifactValidationError
 from app.services.document_ir.integrity import DocumentIntegrityError
 from app.services.document_ir.table_placeholder import TablePlaceholderError
+from app.services.renderer.errors import RecoverableRenderError
 from app.services.renderer.render_event_summary import build_renderer_event_summary
 from app.services.renderer.table_renderer import TableRenderError
 from app.services.failure_context import FAILURE_CONTEXT_ATTRIBUTE
@@ -24,8 +25,8 @@ from app.services.tables.quality import TableValidationError
 
 
 # 消息只由固定错误码或固定文本构造的异常；其消息可原样作为任务 error_message。
-SAFE_MESSAGE_ERRORS = (MinerUArtifactValidationError, TablePlaceholderError, TableRenderError, TableBuildError,
-                       TableEvidenceError, TableValidationError, TranslationIntegrityError)
+SAFE_MESSAGE_ERRORS = (MinerUArtifactValidationError, TablePlaceholderError, RecoverableRenderError, TableRenderError,
+                       TableBuildError, TableEvidenceError, TableValidationError, TranslationIntegrityError)
 _EXPECTED_WORKER_ERRORS = (ApplicationError, FileNotFoundError, OSError, ValueError, RuntimeError, MinerUError, zipfile.BadZipFile)
 
 

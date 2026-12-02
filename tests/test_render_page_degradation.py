@@ -24,6 +24,8 @@ from app.services.document_ir.artifact_validator import DEFERRABLE_ISSUE_CODES
 from app.services.document_ir.page_degradation import (
     DEGRADED_REASON_LABELS, NOTICE_RESERVE_EMU, PageDegradationPolicy, drop_degraded_table_groups, replace_degraded_pages,
 )
+from app.services.renderer.errors import RecoverableRenderError
+from app.services.renderer.layout_plan import LEGACY_LAYOUT_STRATEGY
 from app.services.renderer.render_evidence_validation import validate_render_result
 from app.services.renderer.table_renderer import TableRenderError
 from app.services.document_ir.table_placeholder import PdfCropSource, checksum
@@ -46,9 +48,11 @@ def _zip(blocks):
     return buffer.getvalue()
 
 
-def _failing_on(*texts, error=ValueError):
+def _failing_on(*texts, error=None):
     def failing(renderer, document, block, *args, **kwargs):
         if block.text in texts:
+            if error is None:
+                raise RecoverableRenderError("block_render_failed", "受控渲染失败")
             raise error("内部细节不得进入事件")
         return ORIGINAL_RENDER_BLOCK(renderer, document, block, *args, **kwargs)
     return failing
@@ -62,6 +66,7 @@ class RenderPageDegradationPipelineTests(TestCase):
                 auth_internal_users_json=fixtures.build_auth_users_json(), document_jobs_worker_backend="eager",
             )
             service = runtime.document_job_execution_service
+            service.settings.default_render_layout_strategy = LEGACY_LAYOUT_STRATEGY
             service.fake_mineru_client.result_zip_bytes = _zip(blocks)
             service.document_ir_service.page_rasterizer = _FakeRasterizer() if rasterizer else None
             if max_attempts is not None:
@@ -109,7 +114,7 @@ class RenderPageDegradationPipelineTests(TestCase):
                           (2, "Page 3 body")])
         record_ = ir.metadata.degraded_pages[0]
         self.assertEqual((record_["trigger"], record_["operation_kind"], record_["render_reason_code"]),
-                         ("render", "block", "ValueError"))
+                         ("render", "block", "block_render_failed"))
         raster = next(file for file in files.values() if file.metadata.get("origin") == "pdf_page_raster")
         self.assertIn(raster.id, record.image_asset_file_ids)
         with zipfile.ZipFile(io.BytesIO(contents[word.id])) as archive:
@@ -182,8 +187,25 @@ class RenderPageDegradationPipelineTests(TestCase):
         self.assertEqual(job["status"], "failed")
         self.assertFalse([event for event in events if event["payload"].get("degraded_from_document_ir_file_id")])
 
+    def test_internal_program_errors_are_not_degraded_to_draft(self):
+        for err_cls, expected_code in (
+            (AttributeError, "document_job_unexpected_error"),
+            (TypeError, "document_job_unexpected_error"),
+            (IndexError, "document_job_unexpected_error"),
+            (AssertionError, "document_job_unexpected_error"),
+            (RuntimeError, "render_failed"),
+            (ValueError, "render_failed"),
+        ):
+            with self.subTest(error=err_cls.__name__):
+                job, events, _approve, _files, record, _contents = self.run_job(
+                    _pages(3), _failing_on("Page 2 body", error=err_cls))
+                self.assertEqual((job["status"], job["failed_stage"], job["error_code"]),
+                                 ("failed", "rendering", expected_code))
+                self.assertIsNone(record.result_file_id)
+                self.assertFalse([event for event in events if event["payload"].get("degraded_from_document_ir_file_id")])
+
     def test_table_plan_failure_is_degraded_by_located_page(self):
-        def failing_build(block, index):
+        def failing_build(block, index, *args, **kwargs):
             raise TableRenderError("table_render_geometry", block_index=index)
         blocks = [*_pages(3), {"type": "table", "html": TABLE, "page_idx": 1}]
         with patch("app.services.renderer.logical_table_plan._build_current", failing_build):

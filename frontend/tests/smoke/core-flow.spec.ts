@@ -1321,6 +1321,29 @@ async function mockApi(page: Page, options: MockApiOptions = {}): Promise<MockAp
       }),
     });
   });
+  await page.route("**/api/v1/document-jobs/*/review/blocks**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        job_id: documentJob.id,
+        source: null,
+        content_snapshot: null,
+        availability: "unavailable",
+        reason_code: "document_ir_missing",
+        total: 0,
+        items: [],
+        next_cursor: null,
+      }),
+    });
+  });
+  await page.route("**/api/v1/document-jobs/*/publications", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ job_id: documentJob.id, items: [] }),
+    });
+  });
   await page.route("**/api/v1/document-jobs/docjob_smoke_001/files", async (route) => {
     await route.fulfill({
       status: 200,
@@ -1907,7 +1930,7 @@ for (const scenario of con102StageScenarios) {
     await expect(page.locator(".task-disposition-fact").filter({ hasText: "失败阶段" })).toContainText(scenario.label);
     await expect(actions.getByRole("button", { name: "重试", exact: true })).toBeDisabled();
     await page.getByRole("tab", { name: "诊断", exact: true }).click();
-    await expect(page.locator(".failure-summary")).toContainText(`任务在 ${scenario.label} 阶段失败`);
+    await expect(page.getByRole("tabpanel", { name: "诊断" }).locator(".failure-summary")).toContainText(`任务在 ${scenario.label} 阶段失败`);
     await expect(page.locator("vite-error-overlay")).toHaveCount(0);
     expect(runtimeErrors).toEqual([]);
   });
@@ -2308,7 +2331,7 @@ test("operator can log in and inspect the document job workbench", async ({ page
   await expect(page.getByRole("button", { name: "下载" })).toBeEnabled();
   await expect(page.locator(".job-actions").getByRole("button", { name: "删除" })).toHaveCount(0);
   await page.getByRole("button", { name: "下载" }).click();
-  await expect(page.getByText("下载链接已生成")).toBeVisible();
+  await expect(page.getByText("任务 docjob_smoke_001 的下载链接已生成")).toBeVisible();
   await page.route("**/api/v1/document-jobs/docjob_smoke_001/files", (route) => route.fulfill({
     json: { job_id: documentJob.id, files: [] },
   }));

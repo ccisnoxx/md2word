@@ -86,6 +86,30 @@ export type InternalUserListQuery = {
   keyword?: string;
 };
 
+export type StartupRecoveryStatus =
+  | "not_started"
+  | "running"
+  | "succeeded"
+  | "degraded"
+  | "failed"
+  | "skipped";
+
+export type StartupRecoverySummary = {
+  mode: string;
+  status: StartupRecoveryStatus;
+  ready: boolean;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_ms: number | null;
+  scanned_jobs: number;
+  eligible_jobs: number;
+  queued_jobs: number;
+  ignored_callback_messages: number;
+  failed_jobs: number;
+  skipped_reason: string | null;
+  error_code: string | null;
+};
+
 export type HealthReadyResponse = {
   status: string;
   app_name: string;
@@ -975,23 +999,123 @@ export type FileRetentionDeleteOutcome =
   | "deletable"
   | "deleted"
   | "already_missing"
+  | "dry_run_verified"
+  | "dry_run_missing"
   | "skipped_not_found"
   | "skipped_not_expired_status"
   | "skipped_not_expired_time"
   | "skipped_already_deleted"
+  | "skipped_pending_upload"
   | "skipped_unsupported_storage"
+  | "skipped_s3_kill_switch"
   | "skipped_missing_object_key"
+  | "skipped_publication_protected"
+  | "skipped_deletion_reserved"
   | "failed";
 
 export type FileRetentionS3DeleteContractResponse = {
-  contract_version: "s3-delete-fake-v1";
-  adapter_mode: "fake";
+  contract_version: "s3-delete-fake-v1" | "s3-delete-v1";
+  adapter_mode: "fake" | "dry_run" | "real";
   bucket: string;
   object_key: string;
   version_id: string | null;
   target_exact: boolean;
   missing_target_fields: string[];
-  expected_outcome: "fake_skipped";
+  expected_outcome:
+    | "fake_skipped"
+    | "dry_run_verified"
+    | "dry_run_missing"
+    | "deleted"
+    | "already_missing"
+    | "skipped_kill_switch"
+    | "failed";
+  safety: Record<string, boolean>;
+  delete_marker?: boolean | null;
+  provider_request_id?: string | null;
+  verified_absent?: boolean | null;
+  error_code?: string | null;
+  retryable?: boolean | null;
+};
+
+export type FileOrphanCategory =
+  | "storage_object_without_metadata"
+  | "metadata_without_storage_object"
+  | "stale_pending_upload"
+  | "stale_deletion_claim"
+  | "non_authoritative_obsolete"
+  | "stale_multipart_uploads";
+
+export type FileOrphanScanRequest = {
+  categories?: FileOrphanCategory[] | null;
+  grace_seconds?: number | null;
+  limit_per_category?: number;
+  include_s3?: boolean;
+};
+
+export type FileOrphanCandidateResponse = {
+  category: FileOrphanCategory;
+  candidate_id: string;
+  storage_provider: string;
+  file_id: string | null;
+  job_id: string | null;
+  file_type: string | null;
+  status: string | null;
+  object_key_fingerprint: string | null;
+  size_bytes: number | null;
+  observed_at: string | null;
+  age_seconds: number;
+  actionable_by_default: boolean;
+  reason: string;
+};
+
+export type FileOrphanScanResponse = {
+  generated_at: string;
+  grace_seconds: number;
+  include_s3: boolean;
+  categories: FileOrphanCategory[];
+  limit_per_category: number;
+  preview_hash: string;
+  confirmation_phrase: string;
+  counts_by_category: Record<string, number>;
+  truncated_categories: FileOrphanCategory[];
+  candidates: FileOrphanCandidateResponse[];
+  safety: Record<string, boolean>;
+};
+
+export type FileOrphanReconcileRequest = {
+  dry_run?: boolean;
+  categories?: FileOrphanCategory[] | null;
+  grace_seconds?: number | null;
+  limit_per_category?: number;
+  max_items?: number;
+  include_s3?: boolean;
+  preview_hash?: string | null;
+  reason?: string | null;
+  confirmation?: string | null;
+};
+
+export type FileOrphanReconcileItemResponse = {
+  category: FileOrphanCategory;
+  candidate_id: string;
+  file_id: string | null;
+  storage_provider: string;
+  outcome: string;
+  reason: string;
+  deleted: boolean;
+  metadata_updated: boolean;
+  error_code: string | null;
+};
+
+export type FileOrphanReconcileResponse = {
+  generated_at: string;
+  dry_run: boolean;
+  grace_seconds: number;
+  include_s3: boolean;
+  categories: FileOrphanCategory[];
+  preview_hash: string;
+  confirmation_phrase: string;
+  totals: Record<string, number>;
+  items: FileOrphanReconcileItemResponse[];
   safety: Record<string, boolean>;
 };
 
@@ -1511,6 +1635,50 @@ export type DocumentJobFailureDiagnostic = {
   page_count_basis?: "mineru_layout" | "content_blocks" | null;
 };
 
+export type DocumentJobDeletionState =
+  | "active"
+  | "delete_requested"
+  | "deleting"
+  | "delete_failed"
+  | "deleted";
+
+export type DocumentJobDeletionSummaryResponse = {
+  plan_id: string;
+  attempt_count: number;
+  started_at: string | null;
+  updated_at: string | null;
+  completed_at: string | null;
+  last_error_code: string | null;
+  total_files: number;
+  pending_count: number;
+  deleted_count: number;
+  kept_count: number;
+  failed_count: number;
+};
+
+export type DocumentJobCancellationPropagationActionResponse = {
+  target_type: "job_queue" | "translation_batch" | "mineru_provider" | "translation_provider";
+  target_id: string | null;
+  outcome:
+    | "revoked"
+    | "canceled"
+    | "cooperative_abort_scheduled"
+    | "unsupported_by_provider"
+    | "not_applicable"
+    | "failed";
+  detail: string;
+};
+
+export type DocumentJobCancellationSettlementResponse = {
+  state: "settled" | "pending_settlement";
+  external_work_may_continue: boolean;
+  requested_at: string;
+  settled_at: string | null;
+  settlement_reason: string | null;
+  pending_external_sources: Array<"mineru_parse" | "translation_batch">;
+  propagation_actions: DocumentJobCancellationPropagationActionResponse[];
+};
+
 export type DocumentJobResponse = {
   id: string;
   tenant_id: string;
@@ -1546,15 +1714,24 @@ export type DocumentJobResponse = {
   /** 仅任务详情接口填充；列表等接口为 null。 */
   failure_diagnostic?: DocumentJobFailureDiagnostic | null;
   retry_count: number;
+  /** 任务累计技术失败重试次数（滚动部署旧后端可缺省）。 */
+  failure_retry_count?: number;
+  /** 当前人工代次内的技术失败重试次数（滚动部署旧后端可缺省）。 */
+  current_generation_retry_count?: number;
+  /** 人工发起新代次数（滚动部署旧后端可缺省）。 */
+  manual_generation_count?: number;
   timeout_at: string | null;
   started_at: string | null;
   completed_at: string | null;
   canceled_at: string | null;
+  cancellation_settlement?: DocumentJobCancellationSettlementResponse | null;
   archived_at: string | null;
   archived_by: string | null;
   deleted_at: string | null;
   deleted_by: string | null;
   delete_reason: string | null;
+  deletion_state?: DocumentJobDeletionState;
+  deletion_summary?: DocumentJobDeletionSummaryResponse | null;
   translation_qa_status: TranslationQaStatus;
   translation_qa_issue_type: TranslationQaIssueType | null;
   translation_qa_note: string | null;
@@ -1646,7 +1823,14 @@ export type DocumentReviewBlockItemResponse = {
   location: DocumentReviewLocationResponse;
   flags: DocumentReviewBlockFlagResponse[];
   table_ids: string[];
-  render_degradation?: "missing_notice" | null;
+  render_degradation?: "missing_notice" | "editable_transcript" | null;
+};
+
+export type DocumentReviewProblemCountsResponse = {
+  flagged: number;
+  blocker: number;
+  warning: number;
+  info: number;
 };
 
 export type DocumentReviewBlocksResponse = {
@@ -1658,6 +1842,27 @@ export type DocumentReviewBlocksResponse = {
   total: number;
   items: DocumentReviewBlockItemResponse[];
   next_cursor: string | null;
+  available_source_pages?: number[];
+  problem_counts?: DocumentReviewProblemCountsResponse | null;
+  review_manifest_sha256?: string | null;
+};
+
+export type DocumentReviewBlockLocateResponse = {
+  job_id: string;
+  source: DocumentQualitySourceResponse;
+  content_snapshot: DocumentReviewContentSnapshotResponse;
+  block: DocumentReviewBlockItemResponse;
+  index_in_filtered: number;
+  total: number;
+  window_start: number;
+  page_cursor: string | null;
+  next_cursor: string | null;
+  prev_block_id: string | null;
+  next_block_id: string | null;
+  available_source_pages: number[];
+  problem_counts?: DocumentReviewProblemCountsResponse | null;
+  review_manifest_sha256?: string | null;
+  window_items: DocumentReviewBlockItemResponse[];
 };
 
 export type QualityAvailability = "available" | "legacy_unavailable" | "not_ready" | "disabled" | "unavailable";
@@ -1720,7 +1925,7 @@ export type TableStructureReviewSummaryResponse = {
   source_pointer: string;
   page_number: number | null;
   reason: string;
-  preserved_as: "native" | "reference_image" | "pdf_crop" | "pdf_page" | "missing_notice";
+  preserved_as: "native" | "reference_image" | "pdf_crop" | "pdf_page" | "editable_transcript" | "missing_notice";
   severity: "warning" | "blocker";
   manual_review_required: true;
 };
@@ -1827,6 +2032,9 @@ export type DocumentQualityResponse = {
   available_actions: Record<DocumentJobActionId, DocumentJobAvailableAction>;
   table_semantics_confirmation_required?: boolean;
   required_table_semantics_report_sha256?: string | null;
+  table_semantics_findings_count?: number | null;
+  table_semantics_actionable_findings_count?: number | null;
+  table_semantics_readonly_findings_count?: number | null;
 };
 
 export type DocumentCurrentReviewResponse = {
@@ -1994,13 +2202,16 @@ export type DocumentQualityTableItemResponse = {
   references: DocumentQualityTableReferenceResponse[];
   outputs: DocumentQualityNativeTableResponse[];
   placeholders: DocumentQualityPlaceholderResponse[];
-  render_state: "native" | "placeholder" | "mixed" | "missing_notice" | "excluded_margin_artifact";
+  render_state: "native" | "placeholder" | "mixed" | "editable_transcript" | "missing_notice" | "excluded_margin_artifact";
   flags: DocumentQualityTableFlagResponse[];
   unknown_flag_count: number;
   status: DocumentJobQualityStatus;
   value_column_findings?: DocumentQualityTableValueFindingResponse[] | null;
   unresolved_value_columns?: DocumentQualityUnresolvedValueColumnResponse[] | null;
   value_column_review_bindings?: DocumentQualityTableValueFragmentBindingResponse[] | null;
+  detail_truncated?: boolean;
+  omitted_output_row_count?: number;
+  omitted_findings_count?: number;
 };
 
 export type DocumentQualityTableReportResponse = {
@@ -2012,6 +2223,8 @@ export type DocumentQualityTableReportResponse = {
   counts: DocumentQualityCountsResponse;
   table_semantics_confirmation_required?: boolean;
   table_semantics_findings_count?: number;
+  table_semantics_actionable_findings_count?: number;
+  table_semantics_readonly_findings_count?: number;
 };
 
 export type DocumentQualityTablesResponse = {
@@ -2022,6 +2235,7 @@ export type DocumentQualityTablesResponse = {
   report: DocumentQualityTableReportResponse | null;
   items: DocumentQualityTableItemResponse[];
   next_cursor: string | null;
+  findings_next_cursor?: string | null;
 };
 
 export type DocumentQualityPageRuleResponse = {
@@ -2599,6 +2813,8 @@ export type DocumentJobDeleteFileResponse = {
   deleted: boolean;
   metadata_updated: boolean;
   s3_delete_contract: Record<string, unknown> | null;
+  keep_category?: string | null;
+  error_code?: string | null;
 };
 
 export type DocumentJobDeleteSafetyResponse = {
@@ -2612,6 +2828,7 @@ export type DocumentJobDeleteSafetyResponse = {
 export type DocumentJobDeletePreviewResponse = {
   job_id: string;
   action_mode: "delete_preview";
+  deletion_state?: DocumentJobDeletionState;
   confirmation_phrase: string;
   preview_hash: string;
   totals: Record<string, number>;
@@ -2622,6 +2839,7 @@ export type DocumentJobDeletePreviewResponse = {
 export type DocumentJobDeleteExecuteResponse = {
   job_id: string;
   action_mode: "delete_execute";
+  deletion_state?: DocumentJobDeletionState;
   confirmation_phrase: string;
   preview_hash: string;
   totals: Record<string, number>;
@@ -2647,6 +2865,7 @@ export type DocumentJobCancelResponse = {
   status: DocumentJobStatus;
   stage: DocumentJobStage;
   canceled_at: string;
+  cancellation_settlement?: DocumentJobCancellationSettlementResponse | null;
   job: DocumentJobResponse;
 };
 

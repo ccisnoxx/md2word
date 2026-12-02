@@ -187,8 +187,15 @@ class DocumentJobAccess:
         return None
 
     def ensure_job_not_deleted(self, job: DocumentJobRecord, *, reason_code: str | None = None) -> None:
-        if job.deleted_at is not None:
+        state = job.effective_deletion_state
+        if state == "deleted":
             raise ApplicationError("conflict", "文档任务已删除。", reason_code=reason_code)
+        if state != "active":
+            raise ApplicationError(
+                "conflict",
+                "文档任务已进入删除流程或删除失败待重试，已禁止该操作。",
+                reason_code=reason_code,
+            )
 
     def ensure_visible(self, job: DocumentJobRecord, user: AuthenticatedUser) -> None:
         if self.is_visible(job, user):

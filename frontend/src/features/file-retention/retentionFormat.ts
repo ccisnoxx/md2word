@@ -167,19 +167,19 @@ export function cleanupHistoryStatusTag(status: FileRetentionCleanupRunHistorySt
 
 // 将物理删除 outcome 映射为结果标签样式。
 export function outcomeTag(outcome: FileRetentionDeleteOutcome): StatusTag {
-  if (outcome === "deleted" || outcome === "already_missing" || outcome === "deletable") {
+  if (outcome === "deleted" || outcome === "already_missing" || outcome === "deletable" || outcome === "dry_run_verified") {
     return "success";
   }
   if (outcome === "failed") {
     return "danger";
   }
-  if (outcome === "skipped_unsupported_storage") {
+  if (outcome === "skipped_unsupported_storage" || outcome === "skipped_s3_kill_switch" || outcome === "skipped_deletion_reserved") {
     return "warning";
   }
   return "info";
 }
 
-// 展示 S3 fake deletion contract 的关键安全结论，避免误解为真实删除。
+// 展示 S3 删除适配器合同与真实门控状态（fake / dry_run / real）。
 export function s3ContractLabel(row: FileRetentionDeleteItemResponse): string {
   const contract = row.s3_delete_contract;
   if (!contract) {

@@ -55,7 +55,7 @@ from app.domains.document_jobs.repository import (
 )
 from app.services.document_ir import MinerUToDocumentIRService
 from app.services.renderer import DocumentIRWordRenderer
-from app.services.renderer.layout_plan import SINGLE_COLUMN_LAYOUT_STRATEGY, normalize_layout_strategy
+from app.services.renderer.layout_plan import is_single_column_strategy, normalize_layout_strategy
 from app.domains.translation.audit import TranslationAuditService
 from app.domains.translation.modes import is_translation_document_job_mode
 from app.domains.translation.document_ir_translator import DocumentIRTranslationService
@@ -386,9 +386,8 @@ class DocumentJobExecutionService:
                     value_column_options = {}
                 raw_zip_path.write_bytes(raw_bytes)
                 del raw_bytes
-                single_column = (
+                single_column = is_single_column_strategy(
                     normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
-                    == SINGLE_COLUMN_LAYOUT_STRATEGY
                 )
                 result = self.document_ir_service.convert_zip(
                     raw_zip_path,
@@ -789,6 +788,10 @@ class EagerDocumentJobTaskQueue:
             self.execution_service.execute_job(job_id, trace_id=trace_id)
         return f"eager:{job_id}"
 
+    def revoke(self, task_id: str) -> bool:
+        """同步队列无待消费 Broker 排队任务，返回 False 表示无须撤回。"""
+        return False
+
 
 class EagerDocumentTranslationBatchTaskQueue:
     """测试/本地可用的同步 translation batch 队列 adapter。"""
@@ -800,6 +803,10 @@ class EagerDocumentTranslationBatchTaskQueue:
         if run_inline:
             self.execution_service.translation_batches.execute_translation_batch(batch_id, trace_id=trace_id)
         return f"eager-translation-batch:{batch_id}"
+
+    def revoke(self, task_id: str) -> bool:
+        """同步队列无待消费 Broker 排队批次，返回 False。"""
+        return False
 
 
 class CeleryDocumentJobTaskQueue:
@@ -829,6 +836,18 @@ class CeleryDocumentJobTaskQueue:
             raise RuntimeError(f"Celery 任务投递失败: {exc}") from exc
         return task.id
 
+    def revoke(self, task_id: str) -> bool:
+        """软撤回尚未开始消费的 Celery 任务（terminate=False，避免粗暴杀掉进程内共享状态）。"""
+        try:
+            from celery.exceptions import CeleryError
+            from kombu.exceptions import KombuError, OperationalError
+            from app.workers.celery_app import create_celery_app
+            celery_app = create_celery_app(self.settings)
+            celery_app.control.revoke(task_id, terminate=False)
+            return True
+        except (ModuleNotFoundError, CeleryError, KombuError, OperationalError):
+            return False
+
 
 class CeleryDocumentTranslationBatchTaskQueue:
     """生产 translation batch Celery 队列 adapter；任务函数在 app.workers.document_tasks。"""
@@ -856,3 +875,15 @@ class CeleryDocumentTranslationBatchTaskQueue:
         except (CeleryError, KombuError, OperationalError) as exc:
             raise RuntimeError(f"Celery 任务投递失败: {exc}") from exc
         return task.id
+
+    def revoke(self, task_id: str) -> bool:
+        """软撤回尚未开始消费的翻译批次 Celery 任务（terminate=False）。"""
+        try:
+            from celery.exceptions import CeleryError
+            from kombu.exceptions import KombuError, OperationalError
+            from app.workers.celery_app import create_celery_app
+            celery_app = create_celery_app(self.settings)
+            celery_app.control.revoke(task_id, terminate=False)
+            return True
+        except (ModuleNotFoundError, CeleryError, KombuError, OperationalError):
+            return False

@@ -262,6 +262,37 @@ class TranslationIntegrityValidator:
             raise TranslationIntegrityError("translation_integrity_technical_mismatch", evidence)
         return ValidatedTranslationBatch(restored, replace(evidence, status="passed", stage="completed"))
 
+    def validate_reassembled_item(
+        self,
+        source_item: TranslationTextItem,
+        restored_text: str,
+        *,
+        response_items: tuple[TranslationTextItem, ...] | None = None,
+    ) -> ValidatedTranslationBatch:
+        """对内部安全分片重组（或受控原文保留）后的单个逻辑单元执行整项级完整性复核。"""
+        source = (source_item,)
+        if not _valid_items(source, unique=True):
+            raise TranslationIntegrityError("translation_integrity_invalid_input", _evidence((), stage="input"))
+        encoded = encode(source)
+        restored_item = TranslationTextItem(id=source_item.id, text=restored_text)
+        restored = (restored_item,)
+        if not _valid_items(restored, unique=False):
+            raise TranslationIntegrityError("translation_integrity_invalid_response", _evidence(source, encoded, stage="response_shape"))
+        validated = self._validate_technical(source, encoded, restored, response=None)
+        if response_items is not None:
+            response_char_count = sum(len(item.text) for item in response_items)
+            response_sha256 = items_sha256(response_items)
+        else:
+            response_char_count = 0
+            response_sha256 = items_sha256(())
+        evidence = replace(
+            validated.evidence,
+            actual_item_count=1,
+            response_char_count=response_char_count,
+            response_sha256=response_sha256,
+        )
+        return ValidatedTranslationBatch(restored, evidence)
+
     def validate_persisted(
         self, source_items: tuple[TranslationTextItem, ...], restored_items: tuple[TranslationTextItem, ...],
         evidence: object, *, binding: TranslationIntegrityBinding,

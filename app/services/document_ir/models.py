@@ -202,7 +202,7 @@ class TableStructureReview(BaseModel):
     page_index: int | None = Field(ge=0)
     block_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     reason: TableStructureReason
-    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page", "missing_notice"]
+    preserved_as: Literal["native", "reference_image", "pdf_crop", "pdf_page", "editable_transcript", "missing_notice"]
 
 
 class SourceItemLedgerScope(BaseModel):
@@ -362,9 +362,11 @@ class DocumentIR(BaseModel):
                 supported_type = block.type in {"image", "table"} or (
                     self.metadata.source_item_ledger_scope is not None and block.type in {"paragraph", "heading"}
                 )
+                is_transcript = block.type == "table" and block.metadata.get("editable_table_transcript") is True
                 if (not position_annotations or not supported_type
                         or type(index) is not int or not 0 <= index < len(block.captions)
-                        or not block.captions[index].strip() or block.text != block.captions[index]):
+                        or not block.captions[index].strip()
+                        or (not is_transcript and block.text != block.captions[index])):
                     raise ValueError("派生题注位置与正文不一致。")
         validate_logical_table_groups(self)
         validate_table_annotation_sources(self)

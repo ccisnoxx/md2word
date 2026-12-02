@@ -25,7 +25,16 @@ from app.conversion.docx_rules.mineru_content import (
 )
 from app.conversion.runtime.table_html_parser import parse_html_table
 from app.services.document_ir.mineru_package import (
-    DEFAULT_POLICY, MinerUPackageError, MinerUValidationPolicy, resolve_asset_path,
+    DEFAULT_IMAGE_RESOURCE_BUDGET,
+    DEFAULT_POLICY,
+    ImageDecompressionBombError,
+    ImageResourceBudget,
+    MinerUPackageError,
+    MinerUValidationPolicy,
+    compute_downscaled_dimensions,
+    image_exceeds_single_budget,
+    inspect_image_header,
+    resolve_asset_path,
 )
 from app.services.document_ir.table_figure import select_table_figure
 
@@ -141,6 +150,8 @@ class ValidatedImage:
     resolution: str
     # 规范化时为（源格式, 源字节 sha256 十六进制）；此时 content/mime_type 为规范化后的 PNG。
     normalized_from: tuple[str, str] | None = None
+    # 入库受控缩放时保留源图格式、尺寸、目标尺寸与源字节 sha256 溯源。
+    downscaled_from: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +173,7 @@ class _ImageInspection:
     error_reason: str | None = None
     word_supported: bool | None = None
     normalized_from: tuple[str, str] | None = None
+    downscaled_from: dict[str, Any] | None = None
 
 
 _WORD_IMAGE_ERRORS = (InvalidImageStreamError, UnexpectedEndOfFileError, UnrecognizedImageError, OSError,
@@ -200,6 +212,47 @@ def _word_compatible_png(content: bytes, *, max_bytes: int) -> bytes | None:
         return None
     output = buffer.getvalue()
     return output if output and len(output) <= max_bytes else None
+
+
+def _downscale_image_for_budget(
+    content: bytes,
+    *,
+    image_format: str,
+    target_size: tuple[int, int],
+    max_bytes: int,
+) -> tuple[bytes, str, str] | None:
+    """对通过硬炸弹红线但超出单图预算的合法大图执行确定性缩放与无时间戳重编码。"""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as image:
+                image.seek(0)
+                has_alpha = image.mode in {"RGBA", "LA", "PA"} or "transparency" in image.info
+                dpi = image.info.get("dpi")
+                dpi_option = (
+                    {"dpi": tuple(dpi)}
+                    if isinstance(dpi, tuple)
+                    and len(dpi) == 2
+                    and all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0 for value in dpi)
+                    else {}
+                )
+                use_jpeg = image_format == "JPEG" and not has_alpha
+                target_mode = "RGB" if use_jpeg else ("RGBA" if has_alpha else "L" if image.mode in {"1", "L"} else "RGB")
+                resized = image.convert(target_mode).resize(target_size, Image.Resampling.LANCZOS)
+                buffer = io.BytesIO()
+                if use_jpeg:
+                    resized.save(buffer, format="JPEG", quality=90, optimize=False, subsampling=0, **dpi_option)
+                    out_format, out_mime = "JPEG", "image/jpeg"
+                else:
+                    resized.save(buffer, format="PNG", **dpi_option)
+                    out_format, out_mime = "PNG", "image/png"
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning):
+        return None
+    output = buffer.getvalue()
+    if not output or len(output) > max_bytes:
+        return None
+    return output, out_mime, out_format
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,9 +323,16 @@ class _HTMLSignals(HTMLParser):
 class MinerUArtifactValidator:
     """验证原始数组，再生成唯一用于转换的安全内存视图。"""
 
-    def __init__(self, report: MinerUValidationReport, *, policy: MinerUValidationPolicy = DEFAULT_POLICY) -> None:
+    def __init__(
+        self,
+        report: MinerUValidationReport,
+        *,
+        policy: MinerUValidationPolicy = DEFAULT_POLICY,
+        image_budget: ImageResourceBudget = DEFAULT_IMAGE_RESOURCE_BUDGET,
+    ) -> None:
         self.report = report
         self.policy = policy
+        self.image_budget = image_budget
         self._seen: set[tuple[str, str, str | None]] = set()
         self._image_cache: dict[Path, _ImageInspection] = {}
         self._contentful_table_sources: set[str] = set()
@@ -434,8 +494,11 @@ class MinerUArtifactValidator:
             if locator.json_pointer in degradable_tables:
                 block["_mineru_degradable"] = locator.json_pointer
             if block.get("_mineru_table_figure") is True:
-                if block["_mineru_validated_asset"].normalized_from is not None:
+                validated_fig = block["_mineru_validated_asset"]
+                if validated_fig.normalized_from is not None:
                     self._report_normalized_image(locator)
+                if validated_fig.downscaled_from is not None:
+                    self._report_downscaled_image(locator, validated_fig.downscaled_from)
             elif classify_mineru_block(block, locator.source_type or "") == "image":
                 asset, status = self._validate_asset(block, locator, package_root, content_list_path.parent,
                                                      required=True, defer_fatal=True)
@@ -1057,6 +1120,9 @@ class MinerUArtifactValidator:
                 if selected.stat().st_size > self.policy.max_file_bytes:
                     raise MinerUPackageError("mineru_package_limit_exceeded", "image_bytes")
                 content = selected.read_bytes()
+                header_width = header_height = 0
+                header_mode = "RGBA"
+                image_format = None
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", Image.DecompressionBombWarning)
                     with Image.open(io.BytesIO(content)) as image:
@@ -1065,13 +1131,45 @@ class MinerUArtifactValidator:
                         if image_format not in ALLOWED_RASTER_FORMATS:
                             inspection.error_reason = "not_allowed_raster_format"
                         else:
-                            dimensions = image.size
+                            header_width, header_height = image.size
+                            header_mode = image.mode
+                            if header_width <= 0 or header_height <= 0:
+                                raise ValueError("图片尺寸无效。")
+                            if header_width * header_height > self.image_budget.hard_decompression_bomb_pixels:
+                                raise ImageDecompressionBombError("图片像素数超过硬解压炸弹红线。")
                             image.verify()
-                    if inspection.error_reason is None:
-                        with Image.open(io.BytesIO(content)) as image:
-                            image.load()
-                        if min(dimensions) <= 0:
-                            raise ValueError("图片尺寸无效。")
+                if inspection.error_reason is None and image_format is not None:
+                    if image_exceeds_single_budget(header_width, header_height, header_mode, self.image_budget):
+                        target_size = compute_downscaled_dimensions(
+                            header_width, header_height, header_mode, self.image_budget,
+                        )
+                        downscaled = _downscale_image_for_budget(
+                            content,
+                            image_format=image_format,
+                            target_size=target_size,
+                            max_bytes=self.policy.max_file_bytes,
+                        )
+                        if downscaled is None or not _word_supported(downscaled[0]):
+                            inspection.error_reason = "image_budget_exceeded"
+                        else:
+                            out_bytes, out_mime, out_format = downscaled
+                            inspection.content = out_bytes
+                            inspection.mime_type = out_mime
+                            inspection.image_format = out_format
+                            inspection.word_supported = True
+                            inspection.downscaled_from = {
+                                "format": image_format,
+                                "width": header_width,
+                                "height": header_height,
+                                "target_width": target_size[0],
+                                "target_height": target_size[1],
+                                "sha256": hashlib.sha256(content).hexdigest(),
+                            }
+                    else:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("error", Image.DecompressionBombWarning)
+                            with Image.open(io.BytesIO(content)) as image:
+                                image.load()
                         mime = Image.MIME.get(image_format)
                         if mime is None:
                             raise ValueError("图片格式不可识别。")
@@ -1081,8 +1179,9 @@ class MinerUArtifactValidator:
             except MinerUPackageError as error:
                 inspection.error_code = error.code
                 inspection.error_reason = error.facts["reason"]
-            except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError,
-                    Image.DecompressionBombWarning):
+            except (ImageDecompressionBombError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+                inspection.error_reason = "image_decompression_bomb"
+            except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
                 inspection.error_reason = "unreadable_or_unsupported_image"
             self._image_cache[selected] = inspection
         if inspection.error_reason is not None:
@@ -1104,17 +1203,39 @@ class MinerUArtifactValidator:
         if required and inspection.normalized_from is not None:
             # 只对写入正文的必需图片记 warning；参考图仅供 QA 或已由占位阻断项覆盖，记录会成为噪音。
             self._report_normalized_image(locator)
+        if required and inspection.downscaled_from is not None:
+            self._report_downscaled_image(locator, inspection.downscaled_from)
         elif required and not inspection.word_supported:
             self.add_issue(code, locator, stops_conversion=not defer_fatal, field="image_source",
                            facts={"reason": "unreadable_or_unsupported_image"})
             return None, "invalid"
         # 参考图原本不做 Word 检查；无法规范化时仍按原字节返回，保持 reference_status 语义不变。
-        return ValidatedImage(selected.relative_to(root.resolve()).as_posix(), inspection.mime_type,
-                              inspection.content, selected_resolution, inspection.normalized_from), "valid"
+        return ValidatedImage(
+            selected.relative_to(root.resolve()).as_posix(),
+            inspection.mime_type,
+            inspection.content,
+            selected_resolution,
+            inspection.normalized_from,
+            inspection.downscaled_from,
+        ), "valid"
 
     def _report_normalized_image(self, locator: MinerUSourceLocator) -> None:
         self.add_issue("image_asset_normalized", locator, severity="warning", stops_conversion=False,
                        field="image_source", facts={"reason": "word_incompatible_raster"})
+
+    def _report_downscaled_image(self, locator: MinerUSourceLocator, downscaled_from: dict[str, Any]) -> None:
+        self.add_issue(
+            "image_asset_downscaled",
+            locator,
+            severity="warning",
+            stops_conversion=False,
+            field="image_source",
+            facts={
+                "reason": "image_budget_exceeded",
+                "width": int(downscaled_from["width"]),
+                "height": int(downscaled_from["height"]),
+            },
+        )
 
     def _validate_table(self, block: dict[str, Any], locator: MinerUSourceLocator,
                         reference_status: str, reference_image: ValidatedImage | None) -> bool:

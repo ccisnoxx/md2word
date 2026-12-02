@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
+import io
 from typing import TYPE_CHECKING, Any
+from xml.etree import ElementTree as ET
+import zipfile
 
 from app.conversion.docx_rules.formula import content_math_spans, formula_block_span, sha256_text
 from app.conversion.docx_rules.table_expansion import expanded_table_rows, requires_table_expansion
@@ -23,8 +26,8 @@ from app.services.renderer.docx_quality import (
 )
 from app.services.renderer.render_plan import non_outline_heading_block_ids
 from app.services.renderer.layout_plan import (
-    LEGACY_LAYOUT_STRATEGY, SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutPlan, LayoutStrategy, build_layout_plan,
-    image_annotations, normalize_layout_strategy, text_annotations,
+    LEGACY_LAYOUT_STRATEGY, STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY, LayoutPlan, LayoutStrategy, build_layout_plan,
+    image_annotations, is_single_column_strategy, normalize_layout_strategy, text_annotations,
 )
 from app.services.renderer.image_evidence import verify_image_report
 from app.services.renderer.render_evidence_validation import (
@@ -231,7 +234,7 @@ def build_renderer_aggregate_evidence(
     )
     excluded_headings = (
         non_outline_heading_block_ids(document_ir)
-        if resolved_strategy == SINGLE_COLUMN_LAYOUT_STRATEGY
+        if is_single_column_strategy(resolved_strategy)
         else {}
     )
     expected_headings = sum(1 for block in body_blocks if block.type == "heading" and block.id not in excluded_headings)
@@ -279,8 +282,33 @@ def build_renderer_aggregate_evidence(
         flags.append("ir_docx_integrity:table_count_mismatch")
     if document_ir.schema_version == "document-ir/v2" and actual_headings != expected_headings:
         flags.append("ir_docx_integrity:heading_count_mismatch")
+    if resolved_strategy == STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY and _violates_strict_single_column_docx(word_content):
+        flags.append("ir_docx_integrity:strict_single_column_violated")
     evidence["blocking_quality_flags"] = list(dict.fromkeys(flags))
     return evidence
+
+
+def _violates_strict_single_column_docx(word_content: bytes) -> bool:
+    """校验严格单栏 DOCX 的 word/document.xml 不含多栏分节与断栏符。"""
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    try:
+        with zipfile.ZipFile(io.BytesIO(word_content)) as archive:
+            root = ET.fromstring(archive.read("word/document.xml"))
+    except (KeyError, zipfile.BadZipFile, ET.ParseError):
+        return True
+    for sect_pr in root.iter(f"{{{w_ns}}}sectPr"):
+        for cols in sect_pr.findall(f"{{{w_ns}}}cols"):
+            raw_num = cols.get(f"{{{w_ns}}}num")
+            if raw_num is not None:
+                try:
+                    if int(raw_num) > 1:
+                        return True
+                except ValueError:
+                    return True
+    for br in root.iter(f"{{{w_ns}}}br"):
+        if br.get(f"{{{w_ns}}}type") == "column":
+            return True
+    return False
 
 
 def _binding_key(binding: dict[str, Any]) -> tuple[Any, ...]:
@@ -406,7 +434,8 @@ def build_renderer_evidence(document_ir: DocumentIR, word_content: bytes, layout
             table_validator_version=_table_validator_version or document_table_validator_version(document_ir),
             table_validation_policy=_table_validation_policy,
             legacy_value_column_replay=_legacy_value_column_replay,
-            layout_strategy=resolved_strategy)
+            layout_strategy=resolved_strategy,
+            render_plan=render_result.plan if render_result is not None else render_plan)
     else:
         if formula_source_coverage is not _UNSET or _has_value_column_reviews(document_ir):
             raise content_failure()
@@ -432,6 +461,14 @@ def build_renderer_evidence(document_ir: DocumentIR, word_content: bytes, layout
     if plan is None:
         evidence["render_trace_status"] = "unavailable"
     else:
+        if resolved_strategy == STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY and (
+            any(sec.columns not in {1, "inherit"} for sec in plan.sections)
+            or any(op.kind == "column_break" for op in plan.operations)
+        ):
+            evidence["blocking_quality_flags"] = list(dict.fromkeys([
+                *evidence.get("blocking_quality_flags", []),
+                "ir_docx_integrity:strict_single_column_violated",
+            ]))
         evidence.update(render_trace_status="complete", render_plan=plan.model_dump(mode="json"),
             block_render_evidence=trace.model_dump(mode="json"))
         from app.services.renderer.block_anchors import validate_block_anchor_evidence

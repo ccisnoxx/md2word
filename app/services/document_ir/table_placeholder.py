@@ -87,6 +87,19 @@ def missing_notice_table_pointers(document) -> set[str]:
     }
 
 
+def editable_transcript_table_pointers(document) -> set[str]:
+    """返回在结构复核中登记为可编辑文本转录回退的表格源指针集合。"""
+    return {
+        review.source_pointer for review in document.metadata.table_structure_reviews
+        if review.preserved_as == "editable_transcript"
+    }
+
+
+def notice_or_transcript_table_pointers(document) -> set[str]:
+    """返回所有以文本提示或可编辑转录承接的坏表源指针集合。"""
+    return missing_notice_table_pointers(document) | editable_transcript_table_pointers(document)
+
+
 def missing_notice_table_block_ids(document) -> set[str]:
     """返回已登记无源图缺失提示的表格块 ID 集合。"""
     return {

@@ -39,6 +39,7 @@ from app.services.renderer.image_evidence import (
 from app.services.renderer.layout_plan import (
     LEGACY_LAYOUT_STRATEGY,
     SINGLE_COLUMN_LAYOUT_STRATEGY,
+    STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
     build_layout_plan,
 )
 from app.services.renderer.render_evidence import (
@@ -704,6 +705,115 @@ class SingleColumnFlowLayoutTests(unittest.TestCase):
         self.assertEqual(img_tbl.find(".//w:tcPr/w:tcMar/w:bottom", _W_NS).get(qn("w:w")), "140")
         data_tbl = next(t for t in tables if t is not img_tbl)
         self.assertIsNotNone(data_tbl.findall("w:tr", _W_NS)[0].find("w:trPr/w:tblHeader", _W_NS))
+
+    def test_v11_strict_single_column_forbids_two_col_and_column_break_even_for_feature_lists(self):
+        # P1-01：严格单栏策略面对 Features/Applications/特性/应用 短列表及双栏模板输入时，
+        # 绝不生成 w:cols w:num="2" 或 w:br w:type="column"，且篡改后完整性校验必须失败关闭。
+        ir = DocumentIR(
+            schema_version="document-ir/v2",
+            metadata=DocumentIRMetadata(job_id="job_strict_sc", source_file_id="file_src", document_language="en"),
+            pages=[DocumentIRPage(index=0, width=1000.0, height=1000.0)],
+            blocks=[
+                DocumentIRBlock(
+                    id="b_part", type="heading", level=1, order=0, page_index=0, text="OPA228 Datasheet",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(120, 60, 880, 100), column_hint="wide"),
+                ),
+                DocumentIRBlock(
+                    id="b_feat_h", type="heading", level=1, order=1, page_index=0, text="Features",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(55, 160, 220, 185), column_hint="left"),
+                ),
+                DocumentIRBlock(
+                    id="b_feat_1", type="paragraph", order=2, page_index=0, text="• Low noise: 3 nV/sqrt(Hz)",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(55, 195, 420, 215), column_hint="left"),
+                ),
+                DocumentIRBlock(
+                    id="b_feat_2", type="paragraph", order=3, page_index=0, text="• High speed: 33 MHz GBW",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(55, 225, 420, 245), column_hint="left"),
+                ),
+                DocumentIRBlock(
+                    id="b_app_h", type="heading", level=1, order=4, page_index=0, text="Applications",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(520, 160, 720, 185), column_hint="right"),
+                ),
+                DocumentIRBlock(
+                    id="b_app_1", type="paragraph", order=5, page_index=0, text="• Precision instrumentation",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(520, 195, 920, 215), column_hint="right"),
+                ),
+                DocumentIRBlock(
+                    id="b_app_2", type="paragraph", order=6, page_index=0, text="• Medical imaging",
+                    layout=DocumentIRBlockLayout(page_index=0, bbox=(520, 225, 920, 245), column_hint="right"),
+                ),
+            ],
+        )
+        renderer = DocumentIRWordRenderer()
+        with tempfile.TemporaryDirectory() as directory:
+            two_col_tpl = _two_column_template(Path(directory) / "two_col_template.docx")
+            result = renderer.render_to_result(
+                ir,
+                template_path=two_col_tpl,
+                config_path=Path("resources/template_configs/datasheet_template_v2.yaml"),
+                image_loader=lambda _a: None,
+                options=DocumentIRRenderOptions(layout_strategy=STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY),
+            )
+        evidence = build_renderer_evidence(ir, result.content, render_result=result)
+        ensure_renderer_integrity(evidence)
+        validate_persisted_renderer_content(ir, result.content, evidence)
+
+        self.assertEqual(evidence["layout_strategy"], STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY)
+        self.assertEqual(result.plan.layout_strategy, STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY)
+        self.assertTrue(all(sec.columns == 1 for sec in result.plan.sections))
+        self.assertFalse(any(op.kind == "column_break" for op in result.plan.operations))
+
+        with zipfile.ZipFile(io.BytesIO(result.content)) as pkg:
+            doc_xml = ET.fromstring(pkg.read("word/document.xml"))
+        for sect_pr in doc_xml.findall(".//w:sectPr", _W_NS):
+            for cols in sect_pr.findall("w:cols", _W_NS):
+                raw_num = cols.get(qn("w:num"))
+                if raw_num is not None:
+                    self.assertLessEqual(int(raw_num), 1)
+        self.assertFalse(
+            any(br.get(qn("w:type")) == "column" for br in doc_xml.findall(".//w:br", _W_NS))
+        )
+
+        # 顺序与 block.order 一致，所有特性/应用条目顺序输出。
+        word = Document(io.BytesIO(result.content))
+        texts = [p.text.strip() for p in word.paragraphs if p.text.strip()]
+        self.assertEqual(
+            texts,
+            [
+                "OPA228 Datasheet",
+                "Features",
+                "Low noise: 3 nV/sqrt(Hz)",
+                "High speed: 33 MHz GBW",
+                "Applications",
+                "Precision instrumentation",
+                "Medical imaging",
+            ],
+        )
+
+        # 篡改 DOCX 注入 w:cols w:num="2" 或 w:br w:type="column" 均须被严格单栏完整性校验阻断。
+        for tamper_name, old_bytes, new_bytes in (
+            ("two_cols", b'w:num="1"', b'w:num="2"'),
+            ("column_break", b"</w:t>", b'</w:t><w:br w:type="column"/>'),
+        ):
+            with self.subTest(tamper_name):
+                tampered_buf = io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(result.content), "r") as src, zipfile.ZipFile(tampered_buf, "w") as dst:
+                    for info in src.infolist():
+                        data = src.read(info.filename)
+                        if info.filename == "word/document.xml":
+                            self.assertIn(old_bytes, data)
+                            data = data.replace(old_bytes, new_bytes, 1)
+                        dst.writestr(info, data)
+                tampered_evidence = build_renderer_evidence(
+                    ir,
+                    tampered_buf.getvalue(),
+                    formula_report=evidence.get("formula_report"),
+                    image_layout_report=evidence.get("image_layout_report"),
+                    _layout_strategy=STRICT_SINGLE_COLUMN_LAYOUT_STRATEGY,
+                )
+                self.assertIn("ir_docx_integrity:strict_single_column_violated", tampered_evidence["blocking_quality_flags"])
+                with self.assertRaises(DocumentIntegrityError):
+                    ensure_renderer_integrity(tampered_evidence)
 
 
 if __name__ == "__main__":

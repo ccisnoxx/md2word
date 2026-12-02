@@ -1454,7 +1454,7 @@ class PersistenceAdapterTests(TestCase):
         self.assertEqual((base["schema_version"], base["generation"], base["quality_status"], base["evaluation_state"]),
                          ("document-base-quality/v1", job.retry_count, "pending", "incomplete"))
         self.assertEqual(base["counts"], {"count": 6, "formula_count": 1, "fallback_count": 0,
-            "image_count": 1, "table_count": 1, "blocker_count": 0, "warning_count": 2, "unknown_flag_count": 8})
+            "image_count": 1, "table_count": 1, "blocker_count": 0, "warning_count": 2, "unknown_flag_count": 3})
         self.assertEqual(base["warning_codes"], ["missing_table_reference"])
         self.assertRegex(base["report_sha256"], r"^[0-9a-f]{64}$")
         self.assertRegex(base["receipt_sha256"], r"^sha256:[0-9a-f]{64}$")

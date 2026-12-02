@@ -149,3 +149,9 @@ if job.retry_count != generation or job.status != "running":
 质量检查通过后，先登记带`document_job_result_protocol=1`的pending候选，再写含file_id的唯一对象key。文件服务拥有对象和descriptor，DocumentJob仓储拥有当前generation/最终IR的结果槽位；选定后的所有恢复者只能物化该receipt，最后才绑定result_file_id并完成。候选/receipt均不新增公开API字段或前端状态机。
 
 新协议generated_word必须是合法完成任务的当前result_file_id才可出现在任务files及下载签发/Token消费；receipt存在时不能通过同代fallback暴露其他generated_word。未绑定或取消后的候选即使已物化也不可成为用户主件。明确历史result_file_id合法复用保留；普通/files/{id}仍只提供原权限内metadata读取，Admin库存观察不能代替任务交付资格。旧文件/快照/审计不删除，不覆盖不可变发布件。
+
+### 8.9 取消主动传播与外部在途工作对账（P2-11）
+
+- `cancel_job` 在 CAS 置 `canceled` 后必须同步执行三层动作：对任务队列发送软撤回（`terminate=False`）、原子取消本代全部 `pending`/`queued` 翻译批次并撤回其队列任务、诚实识别在途 `running` 翻译批次与 MinerU `parsing` 批次（依 `provider_cancellation_semantics.py` 遵守 MinerU 不支持远端取消的事实，不伪造上游 cancel 调用）。
+- 无在途外部工作时立即落盘 `cancellation_settlement.state="settled"` 并写 `job_cancellation_settled`；存在在途外部工作时落盘 `state="pending_settlement"` / `external_work_may_continue=true` 并写 `job_cancel_external_work_may_continue` 告警。
+- 当 MinerU 轮询检查、流式下载分块中断、迟到回调被忽略，或全部在途翻译批次在分片检查点/返回后收敛为非 `running` 终态时，统一经 `DocumentJobLifecycle.settle_cancellation_if_ready` 自动推进为 `settled`。测试：`tests/test_document_job_cancellation_settlement.py`。

@@ -132,9 +132,11 @@ class DocumentJobDeletePlanFile:
     deleted: bool = False
     metadata_updated: bool = False
     s3_delete_contract: dict[str, Any] | None = None
+    keep_category: str | None = None
+    error_code: str | None = None
 
     def to_response_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "file_id": self.file_id,
             "file_type": self.file_type,
             "storage_provider": self.storage_provider,
@@ -148,6 +150,11 @@ class DocumentJobDeletePlanFile:
             "metadata_updated": self.metadata_updated,
             "s3_delete_contract": self.s3_delete_contract,
         }
+        if self.keep_category is not None:
+            payload["keep_category"] = self.keep_category
+        if self.error_code is not None:
+            payload["error_code"] = self.error_code
+        return payload
 
 
 @dataclass(frozen=True)

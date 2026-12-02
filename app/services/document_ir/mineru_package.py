@@ -2,15 +2,178 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import lzma
+import math
 import zlib
 import stat
+import warnings
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any
+
+from PIL import Image, UnidentifiedImageError
+
+
+# Pillow 默认解压炸弹硬红线（~89.48M 像素），超过该值绝不解码缩放，直接拒收。
+HARD_IMAGE_DECOMPRESSION_BOMB_PIXELS = 89_478_485
+
+
+@dataclass(frozen=True, slots=True)
+class ImageResourceBudget:
+    """图片入库与 Word 渲染共用的双层资源预算（像素数、单边宽高、解码后内存、组级字节与 DOCX 媒体总量）。"""
+
+    max_image_pixels: int = 25_000_000
+    max_image_width: int = 12_000
+    max_image_height: int = 12_000
+    max_image_decoded_bytes: int = 64 * 1024 * 1024
+    max_image_group_bytes: int = 32 * 1024 * 1024
+    max_docx_media_bytes: int = 128 * 1024 * 1024
+    hard_decompression_bomb_pixels: int = HARD_IMAGE_DECOMPRESSION_BOMB_PIXELS
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_image_pixels",
+            "max_image_width",
+            "max_image_height",
+            "max_image_decoded_bytes",
+            "max_image_group_bytes",
+            "max_docx_media_bytes",
+            "hard_decompression_bomb_pixels",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"图片资源预算 {name} 必须为正整数。")
+
+
+DEFAULT_IMAGE_RESOURCE_BUDGET = ImageResourceBudget()
+
+
+class ImageDecompressionBombError(ValueError):
+    """图片头声明的像素数超过硬解压炸弹红线，必须在解码前拒收。"""
+
+
+@dataclass(frozen=True, slots=True)
+class ImageHeaderInfo:
+    """仅解析图片头获得的元数据（不触发像素解码）。"""
+
+    image_format: str | None
+    width: int
+    height: int
+    mode: str
+
+
+_IMAGE_MODE_BYTES_PER_PIXEL: dict[str, int] = {
+    "1": 1,
+    "L": 1,
+    "P": 1,
+    "LA": 2,
+    "PA": 2,
+    "I;16": 2,
+    "I;16L": 2,
+    "I;16B": 2,
+    "I;16N": 2,
+    "BGR;15": 2,
+    "BGR;16": 2,
+    "RGB": 3,
+    "YCbCr": 3,
+    "LAB": 3,
+    "HSV": 3,
+    "BGR;24": 3,
+    "RGBA": 4,
+    "CMYK": 4,
+    "I": 4,
+    "F": 4,
+    "RGBX": 4,
+    "RGBa": 4,
+    "BGR;32": 4,
+}
+
+
+def image_mode_bytes_per_pixel(mode: str | None) -> int:
+    """按 Pillow 色彩模式保守估算每像素解码后占用字节数。"""
+    if not mode:
+        return 4
+    return _IMAGE_MODE_BYTES_PER_PIXEL.get(mode, 4)
+
+
+def estimate_decoded_image_bytes(width: int, height: int, mode: str | None = "RGBA") -> int:
+    """估算单图解码为原始像素缓冲后的内存占用（字节）。"""
+    if width <= 0 or height <= 0:
+        return 0
+    return width * height * image_mode_bytes_per_pixel(mode)
+
+
+def inspect_image_header(
+    content: bytes,
+    *,
+    hard_max_pixels: int = HARD_IMAGE_DECOMPRESSION_BOMB_PIXELS,
+) -> ImageHeaderInfo | None:
+    """解码前仅读取图像头信息，先验硬解压炸弹红线；无法识别返回 None。"""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as image:
+                width, height = image.size
+                image_format = image.format
+                mode = image.mode
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ImageDecompressionBombError("图片像素数超过硬解压炸弹红线。") from None
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    if width * height > hard_max_pixels:
+        raise ImageDecompressionBombError("图片像素数超过硬解压炸弹红线。")
+    return ImageHeaderInfo(image_format=image_format, width=width, height=height, mode=mode)
+
+
+def image_exceeds_single_budget(
+    width: int,
+    height: int,
+    mode: str | None,
+    budget: ImageResourceBudget,
+) -> bool:
+    """判断单图尺寸、像素总数或估算解码内存是否超出单图预算。"""
+    if width <= 0 or height <= 0:
+        return False
+    return (
+        width > budget.max_image_width
+        or height > budget.max_image_height
+        or width * height > budget.max_image_pixels
+        or estimate_decoded_image_bytes(width, height, mode) > budget.max_image_decoded_bytes
+    )
+
+
+def compute_downscaled_dimensions(
+    width: int,
+    height: int,
+    mode: str | None,
+    budget: ImageResourceBudget,
+) -> tuple[int, int]:
+    """按单图预算计算确定性等比缩放目标宽高，严格满足全部单图限额。"""
+    bpp = image_mode_bytes_per_pixel(mode)
+    pixels = max(1, width * height)
+    scale = min(
+        1.0,
+        budget.max_image_width / max(1, width),
+        budget.max_image_height / max(1, height),
+        math.sqrt(budget.max_image_pixels / pixels),
+        math.sqrt(budget.max_image_decoded_bytes / max(1, pixels * bpp)),
+    )
+    new_w = max(1, int(math.floor(width * scale)))
+    new_h = max(1, int(math.floor(height * scale)))
+    while image_exceeds_single_budget(new_w, new_h, mode, budget) and (new_w > 1 or new_h > 1):
+        if new_w >= new_h and new_w > 1:
+            new_w -= 1
+        elif new_h > 1:
+            new_h -= 1
+        else:
+            break
+    return new_w, new_h
 
 
 @dataclass(frozen=True, slots=True)

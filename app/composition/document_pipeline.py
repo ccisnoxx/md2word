@@ -92,11 +92,15 @@ def build_document_pipeline(
 
     file_upload_service = platform.file_upload_service
     audit_service = platform.audit_service
-    document_ir_service = MinerUToDocumentIRService(pdf_crop_provider=PopplerPdfTableCropProvider(),
-                                                    page_rasterizer=PopplerPdfPageRasterizer(),
-                                                    degradation_policy=PageDegradationPolicy(
-                                                        max_page_ratio=settings.page_degradation_max_ratio,
-                                                        allow_single_page=settings.page_degradation_allow_single_page))
+    document_ir_service = MinerUToDocumentIRService(
+        image_budget=settings.image_resource_budget(),
+        pdf_crop_provider=PopplerPdfTableCropProvider(),
+        page_rasterizer=PopplerPdfPageRasterizer(),
+        degradation_policy=PageDegradationPolicy(
+            max_page_ratio=settings.page_degradation_max_ratio,
+            allow_single_page=settings.page_degradation_allow_single_page,
+        ),
+    )
     ai_provider_config_service = AiProviderConfigService(settings)
     mineru_config_service = MinerUConfigService(settings)
     translation_provider = build_translation_provider(
@@ -104,7 +108,11 @@ def build_document_pipeline(
         config_resolver=ai_provider_config_service.get_effective_config,
     )
     document_ir_translation_service = DocumentIRTranslationService(
-        translation_provider, table_context_enabled=settings.translation_table_context_enabled,
+        translation_provider,
+        table_context_mode=settings.effective_translation_table_context_mode,
+        max_table_context_chars=settings.translation_table_context_max_table_chars,
+        oversized_item_policy=settings.translation_oversized_item_policy,
+        max_chunks_per_item=settings.translation_max_chunks_per_item,
     )
     translation_audit_service = TranslationAuditService(
         settings,
@@ -162,8 +170,8 @@ def build_document_pipeline(
     )
     document_job_task_queue = _build_document_job_task_queue(settings, document_job_execution_service)
     # 批次队列依赖已构造的执行服务，执行服务又持有翻译协作者，因此在两者都就绪后回填。
-    document_job_execution_service.translation_batches.set_translation_batch_task_queue(
-        _build_document_translation_batch_task_queue(settings, document_job_execution_service))
+    translation_batch_task_queue = _build_document_translation_batch_task_queue(settings, document_job_execution_service)
+    document_job_execution_service.translation_batches.set_translation_batch_task_queue(translation_batch_task_queue)
     document_job_recovery_service = DocumentJobRecoveryService(
         settings,
         adapters.document_job_repository,
@@ -185,6 +193,7 @@ def build_document_pipeline(
         word_preview_service=word_preview_service,
         audit_service=audit_service,
         translation_generation_summarizer=document_job_execution_service.translation_batches,
+        translation_batch_task_queue=translation_batch_task_queue,
     )
     return DocumentPipeline(
         document_ir_service=document_ir_service,

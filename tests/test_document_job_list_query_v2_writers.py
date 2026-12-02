@@ -147,7 +147,7 @@ class SqliteV2WriterTests(TestCase):
         submission = NewGenerationSubmission(request_id=str(uuid4()), actor_id="U", note="再次处理",
             expected_source=observed_review_source(current, None), expected_request_snapshot_sha256=digest(current.request_snapshot),
             source_file=source, audit_id="audit-generation", trace_id="trace-generation")
-        acceptance, updated, replayed = self.jobs.accept_document_job_new_generation("job", submission=submission, max_retries=3)
+        acceptance, updated, replayed = self.jobs.accept_document_job_new_generation("job", submission=submission, max_manual_generations=3)
         self.assertFalse(replayed)
         self.assertEqual(updated.retry_count, 1)
         first = self.assert_job_projection()
@@ -155,7 +155,7 @@ class SqliteV2WriterTests(TestCase):
         raw = json.loads(self.assert_job_projection()["payload"])
         self.assertEqual(raw["unknown_raw"], {"keep": True})
         self.assertEqual(raw[GENERATION_REQUESTS_ENVELOPE], json.loads(first["payload"])[GENERATION_REQUESTS_ENVELOPE])
-        replay, _, replayed = self.jobs.accept_document_job_new_generation("job", submission=submission, max_retries=3)
+        replay, _, replayed = self.jobs.accept_document_job_new_generation("job", submission=submission, max_manual_generations=3)
         self.assertTrue(replayed)
         self.assertEqual(acceptance, replay)
         with self.backend.connect() as connection:

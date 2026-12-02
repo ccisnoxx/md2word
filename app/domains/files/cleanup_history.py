@@ -137,6 +137,10 @@ class FileRetentionCleanupRunHistoryService:
             if existing is not None and existing.cleanup_plan is not None
             else build_signed_cleanup_plan(report, signing_secret=signing_secret)
         )
+        s3_executed = any(
+            item.storage_provider == "s3" and item.deleted
+            for item in report.physical_delete.items
+        )
         record = FileRetentionCleanupRunHistoryRecord(
             run_id=report.run_id,
             status="executed",
@@ -148,6 +152,7 @@ class FileRetentionCleanupRunHistoryService:
             totals=dict(report.physical_delete.totals),
             safety=_build_safety(
                 physical_delete_executed=True,
+                s3_delete_executed=s3_executed,
                 audit_events_written=audit_events_written,
                 history_recorded=True,
                 signed_plan_created=cleanup_plan is not None,
@@ -343,13 +348,14 @@ def _build_safety(
     history_recorded: bool,
     signed_plan_created: bool,
     signed_plan_verified: bool,
+    s3_delete_executed: bool = False,
 ) -> dict[str, bool]:
     """生成 history 内保存的 cleanup safety flags。"""
 
     return {
         "scheduler_loop_executed": False,
         "provider_calls_executed": False,
-        "s3_delete_executed": False,
+        "s3_delete_executed": s3_delete_executed,
         "physical_delete_executed": physical_delete_executed,
         "physical_delete_contract_reused": True,
         "audit_events_written": audit_events_written,

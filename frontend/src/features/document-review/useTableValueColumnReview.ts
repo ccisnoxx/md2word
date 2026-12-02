@@ -197,6 +197,27 @@ export function useTableValueColumnReview(options: {
     }
   }
 
+  function appendTables(tables: DocumentQualityTableItemResponse[]): number {
+    const incoming = buildInitialFragmentDrafts(tables, {
+      reportSha256: boundReportSha256.value,
+      generation: boundGeneration.value,
+    });
+    const existingIds = new Set(fragments.value.map((item) => item.fragmentId));
+    const added = incoming.filter((item) => !existingIds.has(item.fragmentId));
+    if (!added.length) {
+      return 0;
+    }
+    fragments.value = [...fragments.value, ...added];
+    if (!activeFragmentId.value) {
+      const firstEditable = added.find((item) => item.readOnlyReason === null);
+      activeFragmentId.value = firstEditable?.fragmentId ?? added[0]?.fragmentId ?? "";
+    }
+    if (added.some((item) => item.readOnlyReason === null && !item.sourcePdfSha256)) {
+      void hydrateSourcePdfSha256();
+    }
+    return added.length;
+  }
+
   function close(): void {
     visible.value = false;
   }
@@ -344,6 +365,7 @@ export function useTableValueColumnReview(options: {
     validation,
     canSubmit,
     open,
+    appendTables,
     close,
     applyImportedJson,
     submit,

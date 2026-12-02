@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "三持久化后端零 DDL JSON payload 扩展、锁内零对象/网络 I/O、精确 object_key 与不可复活红线。"}
+{"file": ".trellis/spec/backend/document-job-mode-contract.md", "reason": "任务生命周期状态、取消边界、可用动作与发布保护不变量。"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "API 与 Worker 启动初始化边界、S3 与启动恢复配置强校验规则。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "ApplicationError 类别映射、脱敏错误码与 ops-alerts 规范。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "定向最小验证、OpenAPI 快照同步与文档一致性要求。"}
+{"file": ".trellis/spec/frontend/ui-quality-guidelines.md", "reason": "前端任务详情、文件清理与系统状态页展示及交互规范。"}
+{"file": ".trellis/tasks/12-02-batch4-lifecycle-storage-and-readiness/design.md", "reason": "第四批 P1-07/08/09 与 P2-10/11/12 架构设计、5 条红线及回滚矩阵。"}

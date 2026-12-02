@@ -8,6 +8,7 @@ import {
   documentJobActionDisabledReasons,
   documentJobDownloadNotice,
   documentJobQualityFlagText,
+  documentReviewFlagSuggestion,
   documentJobModeCreateLanguage,
   documentJobModeOptions,
   documentJobModeRequiresTranslationResources,
@@ -370,8 +371,31 @@ describe("document job quality evidence", () => {
     expect(documentJobQualityFlagText("docx_unstyled_heading_candidates:1")).toBe("疑似标题未样式化 · docx_unstyled_heading_candidates:1");
     expect(documentJobQualityFlagText("docx_wide_table_without_landscape:1")).toBe("宽表未横版 · docx_wide_table_without_landscape:1");
     expect(documentJobQualityFlagText("table_missing_source_notice")).toBe("表格缺失提示（无源图） · table_missing_source_notice");
+    expect(documentJobQualityFlagText("table_editable_transcript_fallback")).toBe("表格可编辑文本转录（需复核） · table_editable_transcript_fallback");
+    expect(documentJobQualityFlagText("table_wide_exceeds_landscape")).toBe("超宽表超出横向页宽 · table_wide_exceeds_landscape");
     expect(documentJobQualityFlagText("image_missing_source_notice")).toBe("图片缺失提示（无源图） · image_missing_source_notice");
+    expect(documentJobQualityFlagText("image_asset_downscaled")).toBe("超限图片已等比缩放 · image_asset_downscaled");
     expect(documentJobQualityFlagText("invalid_table_merge")).toBe("表格合并结构异常 · invalid_table_merge");
+    expect(documentJobQualityFlagText("translation_oversized_item_preserved_source")).toBe(
+      "超长受保护片段保留原文（需复核） · translation_oversized_item_preserved_source",
+    );
+    expect(documentJobQualityFlagText("table_context_unavailable")).toBe(
+      "部分表格翻译上下文已回退 · table_context_unavailable",
+    );
+    expect(
+      documentReviewFlagSuggestion({
+        code: "translation_oversized_item_preserved_source",
+        severity: "warning",
+        table_id: null,
+      }),
+    ).toContain("保留原文");
+    expect(
+      documentReviewFlagSuggestion({
+        code: "table_context_unavailable",
+        severity: "warning",
+        table_id: "tbl_01",
+      }),
+    ).toContain("无上下文翻译");
   });
 
   it("keeps successful output in manual review until an admin signs off outside automatic evidence", () => {
@@ -387,6 +411,25 @@ describe("document job quality evidence", () => {
     expect(summary.status).toBe("manual_review_required");
     expect(summary.flags).toEqual([]);
     expect(summary.title).toContain("人工复核");
+  });
+
+  it("formats strict_single_column/v1 and legacy layout strategies in evidence items", () => {
+    const job = buildJob(defaultAvailableActions, { result_file_id: "file_word" });
+    const cases: Array<[string, string]> = [
+      ["strict_single_column/v1", "严格单栏（strict_single_column/v1）"],
+      ["single_column_flow/v1", "单栏重排（single_column_flow/v1）"],
+      ["legacy_source_layout/v1", "旧源版式（legacy_source_layout/v1）"],
+    ];
+    for (const [strategy, expectedLabel] of cases) {
+      const summary = buildDocumentJobQualityEvidence(job, [
+        buildFile({
+          id: "file_word",
+          file_type: "generated_word",
+          metadata: { renderer_mode: "layout_v2", layout_strategy: strategy },
+        }),
+      ]);
+      expect(summary.evidenceItems).toContainEqual({ label: "排版策略", value: expectedLabel, mono: false });
+    }
   });
 });
 

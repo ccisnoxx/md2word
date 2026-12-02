@@ -244,7 +244,6 @@ class OpsIntegrationControlPlaneService:
         if not self.settings.jobs_artifact_s3_bucket:
             reasons.append("s3_bucket_not_configured")
         reasons.append("localstack_contract_not_executed_in_runtime")
-        reasons.append("real_s3_delete_adapter_not_implemented")
         return self._capability(
             capability_id="s3_deletion",
             label="Real S3 deletion",
@@ -270,7 +269,7 @@ class OpsIntegrationControlPlaneService:
                 "fake_file_retention_contract_version": S3_DELETE_FAKE_CONTRACT_VERSION,
                 "localstack_harness": S3_DELETE_LOCALSTACK_HARNESS,
                 "localstack_fake_parity_contract": True,
-                "real_s3_delete_adapter_implemented": False,
+                "real_s3_delete_adapter_implemented": True,
                 "secret_values_exposed": False,
             },
         )

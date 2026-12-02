@@ -2059,6 +2059,16 @@
             "title": "Canceled At",
             "type": "string"
           },
+          "cancellation_settlement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentJobCancellationSettlementResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "job": {
             "$ref": "#/components/schemas/DocumentJobResponse"
           },
@@ -2083,6 +2093,125 @@
           "job"
         ],
         "title": "DocumentJobCancelResponse",
+        "type": "object"
+      },
+      "DocumentJobCancellationPropagationActionResponse": {
+        "description": "取消任务时各传播目标的执行摘要。",
+        "properties": {
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "revoked",
+              "canceled",
+              "cooperative_abort_scheduled",
+              "unsupported_by_provider",
+              "not_applicable",
+              "failed"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "target_type": {
+            "enum": [
+              "job_queue",
+              "translation_batch",
+              "mineru_provider",
+              "translation_provider"
+            ],
+            "title": "Target Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_type",
+          "outcome"
+        ],
+        "title": "DocumentJobCancellationPropagationActionResponse",
+        "type": "object"
+      },
+      "DocumentJobCancellationSettlementResponse": {
+        "description": "任务取消对账视图：诚实标明外部在途解析/翻译是否可能仍在继续。",
+        "properties": {
+          "external_work_may_continue": {
+            "default": false,
+            "title": "External Work May Continue",
+            "type": "boolean"
+          },
+          "pending_external_sources": {
+            "items": {
+              "enum": [
+                "mineru_parse",
+                "translation_batch"
+              ],
+              "type": "string"
+            },
+            "title": "Pending External Sources",
+            "type": "array"
+          },
+          "propagation_actions": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentJobCancellationPropagationActionResponse"
+            },
+            "title": "Propagation Actions",
+            "type": "array"
+          },
+          "requested_at": {
+            "format": "date-time",
+            "title": "Requested At",
+            "type": "string"
+          },
+          "settled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settled At"
+          },
+          "settlement_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settlement Reason"
+          },
+          "state": {
+            "default": "settled",
+            "enum": [
+              "settled",
+              "pending_settlement"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "requested_at"
+        ],
+        "title": "DocumentJobCancellationSettlementResponse",
         "type": "object"
       },
       "DocumentJobCloneRequest": {
@@ -2737,6 +2866,18 @@
             "title": "Confirmation Phrase",
             "type": "string"
           },
+          "deletion_state": {
+            "default": "deleted",
+            "enum": [
+              "active",
+              "delete_requested",
+              "deleting",
+              "delete_failed",
+              "deleted"
+            ],
+            "title": "Deletion State",
+            "type": "string"
+          },
           "files": {
             "items": {
               "$ref": "#/components/schemas/DocumentJobDeleteFileResponse"
@@ -2792,6 +2933,17 @@
             "title": "Deleted",
             "type": "boolean"
           },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
           "file_id": {
             "title": "File Id",
             "type": "string"
@@ -2806,6 +2958,17 @@
               }
             ],
             "title": "File Type"
+          },
+          "keep_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keep Category"
           },
           "metadata_updated": {
             "default": false,
@@ -2897,6 +3060,18 @@
             "title": "Confirmation Phrase",
             "type": "string"
           },
+          "deletion_state": {
+            "default": "active",
+            "enum": [
+              "active",
+              "delete_requested",
+              "deleting",
+              "delete_failed",
+              "deleted"
+            ],
+            "title": "Deletion State",
+            "type": "string"
+          },
           "files": {
             "items": {
               "$ref": "#/components/schemas/DocumentJobDeleteFileResponse"
@@ -2962,6 +3137,97 @@
           }
         },
         "title": "DocumentJobDeleteSafetyResponse",
+        "type": "object"
+      },
+      "DocumentJobDeletionSummaryResponse": {
+        "description": "脱敏任务删除状态机进度摘要，不暴露 object_key 或本地路径。",
+        "properties": {
+          "attempt_count": {
+            "default": 0,
+            "title": "Attempt Count",
+            "type": "integer"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "deleted_count": {
+            "default": 0,
+            "title": "Deleted Count",
+            "type": "integer"
+          },
+          "failed_count": {
+            "default": 0,
+            "title": "Failed Count",
+            "type": "integer"
+          },
+          "kept_count": {
+            "default": 0,
+            "title": "Kept Count",
+            "type": "integer"
+          },
+          "last_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error Code"
+          },
+          "pending_count": {
+            "default": 0,
+            "title": "Pending Count",
+            "type": "integer"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "total_files": {
+            "default": 0,
+            "title": "Total Files",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "plan_id"
+        ],
+        "title": "DocumentJobDeletionSummaryResponse",
         "type": "object"
       },
       "DocumentJobDownloadUrlResponse": {
@@ -4304,6 +4570,18 @@
             ],
             "title": "Canceled At"
           },
+          "cancellation_settlement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentJobCancellationSettlementResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "任务取消传播与外部在途工作对账状态。",
+            "readOnly": true
+          },
           "company_id": {
             "title": "Company Id",
             "type": "string"
@@ -4328,6 +4606,13 @@
           "created_by": {
             "title": "Created By",
             "type": "string"
+          },
+          "current_generation_retry_count": {
+            "default": 0,
+            "description": "当前人工代次内的技术失败重试次数。",
+            "readOnly": true,
+            "title": "Current Generation Retry Count",
+            "type": "integer"
           },
           "debug_full_text_enabled": {
             "default": false,
@@ -4367,6 +4652,32 @@
               }
             ],
             "title": "Deleted By"
+          },
+          "deletion_state": {
+            "default": "active",
+            "description": "任务删除状态机当前态。",
+            "enum": [
+              "active",
+              "delete_requested",
+              "deleting",
+              "delete_failed",
+              "deleted"
+            ],
+            "readOnly": true,
+            "title": "Deletion State",
+            "type": "string"
+          },
+          "deletion_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocumentJobDeletionSummaryResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "任务删除状态机脱敏进度摘要，不含 object_key。",
+            "readOnly": true
           },
           "delivery_status": {
             "default": "internal_draft",
@@ -4440,6 +4751,13 @@
             "description": "仅任务详情接口填充；列表等其他接口恒为 null。",
             "readOnly": true
           },
+          "failure_retry_count": {
+            "default": 0,
+            "description": "任务累计技术失败重试次数。",
+            "readOnly": true,
+            "title": "Failure Retry Count",
+            "type": "integer"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -4450,6 +4768,13 @@
             },
             "title": "Image Asset File Ids",
             "type": "array"
+          },
+          "manual_generation_count": {
+            "default": 0,
+            "description": "任务累计人工新代次数（含表格值列核定同包重放）。",
+            "readOnly": true,
+            "title": "Manual Generation Count",
+            "type": "integer"
           },
           "mineru_batch_id": {
             "anyOf": [
@@ -8044,10 +8369,46 @@
           "summary": {
             "$ref": "#/components/schemas/DocumentQualitySummaryResponse"
           },
+          "table_semantics_actionable_findings_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Semantics Actionable Findings Count"
+          },
           "table_semantics_confirmation_required": {
             "default": false,
             "title": "Table Semantics Confirmation Required",
             "type": "boolean"
+          },
+          "table_semantics_findings_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Semantics Findings Count"
+          },
+          "table_semantics_readonly_findings_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Semantics Readonly Findings Count"
           }
         },
         "required": [
@@ -8436,6 +8797,11 @@
             "title": "Anchor Block Id",
             "type": "string"
           },
+          "detail_truncated": {
+            "default": false,
+            "title": "Detail Truncated",
+            "type": "boolean"
+          },
           "flags": {
             "items": {
               "$ref": "#/components/schemas/DocumentQualityTableFlagResponse"
@@ -8459,6 +8825,18 @@
             },
             "title": "Member Block Ids",
             "type": "array"
+          },
+          "omitted_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Omitted Findings Count",
+            "type": "integer"
+          },
+          "omitted_output_row_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Omitted Output Row Count",
+            "type": "integer"
           },
           "outputs": {
             "items": {
@@ -8486,6 +8864,7 @@
               "native",
               "placeholder",
               "mixed",
+              "editable_transcript",
               "missing_notice",
               "excluded_margin_artifact"
             ],
@@ -8716,6 +9095,12 @@
             ],
             "title": "Status"
           },
+          "table_semantics_actionable_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Table Semantics Actionable Findings Count",
+            "type": "integer"
+          },
           "table_semantics_confirmation_required": {
             "default": false,
             "title": "Table Semantics Confirmation Required",
@@ -8725,6 +9110,12 @@
             "default": 0,
             "minimum": 0.0,
             "title": "Table Semantics Findings Count",
+            "type": "integer"
+          },
+          "table_semantics_readonly_findings_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Table Semantics Readonly Findings Count",
             "type": "integer"
           }
         },
@@ -9014,6 +9405,17 @@
             ],
             "title": "Availability",
             "type": "string"
+          },
+          "findings_next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Findings Next Cursor"
           },
           "items": {
             "items": {
@@ -9704,7 +10106,10 @@
           "render_degradation": {
             "anyOf": [
               {
-                "const": "missing_notice",
+                "enum": [
+                  "missing_notice",
+                  "editable_transcript"
+                ],
                 "type": "string"
               },
               {
@@ -9756,6 +10161,158 @@
         "title": "DocumentReviewBlockItemResponse",
         "type": "object"
       },
+      "DocumentReviewBlockLocateResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "available_source_pages": {
+            "items": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": "Available Source Pages",
+            "type": "array"
+          },
+          "block": {
+            "$ref": "#/components/schemas/DocumentReviewBlockItemResponse"
+          },
+          "content_snapshot": {
+            "$ref": "#/components/schemas/DocumentReviewContentSnapshotResponse"
+          },
+          "index_in_filtered": {
+            "minimum": 0.0,
+            "title": "Index In Filtered",
+            "type": "integer"
+          },
+          "job_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.:\\-]+$",
+            "title": "Job Id",
+            "type": "string"
+          },
+          "next_block_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:\\-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Block Id"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "page_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Cursor"
+          },
+          "prev_block_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:\\-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prev Block Id"
+          },
+          "problem_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "flagged",
+                    "blocker",
+                    "warning",
+                    "info"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem Counts"
+          },
+          "review_manifest_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Manifest Sha256"
+          },
+          "source": {
+            "$ref": "#/components/schemas/DocumentQualitySourceResponse"
+          },
+          "total": {
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "window_items": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentReviewBlockItemResponse"
+            },
+            "title": "Window Items",
+            "type": "array"
+          },
+          "window_start": {
+            "minimum": 0.0,
+            "title": "Window Start",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id",
+          "source",
+          "content_snapshot",
+          "block",
+          "index_in_filtered",
+          "total",
+          "window_start",
+          "page_cursor",
+          "next_cursor",
+          "prev_block_id",
+          "next_block_id",
+          "window_items"
+        ],
+        "title": "DocumentReviewBlockLocateResponse",
+        "type": "object"
+      },
       "DocumentReviewBlocksResponse": {
         "additionalProperties": false,
         "properties": {
@@ -9767,6 +10324,14 @@
             ],
             "title": "Availability",
             "type": "string"
+          },
+          "available_source_pages": {
+            "items": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": "Available Source Pages",
+            "type": "array"
           },
           "content_snapshot": {
             "$ref": "#/components/schemas/DocumentReviewContentSnapshotResponse"
@@ -9796,6 +10361,29 @@
             ],
             "title": "Next Cursor"
           },
+          "problem_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "flagged",
+                    "blocker",
+                    "warning",
+                    "info"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem Counts"
+          },
           "reason_code": {
             "anyOf": [
               {
@@ -9806,6 +10394,18 @@
               }
             ],
             "title": "Reason Code"
+          },
+          "review_manifest_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Manifest Sha256"
           },
           "source": {
             "$ref": "#/components/schemas/DocumentQualitySourceResponse"
@@ -11302,6 +11902,525 @@
         "title": "FileLibrarySearchResponse",
         "type": "object"
       },
+      "FileOrphanCandidateResponse": {
+        "description": "单条孤儿/非权威产物候选项（不含本地绝对文件系统路径）。",
+        "properties": {
+          "actionable_by_default": {
+            "default": true,
+            "title": "Actionable By Default",
+            "type": "boolean"
+          },
+          "age_seconds": {
+            "title": "Age Seconds",
+            "type": "integer"
+          },
+          "candidate_id": {
+            "title": "Candidate Id",
+            "type": "string"
+          },
+          "category": {
+            "enum": [
+              "storage_object_without_metadata",
+              "metadata_without_storage_object",
+              "stale_pending_upload",
+              "stale_deletion_claim",
+              "non_authoritative_obsolete",
+              "stale_multipart_uploads"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id"
+          },
+          "file_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Type"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "object_key_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Object Key Fingerprint"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "storage_provider": {
+            "title": "Storage Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "candidate_id",
+          "storage_provider",
+          "age_seconds",
+          "reason"
+        ],
+        "title": "FileOrphanCandidateResponse",
+        "type": "object"
+      },
+      "FileOrphanReconcileItemResponse": {
+        "description": "单条孤儿对账执行或预演明细。",
+        "properties": {
+          "candidate_id": {
+            "title": "Candidate Id",
+            "type": "string"
+          },
+          "category": {
+            "enum": [
+              "storage_object_without_metadata",
+              "metadata_without_storage_object",
+              "stale_pending_upload",
+              "stale_deletion_claim",
+              "non_authoritative_obsolete",
+              "stale_multipart_uploads"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "deleted": {
+            "default": false,
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id"
+          },
+          "metadata_updated": {
+            "default": false,
+            "title": "Metadata Updated",
+            "type": "boolean"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "storage_provider": {
+            "title": "Storage Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "candidate_id",
+          "storage_provider",
+          "outcome",
+          "reason"
+        ],
+        "title": "FileOrphanReconcileItemResponse",
+        "type": "object"
+      },
+      "FileOrphanReconcileRequest": {
+        "description": "Admin-only 孤儿对账请求；默认 dry_run=True，执行需 preview_hash + reason + 确认短语。",
+        "properties": {
+          "categories": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "storage_object_without_metadata",
+                    "metadata_without_storage_object",
+                    "stale_pending_upload",
+                    "stale_deletion_claim",
+                    "non_authoritative_obsolete",
+                    "stale_multipart_uploads"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Categories"
+          },
+          "confirmation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation"
+          },
+          "dry_run": {
+            "default": true,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "grace_seconds": {
+            "anyOf": [
+              {
+                "maximum": 31536000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grace Seconds"
+          },
+          "include_s3": {
+            "default": false,
+            "title": "Include S3",
+            "type": "boolean"
+          },
+          "limit_per_category": {
+            "default": 200,
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Limit Per Category",
+            "type": "integer"
+          },
+          "max_items": {
+            "default": 50,
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Max Items",
+            "type": "integer"
+          },
+          "preview_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Hash"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "FileOrphanReconcileRequest",
+        "type": "object"
+      },
+      "FileOrphanReconcileResponse": {
+        "description": "返回孤儿对账 dry-run 或 execute 汇总报告。",
+        "properties": {
+          "categories": {
+            "items": {
+              "enum": [
+                "storage_object_without_metadata",
+                "metadata_without_storage_object",
+                "stale_pending_upload",
+                "stale_deletion_claim",
+                "non_authoritative_obsolete",
+                "stale_multipart_uploads"
+              ],
+              "type": "string"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "confirmation_phrase": {
+            "title": "Confirmation Phrase",
+            "type": "string"
+          },
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "generated_at": {
+            "format": "date-time",
+            "title": "Generated At",
+            "type": "string"
+          },
+          "grace_seconds": {
+            "title": "Grace Seconds",
+            "type": "integer"
+          },
+          "include_s3": {
+            "title": "Include S3",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FileOrphanReconcileItemResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "preview_hash": {
+            "title": "Preview Hash",
+            "type": "string"
+          },
+          "safety": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "title": "Safety",
+            "type": "object"
+          },
+          "totals": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Totals",
+            "type": "object"
+          }
+        },
+        "required": [
+          "generated_at",
+          "dry_run",
+          "grace_seconds",
+          "include_s3",
+          "preview_hash",
+          "confirmation_phrase"
+        ],
+        "title": "FileOrphanReconcileResponse",
+        "type": "object"
+      },
+      "FileOrphanScanRequest": {
+        "description": "Admin-only 只读孤儿产物扫描请求。",
+        "properties": {
+          "categories": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "storage_object_without_metadata",
+                    "metadata_without_storage_object",
+                    "stale_pending_upload",
+                    "stale_deletion_claim",
+                    "non_authoritative_obsolete",
+                    "stale_multipart_uploads"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Categories"
+          },
+          "grace_seconds": {
+            "anyOf": [
+              {
+                "maximum": 31536000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grace Seconds"
+          },
+          "include_s3": {
+            "default": false,
+            "title": "Include S3",
+            "type": "boolean"
+          },
+          "limit_per_category": {
+            "default": 200,
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Limit Per Category",
+            "type": "integer"
+          }
+        },
+        "title": "FileOrphanScanRequest",
+        "type": "object"
+      },
+      "FileOrphanScanResponse": {
+        "description": "返回只读孤儿扫描报告与确定性 preview_hash。",
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/FileOrphanCandidateResponse"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "categories": {
+            "items": {
+              "enum": [
+                "storage_object_without_metadata",
+                "metadata_without_storage_object",
+                "stale_pending_upload",
+                "stale_deletion_claim",
+                "non_authoritative_obsolete",
+                "stale_multipart_uploads"
+              ],
+              "type": "string"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "confirmation_phrase": {
+            "title": "Confirmation Phrase",
+            "type": "string"
+          },
+          "counts_by_category": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Counts By Category",
+            "type": "object"
+          },
+          "generated_at": {
+            "format": "date-time",
+            "title": "Generated At",
+            "type": "string"
+          },
+          "grace_seconds": {
+            "title": "Grace Seconds",
+            "type": "integer"
+          },
+          "include_s3": {
+            "title": "Include S3",
+            "type": "boolean"
+          },
+          "limit_per_category": {
+            "title": "Limit Per Category",
+            "type": "integer"
+          },
+          "preview_hash": {
+            "title": "Preview Hash",
+            "type": "string"
+          },
+          "safety": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "title": "Safety",
+            "type": "object"
+          },
+          "truncated_categories": {
+            "items": {
+              "enum": [
+                "storage_object_without_metadata",
+                "metadata_without_storage_object",
+                "stale_pending_upload",
+                "stale_deletion_claim",
+                "non_authoritative_obsolete",
+                "stale_multipart_uploads"
+              ],
+              "type": "string"
+            },
+            "title": "Truncated Categories",
+            "type": "array"
+          }
+        },
+        "required": [
+          "generated_at",
+          "grace_seconds",
+          "include_s3",
+          "limit_per_category",
+          "preview_hash",
+          "confirmation_phrase"
+        ],
+        "title": "FileOrphanScanResponse",
+        "type": "object"
+      },
       "FileQuotaPolicyAuditReplayItemResponse": {
         "description": "返回 quota enforcement 审计事件的安全重放摘要。",
         "properties": {
@@ -12659,11 +13778,15 @@
               "deletable",
               "deleted",
               "already_missing",
+              "dry_run_verified",
+              "dry_run_missing",
               "skipped_not_found",
               "skipped_not_expired_status",
               "skipped_not_expired_time",
               "skipped_already_deleted",
+              "skipped_pending_upload",
               "skipped_unsupported_storage",
+              "skipped_s3_kill_switch",
               "skipped_missing_object_key",
               "skipped_publication_protected",
               "skipped_deletion_reserved",
@@ -13317,10 +14440,14 @@
         "type": "object"
       },
       "FileRetentionS3DeleteContractResponse": {
-        "description": "返回 S3 fake deletion safety contract，不代表真实删除授权。",
+        "description": "返回 S3 删除安全合同或真实删除回执摘要。",
         "properties": {
           "adapter_mode": {
-            "const": "fake",
+            "enum": [
+              "fake",
+              "dry_run",
+              "real"
+            ],
             "title": "Adapter Mode",
             "type": "string"
           },
@@ -13329,12 +14456,45 @@
             "type": "string"
           },
           "contract_version": {
-            "const": "s3-delete-fake-v1",
+            "enum": [
+              "s3-delete-fake-v1",
+              "s3-delete-v1"
+            ],
             "title": "Contract Version",
             "type": "string"
           },
+          "delete_marker": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delete Marker"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
           "expected_outcome": {
-            "const": "fake_skipped",
+            "enum": [
+              "fake_skipped",
+              "dry_run_verified",
+              "dry_run_missing",
+              "deleted",
+              "already_missing",
+              "skipped_kill_switch",
+              "failed"
+            ],
             "title": "Expected Outcome",
             "type": "string"
           },
@@ -13349,6 +14509,28 @@
             "title": "Object Key",
             "type": "string"
           },
+          "provider_request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Request Id"
+          },
+          "retryable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retryable"
+          },
           "safety": {
             "additionalProperties": {
               "type": "boolean"
@@ -13359,6 +14541,17 @@
           "target_exact": {
             "title": "Target Exact",
             "type": "boolean"
+          },
+          "verified_absent": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified Absent"
           },
           "version_id": {
             "anyOf": [
@@ -17631,6 +18824,7 @@
               "reference_image",
               "pdf_crop",
               "pdf_page",
+              "editable_transcript",
               "missing_notice"
             ],
             "title": "Preserved As",
@@ -30149,7 +31343,7 @@
     },
     "/api/v1/document-jobs/{job_id}/quality/tables": {
       "get": {
-        "description": "分页读取严格认证后、经过白名单投影的表格证据。",
+        "description": "分页读取严格认证后、经过白名单投影的表格证据；支持按可核定/问题码/单表过滤与网格折叠。",
         "operationId": "get_document_job_quality_tables_api_v1_document_jobs__job_id__quality_tables_get",
         "parameters": [
           {
@@ -30187,6 +31381,95 @@
                 }
               ],
               "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "actionable",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Actionable",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "finding_code",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Finding Code"
+            }
+          },
+          {
+            "in": "query",
+            "name": "table_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_cell_grid",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Cell Grid",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "findings_limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Findings Limit"
+            }
+          },
+          {
+            "in": "query",
+            "name": "findings_cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2048,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Findings Cursor"
             }
           },
           {
@@ -31257,6 +32540,40 @@
             }
           },
           {
+            "in": "query",
+            "name": "table_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
             "in": "header",
             "name": "Authorization",
             "required": false,
@@ -31532,6 +32849,435 @@
           }
         },
         "summary": "List Document Job Review Blocks",
+        "tags": [
+          "document-jobs"
+        ]
+      }
+    },
+    "/api/v1/document-jobs/{job_id}/review/blocks/locate": {
+      "get": {
+        "description": "大文档复核直达定位：按 block_id/table_id/source_page_index/q 返回目标块及其分页窗口。",
+        "operationId": "locate_document_job_review_block_api_v1_document_jobs__job_id__review_blocks_locate_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "block_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Block Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "table_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source_page_index",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Page Index"
+            }
+          },
+          {
+            "in": "query",
+            "name": "block_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "image",
+                    "list",
+                    "formula"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Block Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "problem",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "flagged"
+              ],
+              "title": "Problem",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "blocker",
+                "warning",
+                "info"
+              ],
+              "title": "Severity",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentReviewBlockLocateResponse"
+                }
+              }
+            },
+            "description": "已授权的当前观察或本次复核提交结果。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "游标无效。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "需要有效用户 JWT。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "任务归属或角色不允许访问。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "任务或已声明质量实物不存在。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "来源、证据或复核状态冲突；请刷新后核对。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "detail": "服务内部错误，请凭 trace_id 联系管理员。",
+                  "error": {
+                    "code": "internal_error",
+                    "message": "服务内部错误，请凭 trace_id 联系管理员。",
+                    "request_id": "trace-example",
+                    "status_code": 500,
+                    "trace_id": "trace-example"
+                  },
+                  "error_code": "internal_error",
+                  "request_id": "trace-example",
+                  "trace_id": "trace-example"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误；复核可能已提交，请用 GET /review 与 /review/history 对账，勿自动重试批准。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityReviewErrorResponse"
+                }
+              }
+            },
+            "description": "已知存储或预览服务不可用。",
+            "headers": {
+              "Cache-Control": {
+                "description": "本操作的成功和错误响应均禁止缓存。",
+                "schema": {
+                  "enum": [
+                    "no-store"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Trace-Id": {
+                "description": "与错误正文 request_id/trace_id 一致的当次请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Locate Document Job Review Block",
         "tags": [
           "document-jobs"
         ]
@@ -32944,6 +34690,133 @@
           }
         },
         "summary": "Search File Library",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/files/orphans/reconcile": {
+      "post": {
+        "description": "Admin-only 双阶段孤儿对账：默认 dry_run=True；execute 需核对 preview_hash、reason 与确认短语。",
+        "operationId": "reconcile_orphan_artifacts_api_v1_files_orphans_reconcile_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileOrphanReconcileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileOrphanReconcileResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reconcile Orphan Artifacts",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/files/orphans/scan": {
+      "post": {
+        "description": "Admin-only 只读扫描 6 类孤儿及非权威历史产物，返回 preview_hash 供双阶段对账。",
+        "operationId": "scan_orphan_artifacts_api_v1_files_orphans_scan_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FileOrphanScanRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileOrphanScanResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Scan Orphan Artifacts",
         "tags": [
           "files"
         ]
