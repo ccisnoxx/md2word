@@ -170,13 +170,30 @@ class DocumentJobResponse(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _normalize_deletion_state(cls, value: Any) -> Any:
-        """兼容历史或未显式传入 deletion_state 的任务字典，避免 None 触发字面量校验失败。"""
-        if isinstance(value, dict) and value.get("deletion_state") is None:
-            normalized = dict(value)
+    def _normalize_legacy_nullable_fields(cls, value: Any) -> Any:
+        """兼容历史或未水化任务字典，避免 deletion_state 与三项代次计数器为 None 触发校验失败。"""
+        if not isinstance(value, dict):
+            return value
+        need_copy = (
+            value.get("deletion_state") is None
+            or value.get("failure_retry_count") is None
+            or value.get("current_generation_retry_count") is None
+            or value.get("manual_generation_count") is None
+        )
+        if not need_copy:
+            return value
+        normalized = dict(value)
+        if normalized.get("deletion_state") is None:
             normalized["deletion_state"] = "deleted" if normalized.get("deleted_at") is not None else "active"
-            return normalized
-        return value
+        raw_retry = normalized.get("retry_count")
+        fallback_retry = max(0, raw_retry) if isinstance(raw_retry, int) and not isinstance(raw_retry, bool) else 0
+        if normalized.get("failure_retry_count") is None:
+            normalized["failure_retry_count"] = fallback_retry
+        if normalized.get("current_generation_retry_count") is None:
+            normalized["current_generation_retry_count"] = fallback_retry
+        if normalized.get("manual_generation_count") is None:
+            normalized["manual_generation_count"] = 0
+        return normalized
     quality_status: DocumentJobQualityStatus = Field(
         default="pending", json_schema_extra={"readOnly": True}, description="当前任务的系统质量结论。"
     )

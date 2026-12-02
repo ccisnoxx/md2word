@@ -668,6 +668,68 @@ class FaultInjectionRegressionMatrixTests(V2PublicationFixture, unittest.TestCas
                 self.assertEqual(canceled["status"], "canceled")
                 self.assertIsNotNone(canceled.get("cancellation_settlement"))
 
+    def test_incidents_endpoint_and_job_response_handle_legacy_none_generation_counters(self) -> None:
+        """回归测试：历史或未水化任务的代次计数器为 None 时，DocumentJobResponse 与 /incidents 异常队列均正常归一化返回。"""
+        from app.domains.document_jobs.views.jobs import DocumentJobResponse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = fixtures.build_test_runtime(
+                Path(tmp),
+                jobs_repository_backend="database",
+                jobs_artifact_storage_backend="local_object",
+                auth_jwt_secret_key="test-jwt-secret",
+                auth_internal_users_json=fixtures.build_auth_users_json(),
+                document_jobs_worker_backend="disabled",
+            )
+            with TestClient(create_app(runtime)) as client:
+                admin_headers = fixtures.build_auth_header(client, username="admin", password="admin-pass")
+                src = _upload_pdf(client, admin_headers, "legacy-incident.pdf")
+                created = client.post(
+                    "/api/v1/document-jobs",
+                    headers=admin_headers,
+                    json={"source_file_id": src["id"]},
+                )
+                self.assertEqual(created.status_code, 201, created.text)
+                job_id = created.json()["job_id"]
+                failed_job = runtime.document_job_repository.update_document_job(
+                    job_id,
+                    status="failed",
+                    stage="failed",
+                    failed_stage="parsing",
+                    error_code="mineru_failed",
+                    error_message="simulated failure",
+                    retry_count=2,
+                    failure_retry_count=None,
+                    current_generation_retry_count=None,
+                    manual_generation_count=None,
+                )
+                assert failed_job is not None
+
+                # 直接解包含 None 计数器的任务字典构造 DocumentJobResponse 不应抛 ValidationError
+                direct_resp = DocumentJobResponse(
+                    **{
+                        **failed_job.model_dump(mode="python"),
+                        "failure_retry_count": None,
+                        "current_generation_retry_count": None,
+                        "manual_generation_count": None,
+                        "deletion_state": None,
+                    }
+                )
+                self.assertEqual(direct_resp.failure_retry_count, 2)
+                self.assertEqual(direct_resp.current_generation_retry_count, 2)
+                self.assertEqual(direct_resp.manual_generation_count, 0)
+                self.assertEqual(direct_resp.deletion_state, "active")
+
+                # 真实 HTTP /api/v1/document-job-incidents 必须返回 200 且带正确归一化计数器
+                inc_resp = client.get("/api/v1/document-job-incidents", headers=admin_headers)
+                self.assertEqual(inc_resp.status_code, 200, inc_resp.text)
+                items = inc_resp.json()["items"]
+                matched = [item for item in items if item["job"]["id"] == job_id]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["job"]["failure_retry_count"], 2)
+                self.assertEqual(matched[0]["job"]["current_generation_retry_count"], 2)
+                self.assertEqual(matched[0]["job"]["manual_generation_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

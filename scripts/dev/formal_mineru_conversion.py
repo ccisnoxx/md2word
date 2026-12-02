@@ -186,7 +186,8 @@ class RequestOnlyTranslationProvider:
 
 
 _OFFLINE_PLACEHOLDER_RE = re.compile(r"\{\{MD2W_PT_v1_(?:0|[1-9][0-9]*)_[1-9][0-9]*\}\}")
-_OFFLINE_NATURAL_WORD_RE = re.compile(r"[A-Za-z\u4e00-\u9fff\u0400-\u04ff]{2,}")
+# 仅匹配不与 ASCII 字母/数字/下划线紧邻的独立自然语言词，避免切分 "5mm"/"2abc" 破坏受保护 token 右边界。
+_OFFLINE_NATURAL_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z\u4e00-\u9fff\u0400-\u04ff]{2,}(?![A-Za-z0-9_])")
 _OFFLINE_PREFIX_BY_PAIR: dict[str, str] = {
     "en2zh": "译文 ",
     "ru2zh": "译文 ",
@@ -420,8 +421,11 @@ def _translate_if_needed(document_ir: DocumentIR, request: FormalMinerUConversio
 
     source_items: dict[str, str] = {}
     prepared_requests: tuple[TranslationProviderRequest, ...] = ()
+    # 未显式注入自定义 translation_provider 时始终先执行共享规划与编码预检，保证坏输入早于 OpenAI Provider 初始化被拦住。
+    need_preflight = request.translation_provider is None
     need_plan = (
-        request.translation_request_output is not None
+        need_preflight
+        or request.translation_request_output is not None
         or request.translation_response is not None
         or request.translation_trace_output is not None
     )
@@ -437,7 +441,7 @@ def _translate_if_needed(document_ir: DocumentIR, request: FormalMinerUConversio
             batch_id_prefix="document_ir_provider_request",
         )
         source_items = {item.id: item.text for item in items}
-        if request.translation_request_output is not None or request.translation_response is not None:
+        if need_preflight or request.translation_request_output is not None or request.translation_response is not None:
             items_by_id = {item.id: item for item in items}
             prepared_requests = tuple(planner.build_provider_request(
                 document_ir, [items_by_id[item_id] for item_id in batch.item_ids],

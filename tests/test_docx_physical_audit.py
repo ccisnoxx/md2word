@@ -304,6 +304,43 @@ class DocxPhysicalAuditTests(unittest.TestCase):
                 expected_marker = {"en2zh": "译文 ", "ru2zh": "译文 ", "zh2en": "Translated ", "zh2ru": "Перевод "}[mode]
                 self.assertTrue(any(expected_marker in txt for txt in body_texts), f"{mode} 未写入译文标记")
 
+    def test_offline_deterministic_provider_preserves_digit_adjacent_alnum_tokens_across_all_pairs(self) -> None:
+        """回归测试：数字紧邻拉丁词（如 5abc、2D510A、100mm）与俄文混合文本在四方向离线翻译下不破坏受保护 token 计数。"""
+        from app.domains.translation.document_ir_translator import DocumentIRTranslationService
+        from app.services.document_ir.models import DocumentIRBlock, DocumentIRMetadata, DocumentIRPage
+
+        doc = DocumentIR(
+            schema_version="document-ir/v2",
+            metadata=DocumentIRMetadata(job_id="job_ru_edge", source_file_id="src_ru_edge", document_language="ru"),
+            pages=[DocumentIRPage(index=0)],
+            blocks=[
+                DocumentIRBlock(
+                    id="blk_0001",
+                    type="paragraph",
+                    order=0,
+                    page_index=0,
+                    text="Диод 5abc и корпус 2D510A, длина 100mm, тип 2x3cm.",
+                ),
+                DocumentIRBlock(
+                    id="blk_0002",
+                    type="paragraph",
+                    order=1,
+                    page_index=0,
+                    text="5abc",
+                ),
+            ],
+        )
+        for pair in ("en2zh", "ru2zh", "zh2en", "zh2ru"):
+            with self.subTest(language_pair=pair):
+                service = DocumentIRTranslationService(
+                    DeterministicOfflineTranslationProvider(),
+                    table_context_mode="best_effort",
+                )
+                translated = service.translate(doc, term_version=None, language_pair=pair)
+                self.assertIn("5abc", translated.blocks[0].text or "")
+                self.assertIn("2D510A", translated.blocks[0].text or "")
+                self.assertIn("5abc", translated.blocks[1].text or "")
+
 
 if __name__ == "__main__":
     unittest.main()

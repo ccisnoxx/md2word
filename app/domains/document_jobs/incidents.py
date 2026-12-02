@@ -14,6 +14,7 @@ from app.domains.document_jobs.base_quality import DegradedPageSummary, current_
 from app.domains.document_jobs.delivery_state import translation_qa_projection
 from app.domains.document_jobs.failure_diagnostic import project_failure_diagnostic
 from app.domains.document_jobs.models import DocumentJobRecord, DocumentJobStage, DocumentJobStatus
+from app.domains.document_jobs.new_generation import derive_generation_counters
 from app.domains.document_jobs.use_cases.access import DocumentJobAccess
 from app.domains.document_jobs.use_cases.queries import DocumentJobQueries
 from app.domains.document_jobs.use_cases.read_model import DocumentJobReadModel
@@ -273,9 +274,17 @@ class DocumentJobIncidentService:
             stalled=stalled,
             degraded_pages=degraded_pages,
         )
+        counters = derive_generation_counters(job)
         return DocumentJobIncidentQueueItemResponse(
             job=DocumentJobResponse(
-                **{**job.model_dump(mode="python"), **translation_qa_projection(job)},
+                **{
+                    **job.model_dump(mode="python"),
+                    **translation_qa_projection(job),
+                    "failure_retry_count": counters.failure_retry_count,
+                    "current_generation_retry_count": counters.current_generation_retry_count,
+                    "manual_generation_count": counters.manual_generation_count,
+                    "deletion_state": job.effective_deletion_state,
+                },
                 available_actions=actions,
             ),
             failure_type=failure_type,
