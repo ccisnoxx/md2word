@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "Poppler 门禁、生产编排与严格配置护栏合同"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "PDF 校验、表格占位裁切与非 ASCII 防 500 错误边界合同"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "基础设施、领域服务与装配层分层依赖边界"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "零新增依赖、OpenAPI 一致性与仓库卫生约束"}
