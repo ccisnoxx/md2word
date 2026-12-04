@@ -1,9 +1,26 @@
 # 文件：app/infrastructure/persistence/mysql/schema.py
-# 用途：定义 MySQL metadata backend 的 schema bootstrap SQL。
+# 用途：定义 MySQL metadata backend 的 schema bootstrap SQL 与受控版本门禁。
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
 from typing import Any
+
+
+MYSQL_SCHEMA_VERSION = "2026.12.04-v1"
+MYSQL_SCHEMA_MIGRATION_LOCK_NAME = "md2word_schema_migration"
+MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS = 30
+
+
+def mysql_schema_migration_lock_name(database: str | None = None) -> str:
+    """按库名生成隔离的 MySQL GET_LOCK 命名锁（满足 ≤64 字符限制），避免同实例多库互锁。"""
+
+    normalized = (database or "").strip()
+    if not normalized:
+        return MYSQL_SCHEMA_MIGRATION_LOCK_NAME
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    return f"{MYSQL_SCHEMA_MIGRATION_LOCK_NAME}_{digest}"
 
 
 TEMPLATE_CATALOG_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -484,6 +501,12 @@ MYSQL_SCHEMA_STATEMENTS: tuple[str, ...] = (
         KEY idx_saved_views_owner_page_position (tenant_id, company_id, owner_user_id, page_key, position, view_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
+    """
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version VARCHAR(64) PRIMARY KEY,
+        applied_at VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
 )
 
 MYSQL_SCHEMA_MAINTENANCE_STATEMENTS: tuple[str, ...] = (
@@ -548,22 +571,132 @@ MYSQL_SCHEMA_INDEX_MAINTENANCE: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def initialize_schema(connection: Any) -> None:
-    """创建 MySQL metadata backend 当前需要的表。"""
+def initialize_schema(
+    connection: Any,
+    *,
+    use_lock: bool = True,
+    lock_timeout_seconds: int = MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS,
+    lock_name: str | None = None,
+) -> None:
+    """创建并维护 MySQL metadata backend 所需表结构，获取命名锁、提交版本记录后再释放锁。"""
+
+    resolved_lock_name = (lock_name or "").strip() or MYSQL_SCHEMA_MIGRATION_LOCK_NAME
+    lock_acquired = False
+    primary_error: BaseException | None = None
+    with connection.cursor() as cursor:
+        if use_lock:
+            cursor.execute(
+                "SELECT GET_LOCK(%s, %s) AS lock_acquired",
+                (resolved_lock_name, lock_timeout_seconds),
+            )
+            if _extract_lock_flag(cursor.fetchone(), key="lock_acquired") != 1:
+                raise RuntimeError(
+                    f"获取 MySQL schema 迁移锁超时或失败（锁名：{resolved_lock_name}）。"
+                )
+            lock_acquired = True
+        try:
+            for statement in MYSQL_SCHEMA_STATEMENTS:
+                cursor.execute(statement)
+            for statement in MYSQL_SCHEMA_MAINTENANCE_STATEMENTS:
+                cursor.execute(statement)
+            for table_name, column_name, column_definition in MYSQL_SCHEMA_COLUMN_MAINTENANCE:
+                _ensure_column(cursor, table_name, column_name, column_definition)
+            for statement in MYSQL_SCHEMA_POST_COLUMN_MAINTENANCE_STATEMENTS:
+                cursor.execute(statement)
+            for table_name, index_name in MYSQL_SCHEMA_INDEX_DROP_MAINTENANCE:
+                _drop_index_if_exists(cursor, table_name, index_name)
+            for table_name, index_name, statement in MYSQL_SCHEMA_INDEX_MAINTENANCE:
+                _ensure_index(cursor, table_name, index_name, statement)
+            cursor.execute(
+                """
+                INSERT INTO schema_migrations (version, applied_at)
+                VALUES (%s, %s)
+                ON DUPLICATE KEY UPDATE applied_at = applied_at
+                """,
+                (MYSQL_SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
+            )
+            # 先提交 DML（term_rules 回填与 schema_migrations 登记）再释放命名锁，
+            # 避免并发实例在锁释放与外层 commit 之间读不到已登记版本或触发行锁竞争。
+            if hasattr(connection, "commit"):
+                connection.commit()
+        except BaseException as exc:
+            primary_error = exc
+            if hasattr(connection, "rollback"):
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if lock_acquired:
+                if primary_error is not None:
+                    try:
+                        cursor.execute(
+                            "SELECT RELEASE_LOCK(%s) AS lock_released",
+                            (resolved_lock_name,),
+                        )
+                    except Exception:
+                        # 迁移已失败且连接可能断开；MySQL 会随会话断开释放命名锁，此处不掩盖主异常。
+                        pass
+                else:
+                    cursor.execute(
+                        "SELECT RELEASE_LOCK(%s) AS lock_released",
+                        (resolved_lock_name,),
+                    )
+                    if _extract_lock_flag(cursor.fetchone(), key="lock_released") != 1:
+                        # 释放锁失败或返回非 1 时显式抛错，促使连接池销毁物理连接以免锁滞留空闲连接。
+                        raise RuntimeError(
+                            f"释放 MySQL schema 迁移锁失败（锁名：{resolved_lock_name}）。"
+                        )
+
+
+def verify_schema_version(
+    connection: Any,
+    *,
+    expected_version: str = MYSQL_SCHEMA_VERSION,
+) -> None:
+    """只读校验 schema_migrations 是否已登记目标版本，不执行任何 DDL。"""
 
     with connection.cursor() as cursor:
-        for statement in MYSQL_SCHEMA_STATEMENTS:
-            cursor.execute(statement)
-        for statement in MYSQL_SCHEMA_MAINTENANCE_STATEMENTS:
-            cursor.execute(statement)
-        for table_name, column_name, column_definition in MYSQL_SCHEMA_COLUMN_MAINTENANCE:
-            _ensure_column(cursor, table_name, column_name, column_definition)
-        for statement in MYSQL_SCHEMA_POST_COLUMN_MAINTENANCE_STATEMENTS:
-            cursor.execute(statement)
-        for table_name, index_name in MYSQL_SCHEMA_INDEX_DROP_MAINTENANCE:
-            _drop_index_if_exists(cursor, table_name, index_name)
-        for table_name, index_name, statement in MYSQL_SCHEMA_INDEX_MAINTENANCE:
-            _ensure_index(cursor, table_name, index_name, statement)
+        try:
+            cursor.execute(
+                "SELECT version FROM schema_migrations WHERE version = %s",
+                (expected_version,),
+            )
+            row = cursor.fetchone()
+        except Exception as exc:
+            raise RuntimeError(
+                "MySQL schema 版本校验失败（schema_migrations 表缺失或不可读）；"
+                f"请先执行 scripts/ops/migrate_mysql_schema.py 迁移至版本 {expected_version}。"
+            ) from exc
+    found = _extract_version(row)
+    if found != expected_version:
+        raise RuntimeError(
+            f"MySQL schema 版本未就绪（期望 {expected_version}，实际 {found or '缺失'}）；"
+            "请先执行 scripts/ops/migrate_mysql_schema.py。"
+        )
+
+
+def _extract_lock_flag(row: Any, *, key: str) -> int | None:
+    if isinstance(row, dict):
+        value = row.get(key)
+        if value is None and len(row) == 1:
+            value = next(iter(row.values()))
+        return int(value) if value is not None else None
+    if isinstance(row, (tuple, list)) and row:
+        return int(row[0]) if row[0] is not None else None
+    return None
+
+
+def _extract_version(row: Any) -> str | None:
+    if isinstance(row, dict):
+        value = row.get("version")
+        if value is None and len(row) == 1:
+            value = next(iter(row.values()))
+        return str(value) if value is not None else None
+    if isinstance(row, (tuple, list)) and row and row[0] is not None:
+        return str(row[0])
+    return None
 
 
 def _ensure_column(cursor: Any, table_name: str, column_name: str, column_definition: str) -> None:

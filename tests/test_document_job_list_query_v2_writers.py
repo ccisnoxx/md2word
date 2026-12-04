@@ -211,7 +211,14 @@ class FakeMysqlConnection:
     def __enter__(self): return self
     def __exit__(self, *_): pass
     def execute(self, sql, params=()): self.sql.append((sql, params))
-    def fetchone(self): return {"payload": self.payload} if self.payload else None
+    def fetchone(self):
+        if self.sql:
+            last_sql = self.sql[-1][0].upper()
+            if "GET_LOCK" in last_sql:
+                return {"lock_acquired": 1}
+            if "RELEASE_LOCK" in last_sql:
+                return {"lock_released": 1}
+        return {"payload": self.payload} if self.payload else None
     def fetchall(self): return []
     def commit(self): self.commits += 1
     def rollback(self): self.rollbacks += 1

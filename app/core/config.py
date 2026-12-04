@@ -47,7 +47,19 @@ class Settings(BaseSettings):
     jobs_mysql_password: str = ""
     jobs_mysql_database: str = "md2word"
     jobs_mysql_charset: str = "utf8mb4"
-    jobs_mysql_connect_timeout_seconds: int = 10
+    jobs_mysql_connect_timeout_seconds: int = Field(default=10, ge=1, le=300)
+    jobs_mysql_read_timeout_seconds: int = Field(default=30, ge=1, le=600)
+    jobs_mysql_write_timeout_seconds: int = Field(default=30, ge=1, le=600)
+    # 轻量有界 MySQL 连接池参数；设为 0 可立即回退逐次直连。
+    jobs_mysql_pool_size: int = Field(default=8, ge=0, le=128)
+    jobs_mysql_pool_max_overflow: int = Field(default=8, ge=0, le=128)
+    jobs_mysql_pool_recycle_seconds: int = Field(default=1800, ge=30, le=86_400)
+    jobs_mysql_pool_timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
+    jobs_mysql_ssl_enabled: bool = False
+    jobs_mysql_ssl_ca_path: str = ""
+    jobs_mysql_ssl_verify_cert: bool = True
+    # API 启动时是否自动执行建表与 schema 维护；设为 false 时仅只读核对 schema_migrations 版本。
+    jobs_mysql_auto_schema_init: bool = True
     jobs_artifact_storage_backend: Literal["local_file", "local_object", "s3"] = "local_file"
     jobs_artifact_object_store_path: str = "var/object_artifacts"
     jobs_artifact_s3_bucket: str = ""
@@ -290,6 +302,15 @@ class Settings(BaseSettings):
         if candidate.is_absolute():
             return candidate
         return (self.root_dir / candidate).resolve()
+
+    @property
+    def jobs_mysql_ssl_ca_file_path(self) -> Path | None:
+        """返回 MySQL TLS CA 证书绝对路径；未配置时返回 None。"""
+
+        raw_path = self.jobs_mysql_ssl_ca_path.strip()
+        if not raw_path:
+            return None
+        return self._resolve_config_path(raw_path)
 
     @property
     def auth_internal_users_file_path(self) -> Path | None:
