@@ -33,6 +33,16 @@ def download_token_secret(settings: Settings) -> str:
     return secret
 
 
+def download_token_candidate_secrets(settings: Settings) -> tuple[str, ...]:
+    """返回下载令牌验签候选密钥（主密钥优先，非空旧密钥用于零停机密钥轮换）。"""
+
+    primary = download_token_secret(settings)
+    previous = settings.auth_jwt_previous_secret_key.strip()
+    if previous and previous != primary:
+        return (primary, previous)
+    return (primary,)
+
+
 def build_file_download_token(
     settings: Settings,
     *,
@@ -48,8 +58,10 @@ def build_file_download_token(
 
 
 def verify_file_download_token(settings: Settings, *, job_id: str, token: str) -> str:
-    """校验任务文件令牌并返回其中的 file_id。"""
+    """校验任务文件令牌并返回其中的 file_id；支持双密钥轮换与非 ASCII 安全拒绝。"""
 
+    if not isinstance(token, str) or not token.isascii():
+        raise ApplicationError("forbidden", "下载链接无效。")
     parts = token.split(".")
     if len(parts) != 3:
         raise ApplicationError("forbidden", "下载链接无效。")
@@ -60,13 +72,19 @@ def verify_file_download_token(settings: Settings, *, job_id: str, token: str) -
         raise ApplicationError("forbidden", "下载链接无效。") from exc
     if expires_ts < int(utc_now().timestamp()):
         raise ApplicationError("forbidden", "下载链接已过期。")
-    message = f"{job_id}:{file_id}:{expires_ts}"
-    expected = hmac.new(
-        download_token_secret(settings).encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(signature, expected):
+    message_bytes = f"{job_id}:{file_id}:{expires_ts}".encode("utf-8")
+    signature_bytes = signature.encode("ascii")
+    matched = False
+    for secret in download_token_candidate_secrets(settings):
+        expected_bytes = hmac.new(
+            secret.encode("utf-8"),
+            message_bytes,
+            hashlib.sha256,
+        ).hexdigest().encode("ascii")
+        if hmac.compare_digest(signature_bytes, expected_bytes):
+            matched = True
+            break
+    if not matched:
         raise ApplicationError("forbidden", "下载链接无效。")
     return file_id
 
@@ -82,30 +100,40 @@ class PublicationDownloadClaims(BaseModel):
     expires_ts: StrictInt = Field(gt=0)
 
 
-def build_publication_download_token(settings: Settings, claims: PublicationDownloadClaims) -> str:
+def _encode_publication_download_token(claims: PublicationDownloadClaims, secret: str) -> str:
     message = json.dumps(claims.model_dump(), sort_keys=True, separators=(",", ":")).encode("utf-8")
     encoded = base64.urlsafe_b64encode(message).decode("ascii").rstrip("=")
-    signature = hmac.new(download_token_secret(settings).encode("utf-8"), message, hashlib.sha256).hexdigest()
+    signature = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return f"{encoded}.{signature}"
+
+
+def build_publication_download_token(settings: Settings, claims: PublicationDownloadClaims) -> str:
+    return _encode_publication_download_token(claims, download_token_secret(settings))
 
 
 def verify_publication_download_token(
     settings: Settings, *, job_id: str, publication_id: str, token: str,
 ) -> PublicationDownloadClaims:
     invalid = ApplicationError("forbidden", "最终件下载链接无效。", reason_code="publication_download_token_invalid")
-    if len(token) > 2048:
+    if not isinstance(token, str) or len(token) > 2048 or not token.isascii():
         raise invalid
     try:
         encoded, signature = token.split(".")
         message = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
-        expected = hmac.new(download_token_secret(settings).encode("utf-8"), message, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, expected):
+        signature_bytes = signature.encode("ascii")
+        matched_secret: str | None = None
+        for secret in download_token_candidate_secrets(settings):
+            expected_bytes = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest().encode("ascii")
+            if hmac.compare_digest(signature_bytes, expected_bytes):
+                matched_secret = secret
+                break
+        if matched_secret is None:
             raise invalid
         claims = PublicationDownloadClaims.model_validate_json(message)
         if claims.job_id != job_id or claims.publication_id != publication_id:
             raise invalid
-        canonical = build_publication_download_token(settings, claims)
-        if not hmac.compare_digest(token, canonical):
+        canonical = _encode_publication_download_token(claims, matched_secret)
+        if not hmac.compare_digest(token.encode("ascii"), canonical.encode("ascii")):
             raise invalid
     except (ValueError, TypeError, UnicodeError, binascii.Error):
         raise invalid from None

@@ -173,7 +173,13 @@ class Settings(BaseSettings):
     files_quota_warning_threshold_ratio: float = 0.8
     files_quota_block_threshold_ratio: float = 1.0
     auth_jwt_secret_key: str = ""
+    # 平滑轮换密钥时配置旧主密钥；新签发始终使用主密钥，验签依次尝试主密钥与旧密钥。
+    auth_jwt_previous_secret_key: str = ""
     auth_jwt_algorithm: Literal["HS256"] = "HS256"
+    auth_jwt_issuer: str = "md2word"
+    auth_jwt_audience: str = "md2word-api"
+    # 默认 false 兼容未到期旧令牌；待一个令牌周期后可置 true 强制校验 iss/aud 声明存在。
+    auth_jwt_require_iss_aud: bool = False
     auth_access_token_expire_minutes: int = 10080
     auth_login_rate_limit_enabled: bool = True
     auth_login_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
@@ -446,6 +452,14 @@ class Settings(BaseSettings):
                 f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0（关闭）或至少 {min_bytes} bytes（64 MiB）。"
             )
         return value
+
+    @field_validator("auth_jwt_issuer", "auth_jwt_audience")
+    @classmethod
+    def _validate_jwt_claim_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("AUTH_JWT_ISSUER 与 AUTH_JWT_AUDIENCE 不能为空白。")
+        return cleaned
 
     @field_validator("auth_login_trusted_proxies")
     @classmethod
