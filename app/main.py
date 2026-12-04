@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import json
+import logging
 from typing import Any
 
 from fastapi import FastAPI
@@ -21,17 +23,18 @@ from app.composition.terminology import build_terminology_services
 from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.core.runtime import AppRuntime
+from app.core.startup_guard import (
+    build_sanitized_startup_config_summary,
+    detect_unknown_env_vars,
+    validate_runtime_guardrails,
+)
 from app.infrastructure.persistence import build_persistence_adapters
 
 
 def _validate_runtime_guardrails(settings: Settings) -> None:
-    """阻止近生产环境以 open jobs 访问模式启动。"""
+    """阻止近生产环境以危险默认配置或占位符凭据启动。"""
 
-    if settings.production_like and settings.jobs_access_mode == "open":
-        raise RuntimeError(
-            "JOBS_ACCESS_MODE=open 不允许用于生产或 single_tenant_public 部署；"
-            "请改用 JOBS_ACCESS_MODE=token 或 admin，并配置对应 token。"
-        )
+    validate_runtime_guardrails(settings)
 
 
 def build_runtime(settings: Settings | None = None, *, initialize: bool = False) -> AppRuntime:
@@ -40,6 +43,13 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
     resolved_settings = settings or Settings()
     _validate_runtime_guardrails(resolved_settings)
     configure_logging(resolved_settings.app_env, resolved_settings.log_format)
+    system_logger = logging.getLogger("system")
+    unknown_env_vars = detect_unknown_env_vars()
+    if unknown_env_vars:
+        system_logger.warning(
+            "检测到未识别的业务前缀环境变量（已忽略，请核对是否拼写错误）: %s",
+            ", ".join(unknown_env_vars),
+        )
     # 持久化适配器在此构造（测试按 app.main.build_persistence_adapters 替换后端）。
     adapters = build_persistence_adapters(resolved_settings, initialize=initialize)
     try:
@@ -54,6 +64,13 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
     except BaseException:
         adapters.close()
         raise
+    if initialize:
+        summary_json = json.dumps(
+            build_sanitized_startup_config_summary(resolved_settings),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        system_logger.info("运行时启动配置摘要（已脱敏）: %s", summary_json)
     return AppRuntime(
         settings=resolved_settings,
         persistence_adapters=adapters,

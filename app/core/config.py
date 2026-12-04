@@ -202,6 +202,8 @@ class Settings(BaseSettings):
     mineru_upload_trust_env: bool = False
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
+    # 生产/公开部署严格启动护栏开关：默认 false 保持既有就绪测试兼容，.env.example 默认 true 供生产启用。
+    production_strict_config_guard: bool = False
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = "deepseek-v4-flash"
