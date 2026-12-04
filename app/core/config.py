@@ -169,6 +169,8 @@ class Settings(BaseSettings):
     mineru_poll_interval_seconds: int = Field(default=10, ge=5, le=300)
     mineru_uid: str = ""
     mineru_result_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn"
+    mineru_upload_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn,aliyuncs.com"
+    mineru_upload_trust_env: bool = False
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
     openai_base_url: str = ""
@@ -405,8 +407,16 @@ class Settings(BaseSettings):
 
     @property
     def allowed_mineru_result_hosts(self) -> tuple[str, ...]:
+        return self._parse_host_allowlist(self.mineru_result_host_allowlist)
+
+    @property
+    def allowed_mineru_upload_hosts(self) -> tuple[str, ...]:
+        return self._parse_host_allowlist(self.mineru_upload_host_allowlist)
+
+    @staticmethod
+    def _parse_host_allowlist(raw_allowlist: str) -> tuple[str, ...]:
         hosts: list[str] = []
-        for item in self.mineru_result_host_allowlist.split(","):
+        for item in raw_allowlist.split(","):
             host = item.strip().lower()
             if host and host not in hosts:
                 hosts.append(host)

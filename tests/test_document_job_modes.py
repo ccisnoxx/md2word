@@ -104,7 +104,12 @@ class DocumentJobModesTests(TestCase):
     def _run_parse_and_read_mineru_request(self, runtime, job_id):
         """只替换 HTTP 传输，保留 Worker 和 MinerU 客户端的请求序列化。"""
         execution = runtime.document_job_execution_service
-        mineru = MinerUClient(api_token="test-token", result_host_allowlist=("mineru.net",))
+        mineru = MinerUClient(
+            api_token="test-token",
+            result_host_allowlist=("mineru.net",),
+            upload_host_allowlist=("mineru.test",),
+            host_ip_resolver=lambda _host, _port: ("93.184.216.34",),
+        )
         batch_id = f"batch-{job_id}"
         upload_url = "https://mineru.test/upload"
         responses = {

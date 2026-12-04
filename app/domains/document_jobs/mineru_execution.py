@@ -766,6 +766,8 @@ class MinerUExecution:
         return MinerUClient(
             api_token=config.api_token,
             result_host_allowlist=self.settings.allowed_mineru_result_hosts,
+            upload_host_allowlist=self.settings.allowed_mineru_upload_hosts,
+            upload_trust_env=self.settings.mineru_upload_trust_env,
             model_version=self.settings.mineru_model_version,
             user_token=config.uid or "",
             max_result_bytes=self.settings.mineru_result_max_bytes,
