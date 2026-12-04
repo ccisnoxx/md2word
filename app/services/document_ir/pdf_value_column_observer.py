@@ -84,7 +84,12 @@ def _observation_timeout(deadline: float | None) -> float:
 
 
 def _read_poppler(
-    args: list[str], *, max_bytes: int = _MAX_OUTPUT_BYTES, version: bool = False, deadline: float | None = None,
+    args: list[str],
+    *,
+    max_bytes: int = _MAX_OUTPUT_BYTES,
+    version: bool = False,
+    deadline: float | None = None,
+    max_memory_bytes: int | None = None,
 ) -> bytes:
     # 版本从 stderr 读取，XML/光栅从 stdout 读取；每调用独立临时环境，避免共享 /app/var/tmp 残留缓存。
     timeout = _observation_timeout(deadline)
@@ -97,6 +102,7 @@ def _read_poppler(
                 temp_dir=Path(isolated_env_dir),
                 capture_stderr=version,
                 max_file_bytes=max(32 * 1024 * 1024, max_bytes),
+                max_memory_bytes=max_memory_bytes,
             )
     except subprocess.TimeoutExpired:
         _observation_timeout(deadline)
@@ -110,10 +116,21 @@ def _read_poppler(
     return output
 
 
-def _matching_poppler_version(tool_paths: list[str], *, deadline: float | None) -> str:
+def _matching_poppler_version(
+    tool_paths: list[str],
+    *,
+    deadline: float | None,
+    max_memory_bytes: int | None = None,
+) -> str:
     versions = set()
     for utility in tool_paths:
-        output = _read_poppler([utility, "-v"], max_bytes=4096, version=True, deadline=deadline)
+        output = _read_poppler(
+            [utility, "-v"],
+            max_bytes=4096,
+            version=True,
+            deadline=deadline,
+            max_memory_bytes=max_memory_bytes,
+        )
         match = re.match(rb"[\w]+\s+version\s+([\d.]+)(?:\r?\n| )", output)
         if match is None:
             raise PdfObservationUnavailable()
@@ -594,7 +611,11 @@ def _geometry(
     return tuple(rectangles), tuple(horizontal), tuple(vertical), tuple(unsupported), tuple(footprints)
 
 def observe_pdf_value_column_page(
-    pdf_path: Path, *, page_index: int, deadline: float | None = None,
+    pdf_path: Path,
+    *,
+    page_index: int,
+    deadline: float | None = None,
+    max_memory_bytes: int | None = None,
 ) -> PdfValueColumnPage:
     """观察左上原点的轴向页面，未核实的图形保留其区域供上层拒绝。"""
     if type(page_index) is not int or page_index < 0:
@@ -604,10 +625,10 @@ def observe_pdf_value_column_page(
         raise PdfObservationUnavailable()
     source = str(pdf_path.resolve())
     options = ["-f", str(page_index + 1), "-l", str(page_index + 1)]
-    read = partial(_read_poppler, deadline=deadline)
+    read = partial(_read_poppler, deadline=deadline, max_memory_bytes=max_memory_bytes)
     try:
         info_tool, text_tool, cairo_tool, html_tool = tool_paths
-        version = _matching_poppler_version(tool_paths, deadline=deadline)
+        version = _matching_poppler_version(tool_paths, deadline=deadline, max_memory_bytes=max_memory_bytes)
         info = read([info_tool, *options, "-box", source], max_bytes=64 * 1024)
         width, height, count = _page_frame(info.decode(errors="replace"), page_index)
         frame = (0.0, 0.0, width, height)

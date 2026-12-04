@@ -45,7 +45,15 @@ def _complete_word_digest(xml: bytes, width: float, height: float) -> str:
 
 
 def _raster_digest(
-    tool: str, path: Path, options: list[str], width: float, height: float, dpi: int, *, deadline: float,
+    tool: str,
+    path: Path,
+    options: list[str],
+    width: float,
+    height: float,
+    dpi: int,
+    *,
+    deadline: float,
+    max_memory_bytes: int | None = None,
 ) -> str:
     # pdfinfo 的页框有显示精度限制，给实际栅格尺寸预留一像素并在跑前限制资源。
     max_width = ceil(width * (dpi / 72)) + 1
@@ -55,7 +63,9 @@ def _raster_digest(
         raise PdfObservationUnavailable()
     data = _read_poppler(
         [tool, *options, "-r", str(dpi), "-singlefile", str(path)],
-        max_bytes=3 * pixels + 64, deadline=deadline,
+        max_bytes=3 * pixels + 64,
+        deadline=deadline,
+        max_memory_bytes=max_memory_bytes,
     )
     header = _PPM_HEADER.match(data)
     if header is None:
@@ -67,20 +77,28 @@ def _raster_digest(
     return sha256(data).hexdigest()
 
 
-def compare_pdf_pages(source: Path, returned: Path, *, deadline: float) -> PdfPageComparison | None:
+def compare_pdf_pages(
+    source: Path,
+    returned: Path,
+    *,
+    deadline: float,
+    max_memory_bytes: int | None = None,
+) -> PdfPageComparison | None:
     """同序逐页核对帧、完整词框和两档像素。工具异常及耗尽时限保留既有取证原因。"""
     _observation_timeout(deadline)
     tool_paths = [shutil.which(name) or "" for name in ("pdfinfo", "pdftotext", "pdftoppm")]
     if not all(tool_paths):
         raise PdfObservationUnavailable()
     info_tool, text_tool, raster_tool = tool_paths
-    version = _matching_poppler_version(tool_paths, deadline=deadline)
+    version = _matching_poppler_version(tool_paths, deadline=deadline, max_memory_bytes=max_memory_bytes)
     try:
         paths = (source.resolve(), returned.resolve())
         info = tuple(
             _read_poppler(
                 [info_tool, "-f", "1", "-l", str(_MAX_PAGES), "-box", str(path)],
-                max_bytes=256 * 1024, deadline=deadline,
+                max_bytes=256 * 1024,
+                deadline=deadline,
+                max_memory_bytes=max_memory_bytes,
             ).decode(errors="replace")
             for path in paths
         )
@@ -100,8 +118,13 @@ def compare_pdf_pages(source: Path, returned: Path, *, deadline: float) -> PdfPa
             options = ["-f", page_number, "-l", page_number]
             words, returned_words = (
                 _complete_word_digest(
-                    _read_poppler([text_tool, *options, "-bbox-layout", str(path), "-"], deadline=deadline),
-                    width, height,
+                    _read_poppler(
+                        [text_tool, *options, "-bbox-layout", str(path), "-"],
+                        deadline=deadline,
+                        max_memory_bytes=max_memory_bytes,
+                    ),
+                    width,
+                    height,
                 )
                 for path in paths
             )
@@ -110,7 +133,17 @@ def compare_pdf_pages(source: Path, returned: Path, *, deadline: float) -> PdfPa
             rasters = []
             for dpi in _RASTER_DPIS:
                 image, returned_image = (
-                    _raster_digest(raster_tool, path, options, width, height, dpi, deadline=deadline) for path in paths
+                    _raster_digest(
+                        raster_tool,
+                        path,
+                        options,
+                        width,
+                        height,
+                        dpi,
+                        deadline=deadline,
+                        max_memory_bytes=max_memory_bytes,
+                    )
+                    for path in paths
                 )
                 if image != returned_image:
                     return None
