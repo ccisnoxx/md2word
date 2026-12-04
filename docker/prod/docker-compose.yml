@@ -19,7 +19,7 @@ services:
         "--port",
         "8000",
         "--proxy-headers",
-        "--forwarded-allow-ips=127.0.0.1",
+        "--forwarded-allow-ips=${MD2WORD_FORWARDED_ALLOW_IPS:-127.0.0.1}",
       ]
     env_file:
       - ../../.env
@@ -33,6 +33,16 @@ services:
     volumes:
       - md2word-var:/app/var
       - ../../deploy/auth_internal_users.json:/app/deploy/auth_internal_users.json:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=${MD2WORD_API_TMPFS_SIZE:-256m}
+    pids_limit: ${MD2WORD_API_PIDS_LIMIT:-256}
+    mem_limit: ${MD2WORD_API_MEM_LIMIT:-1g}
+    cpus: ${MD2WORD_API_CPUS:-2.0}
     restart: unless-stopped
     healthcheck:
       test:
@@ -52,6 +62,9 @@ services:
     command: ["python", "scripts/dev/run_document_worker.py"]
     env_file:
       - ../../.env
+    environment:
+      # 将 MinerU 大包下载、解压与裁图临时目录定向到磁盘卷，避免撑爆 RAM-backed /tmp tmpfs。
+      TMPDIR: /app/var/tmp
     depends_on:
       mysql:
         condition: service_healthy
@@ -62,6 +75,16 @@ services:
     volumes:
       - md2word-var:/app/var
       - ../../deploy/auth_internal_users.json:/app/deploy/auth_internal_users.json:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=${MD2WORD_WORKER_TMPFS_SIZE:-512m}
+    pids_limit: ${MD2WORD_WORKER_PIDS_LIMIT:-256}
+    mem_limit: ${MD2WORD_WORKER_MEM_LIMIT:-3g}
+    cpus: ${MD2WORD_WORKER_CPUS:-2.0}
     restart: unless-stopped
 
   redis:

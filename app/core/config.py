@@ -130,6 +130,10 @@ class Settings(BaseSettings):
     document_jobs_celery_result_backend: str = ""
     document_jobs_celery_queue: str = "document-jobs"
     document_jobs_translation_batch_celery_queue: str = "document-translation-batches"
+    document_jobs_celery_worker_prefetch_multiplier: int = Field(default=1, ge=1, le=16)
+    document_jobs_celery_worker_concurrency: int = Field(default=2, ge=1, le=32)
+    document_jobs_celery_worker_max_tasks_per_child: int = Field(default=50, ge=0, le=10_000)
+    document_jobs_celery_worker_max_memory_per_child_kb: int = Field(default=1_048_576, ge=0, le=16_777_216)
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
     translation_provider_batch_max_attempts: int = 2

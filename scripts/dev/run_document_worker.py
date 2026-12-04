@@ -4,6 +4,7 @@ from __future__ import annotations
 # scripts/dev/run_document_worker.py: PyCharm 友好的 document_jobs Celery Worker 入口。
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -67,8 +68,17 @@ def check_poppler_tools(settings: Settings) -> None:
     logging.getLogger(__name__).warning(message)
 
 
+def ensure_worker_temp_dir() -> None:
+    """当 Worker 显式配置了 TMPDIR（如持久化卷 /app/var/tmp）时确保目录存在。"""
+
+    raw_tmpdir = os.environ.get("TMPDIR", "").strip()
+    if raw_tmpdir:
+        Path(raw_tmpdir).mkdir(parents=True, exist_ok=True)
+
+
 def main() -> None:
     settings = Settings()
+    ensure_worker_temp_dir()
     check_poppler_tools(settings)
     celery_app = create_celery_app(settings)
     celery_app.worker_main(build_worker_main_args(settings))

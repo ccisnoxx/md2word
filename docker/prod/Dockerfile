@@ -23,7 +23,7 @@ COPY scripts /app/scripts
 COPY resources /app/resources
 COPY sitecustomize.py /app/
 
-RUN mkdir -p /app/var /app/deploy \
+RUN mkdir -p /app/var /app/var/tmp /app/deploy \
     && useradd --create-home --shell /usr/sbin/nologin md2word \
     && chmod -R a+rX /app/app /app/scripts /app/resources \
     && chmod a+r /app/sitecustomize.py \
