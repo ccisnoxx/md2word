@@ -6,11 +6,22 @@ import secrets
 
 from fastapi import Depends, Header, Request, status
 
+from app.api.cookie_auth import has_csrf_cookie, verify_cookie_csrf
 from app.domains.audit.models import ActorContext
 from app.services.auth.models import AuthenticatedUser
 from app.core.errors import ApiError
 from app.core.runtime import AppRuntime
 from app.services.auth.service import AuthConfigurationError, TokenValidationError
+
+
+def _get_request(request: Request) -> Request:
+    """以子依赖提供 Request，兼顾 FastAPI 注入与单测中无 request 的直接 Python 调用。"""
+
+    return request
+
+
+def _as_request(value: Request | None) -> Request | None:
+    return value if isinstance(value, Request) else None
 
 
 def get_runtime(request: Request) -> AppRuntime:
@@ -26,8 +37,9 @@ def require_jobs_access(
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_jobs_token: str | None = Header(default=None, alias="X-Jobs-Token"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request | None = Depends(_get_request),
 ) -> None:
-    require_jobs_actor(runtime, authorization, x_jobs_token, x_admin_token, None)
+    require_jobs_actor(runtime, authorization, x_jobs_token, x_admin_token, None, request=request)
 
 
 def require_jobs_actor(
@@ -36,8 +48,10 @@ def require_jobs_actor(
     x_jobs_token: str | None = Header(default=None, alias="X-Jobs-Token"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    request: Request | None = Depends(_get_request),
 ) -> ActorContext:
-    jwt_user = _optional_jwt_user(runtime, authorization)
+    resolved_request = _as_request(request)
+    jwt_user = _optional_jwt_user(runtime, authorization, resolved_request)
     if jwt_user is not None:
         return _actor_from_user(jwt_user)
 
@@ -45,6 +59,8 @@ def require_jobs_actor(
     if mode == "open":
         return ActorContext(actor_id=None, actor_role="anonymous", source="open")
     if mode == "token":
+        if _normalize_optional_text(x_jobs_token) is None:
+            _raise_cookie_session_missing_if_browser_hint(runtime, resolved_request)
         if not runtime.settings.jobs_access_token:
             raise ApiError(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -63,7 +79,7 @@ def require_jobs_actor(
             source="jobs_token",
             claimed_actor_id=_sanitize_claimed_actor_id(x_actor_id),
         )
-    return require_admin_actor(runtime, None, x_admin_token, x_actor_id)
+    return require_admin_actor(runtime, None, x_admin_token, x_actor_id, request=resolved_request)
 
 
 def require_job_ops_access(
@@ -71,8 +87,9 @@ def require_job_ops_access(
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_jobs_token: str | None = Header(default=None, alias="X-Jobs-Token"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request | None = Depends(_get_request),
 ) -> None:
-    require_job_ops_actor(runtime, authorization, x_jobs_token, x_admin_token, None)
+    require_job_ops_actor(runtime, authorization, x_jobs_token, x_admin_token, None, request=request)
 
 
 def require_job_ops_actor(
@@ -81,30 +98,35 @@ def require_job_ops_actor(
     x_jobs_token: str | None = Header(default=None, alias="X-Jobs-Token"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    request: Request | None = Depends(_get_request),
 ) -> ActorContext:
+    resolved_request = _as_request(request)
     if runtime.settings.jobs_ops_access_mode == "jobs":
-        return require_jobs_actor(runtime, authorization, x_jobs_token, x_admin_token, x_actor_id)
-    return require_admin_actor(runtime, authorization, x_admin_token, x_actor_id)
+        return require_jobs_actor(runtime, authorization, x_jobs_token, x_admin_token, x_actor_id, request=resolved_request)
+    return require_admin_actor(runtime, authorization, x_admin_token, x_actor_id, request=resolved_request)
 
 
 def require_admin_access(
     runtime: AppRuntime = Depends(get_runtime),
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request | None = Depends(_get_request),
 ) -> None:
-    require_admin_actor(runtime, authorization, x_admin_token, None)
+    require_admin_actor(runtime, authorization, x_admin_token, None, request=request)
 
 
 def require_authenticated_or_admin_access(
     runtime: AppRuntime = Depends(get_runtime),
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request | None = Depends(_get_request),
 ) -> None:
-    """允许内部用户 JWT 或 legacy admin token 读取治理资源，禁止匿名访问。"""
+    """允许内部用户 JWT（Bearer 或 HttpOnly Cookie）或 legacy admin token 读取治理资源，禁止匿名访问。"""
 
-    if _optional_jwt_user(runtime, authorization) is not None:
+    resolved_request = _as_request(request)
+    if _optional_jwt_user(runtime, authorization, resolved_request) is not None:
         return
-    require_admin_actor(runtime, None, x_admin_token, None)
+    require_admin_actor(runtime, None, x_admin_token, None, request=resolved_request)
 
 
 def require_admin_actor(
@@ -112,8 +134,10 @@ def require_admin_actor(
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    request: Request | None = Depends(_get_request),
 ) -> ActorContext:
-    jwt_user = _optional_jwt_user(runtime, authorization)
+    resolved_request = _as_request(request)
+    jwt_user = _optional_jwt_user(runtime, authorization, resolved_request)
     if jwt_user is not None:
         if jwt_user.role != "admin":
             raise ApiError(
@@ -123,6 +147,8 @@ def require_admin_actor(
             )
         return _actor_from_user(jwt_user)
 
+    if _normalize_optional_text(x_admin_token) is None:
+        _raise_cookie_session_missing_if_browser_hint(runtime, resolved_request)
     if not runtime.settings.admin_token:
         raise ApiError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -148,23 +174,29 @@ def require_admin_user_or_token_actor(
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    request: Request | None = Depends(_get_request),
 ) -> ActorContext:
-    """允许 admin JWT 或 legacy X-Admin-Token，并保留缺失凭据的 401 边界。"""
+    """允许 admin JWT（Bearer 或 HttpOnly Cookie）或 legacy X-Admin-Token，并保留缺失凭据的 401 边界。"""
 
+    resolved_request = _as_request(request)
     if _normalize_optional_text(authorization) is not None:
-        return require_admin_actor(runtime, authorization, None, x_actor_id)
+        return require_admin_actor(runtime, authorization, None, x_actor_id, request=resolved_request)
+    if _has_access_cookie(runtime, resolved_request):
+        return require_admin_actor(runtime, None, None, x_actor_id, request=resolved_request)
     if _normalize_optional_text(x_admin_token) is not None:
-        return require_admin_actor(runtime, None, x_admin_token, x_actor_id)
-    raise ApiError(status.HTTP_401_UNAUTHORIZED, "unauthorized", "缺少 Bearer token 或 X-Admin-Token。")
+        return require_admin_actor(runtime, None, x_admin_token, x_actor_id, request=resolved_request)
+    _raise_cookie_session_missing_if_browser_hint(runtime, resolved_request)
+    raise ApiError(status.HTTP_401_UNAUTHORIZED, "unauthorized", "缺少认证凭据（Bearer token、会话 Cookie 或 X-Admin-Token）。")
 
 
 def require_current_user(
     runtime: AppRuntime = Depends(get_runtime),
     authorization: str | None = Header(default=None, alias="Authorization"),
+    request: Request | None = Depends(_get_request),
 ) -> AuthenticatedUser:
-    """要求 Bearer JWT，并返回当前内部用户。"""
+    """要求内部用户 JWT（优先 Bearer，其次 HttpOnly Access Cookie），并返回当前内部用户。"""
 
-    return _required_jwt_user(runtime, authorization)
+    return _required_jwt_user(runtime, authorization, _as_request(request))
 
 
 def require_current_user_or_admin_token_user(
@@ -172,14 +204,16 @@ def require_current_user_or_admin_token_user(
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
     x_actor_id: str | None = Header(default=None, alias="X-Actor-Id"),
+    request: Request | None = Depends(_get_request),
 ) -> AuthenticatedUser:
-    """允许内部用户 JWT 或 legacy admin token 读取用户形态的只读摘要。"""
+    """允许内部用户 JWT（Bearer 或 HttpOnly Cookie）或 legacy admin token 读取用户形态的只读摘要。"""
 
-    jwt_user = _optional_jwt_user(runtime, authorization)
+    resolved_request = _as_request(request)
+    jwt_user = _optional_jwt_user(runtime, authorization, resolved_request)
     if jwt_user is not None:
         return jwt_user
 
-    require_admin_user_or_token_actor(runtime, None, x_admin_token, x_actor_id)
+    require_admin_user_or_token_actor(runtime, None, x_admin_token, x_actor_id, request=resolved_request)
     return AuthenticatedUser(
         id="admin",
         username="admin",
@@ -231,16 +265,57 @@ def _normalize_optional_text(value: str | None) -> str | None:
     return normalized or None
 
 
-def _optional_jwt_user(runtime: AppRuntime, authorization: str | None) -> AuthenticatedUser | None:
-    token = _extract_bearer_token(authorization, required=False)
-    if token is None:
-        return None
-    return _validate_token(runtime, token)
+def _has_access_cookie(runtime: AppRuntime, request: Request | None) -> bool:
+    if request is None or not runtime.settings.auth_cookie_enabled:
+        return False
+    return _normalize_optional_text(request.cookies.get(runtime.settings.auth_access_cookie_name)) is not None
 
 
-def _required_jwt_user(runtime: AppRuntime, authorization: str | None) -> AuthenticatedUser:
-    token = _extract_bearer_token(authorization, required=True)
-    return _validate_token(runtime, token)
+def _raise_cookie_session_missing_if_browser_hint(
+    runtime: AppRuntime,
+    request: Request | None,
+) -> None:
+    """浏览器保留 CSRF Cookie 但缺少 Access Cookie 且未携带共享密钥时，返回 401 以触发静默刷新而非落入 403/503。"""
+
+    if request is None or not runtime.settings.auth_cookie_enabled:
+        return
+    if not has_csrf_cookie(request, runtime.settings):
+        return
+    verify_cookie_csrf(request, runtime.settings)
+    raise ApiError(
+        status.HTTP_401_UNAUTHORIZED,
+        "unauthorized",
+        "登录会话已失效，请重新登录。",
+    )
+
+
+def _optional_jwt_user(
+    runtime: AppRuntime,
+    authorization: str | None,
+    request: Request | None = None,
+) -> AuthenticatedUser | None:
+    # 存在 Authorization 头时严格走 Bearer 校验且免检 CSRF，绝不静默降级到 Cookie。
+    if _normalize_optional_text(authorization) is not None:
+        token = _extract_bearer_token(authorization, required=True)
+        assert token is not None
+        return _validate_token(runtime, token)
+    if request is not None and runtime.settings.auth_cookie_enabled:
+        cookie_token = _normalize_optional_text(request.cookies.get(runtime.settings.auth_access_cookie_name))
+        if cookie_token is not None:
+            verify_cookie_csrf(request, runtime.settings)
+            return _validate_token(runtime, cookie_token)
+    return None
+
+
+def _required_jwt_user(
+    runtime: AppRuntime,
+    authorization: str | None,
+    request: Request | None = None,
+) -> AuthenticatedUser:
+    user = _optional_jwt_user(runtime, authorization, request)
+    if user is None:
+        raise ApiError(status.HTTP_401_UNAUTHORIZED, "unauthorized", "缺少认证凭据（Bearer token 或会话 Cookie）。")
+    return user
 
 
 def _extract_bearer_token(authorization: str | None, *, required: bool) -> str | None:

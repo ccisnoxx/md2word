@@ -2,6 +2,8 @@ from __future__ import annotations
 
 # app/api/v1/routers/auth_schemas.py: 定义 auth 路由私有的 v1 请求和响应模型。
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -39,3 +41,7 @@ class CurrentUserResponse(BaseModel):
     company_id: str
     department_id: str
     display_name: str | None = None
+
+
+class AuthLogoutResponse(BaseModel):
+    status: Literal["ok"] = "ok"
