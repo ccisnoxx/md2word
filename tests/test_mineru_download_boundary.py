@@ -79,6 +79,9 @@ class DownloadTransport:
 
         with patch.object(HTTPAdapter, "send", autospec=True, side_effect=self.send), patch.object(
             requests.Session, "close", autospec=True, side_effect=close,
+        ), patch(
+            "app.clients.mineru_client.resolve_host_ips",
+            return_value=("93.184.216.34",),
         ):
             yield self
 

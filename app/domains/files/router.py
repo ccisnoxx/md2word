@@ -3,7 +3,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
+import hashlib
+import os
+from pathlib import Path
+import tempfile
 from threading import Lock
 from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
@@ -739,7 +744,16 @@ async def upload_file_content(
     user: AuthenticatedUser = Depends(require_current_user),
     trace_id: str = Depends(get_trace_id),
 ) -> FileUploadResponse:
-    content = await _read_body_with_limit(request, runtime.settings.jobs_upload_max_bytes)
+    # 先在落盘前做只读归属与状态预检，阻止无效或已上传 file_id 写入最多 50 MiB 临时文件。
+    preflight = getattr(runtime.file_upload_service, "ensure_upload_target_ready", None)
+    if callable(preflight):
+        await run_in_threadpool(lambda: preflight(file_id=file_id, user=user))
+
+    spool = await _spool_body_to_temp_file(
+        request,
+        runtime.settings.jobs_upload_max_bytes,
+        temp_dir=_resolve_upload_spool_dir(runtime.settings),
+    )
     content_type = request.headers.get("content-type")
 
     def upload_and_audit() -> FileUploadResponse:
@@ -749,8 +763,10 @@ async def upload_file_content(
             record = runtime.file_upload_service.upload_authorized_content(
                 file_id=file_id,
                 user=user,
-                content=content,
+                source_path=spool.path,
                 content_type=content_type,
+                precomputed_size_bytes=spool.size_bytes,
+                precomputed_sha256=spool.checksum_sha256,
             )
             runtime.audit_service.record(
                 actor=_actor_from_user(user),
@@ -761,7 +777,15 @@ async def upload_file_content(
             )
             return FileUploadResponse(file=_build_document_file_response(record))
 
-    return await run_in_threadpool(upload_and_audit)
+    try:
+        return await run_in_threadpool(upload_and_audit)
+    finally:
+        try:
+            await run_in_threadpool(_unlink_quietly, spool.path)
+        except BaseException:
+            # 协程取消态下退回直接删除，确保 spool 临时文件绝不因二次取消而残留。
+            _unlink_quietly(spool.path)
+            raise
 
 
 @router.get("/{file_id}", response_model=DocumentFileResponse)
@@ -773,21 +797,89 @@ def get_document_file(
     return _build_document_file_response(runtime.file_upload_service.get_document_file(file_id, user=user))
 
 
-async def _read_body_with_limit(request: Request, max_bytes: int) -> bytes:
-    chunks: list[bytes] = []
+@dataclass(frozen=True, slots=True)
+class _SpoolUploadResult:
+    """流式落盘后的临时文件与同步累计的大小、SHA-256 摘要。"""
+
+    path: Path
+    size_bytes: int
+    checksum_sha256: str
+
+
+def _resolve_upload_spool_dir(settings: object) -> Path:
+    """解析专用的上传 spool 子目录，与普通 var/tmp 文件隔离并兼容精简测试 settings。"""
+
+    base_tmp = getattr(settings, "tmp_dir", None)
+    if isinstance(base_tmp, Path):
+        return base_tmp / "upload_spools"
+    if isinstance(base_tmp, str) and base_tmp.strip():
+        return Path(base_tmp) / "upload_spools"
+    return Path(tempfile.gettempdir()) / "md2word_upload_spools"
+
+
+def _open_spool_file(temp_dir: Path):
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix="upload_spool_", suffix=".pdf", dir=temp_dir)
+    temp_path = Path(temp_name)
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        temp_path.unlink(missing_ok=True)
+        raise
+    return temp_path, handle
+
+
+def _write_and_hash_chunk(handle, digest, chunk: bytes) -> None:
+    handle.write(chunk)
+    digest.update(chunk)
+
+
+def _close_quietly(handle) -> None:
+    try:
+        handle.close()
+    except OSError:
+        pass
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+async def _spool_body_to_temp_file(request: Request, max_bytes: int, *, temp_dir: Path) -> _SpoolUploadResult:
+    """将上传流分块在线程池中落盘并同步计算 SHA-256，避免整包拼接翻倍占用内存或阻塞事件循环。"""
+
+    temp_path, handle = await run_in_threadpool(_open_spool_file, temp_dir)
+    digest = hashlib.sha256()
     total = 0
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        total += len(chunk)
-        if total > max_bytes:
-            raise ApiError(
-                status.HTTP_413_CONTENT_TOO_LARGE,
-                "file_too_large",
-                f"上传文件超过大小限制 {max_bytes} bytes。",
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
+    closed = False
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ApiError(
+                    status.HTTP_413_CONTENT_TOO_LARGE,
+                    "file_too_large",
+                    f"上传文件超过大小限制 {max_bytes} bytes。",
+                )
+            await run_in_threadpool(_write_and_hash_chunk, handle, digest, chunk)
+        await run_in_threadpool(handle.close)
+        closed = True
+        return _SpoolUploadResult(
+            path=temp_path,
+            size_bytes=total,
+            checksum_sha256=f"sha256:{digest.hexdigest()}",
+        )
+    except BaseException:
+        if not closed:
+            _close_quietly(handle)
+        _unlink_quietly(temp_path)
+        raise
 
 
 def _build_document_file_response(record: DocumentFileRecord) -> DocumentFileResponse:

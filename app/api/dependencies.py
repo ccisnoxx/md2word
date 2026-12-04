@@ -2,6 +2,8 @@ from __future__ import annotations
 
 # app/api/dependencies.py: 提供 FastAPI 运行时、trace 和访问控制依赖。
 
+import secrets
+
 from fastapi import Depends, Header, Request, status
 
 from app.domains.audit.models import ActorContext
@@ -49,16 +51,17 @@ def require_jobs_actor(
                 "service_unavailable",
                 "JOBS_ACCESS_TOKEN 未配置，jobs token 模式不可用。",
             )
-        if x_jobs_token != runtime.settings.jobs_access_token:
+        if not _constant_time_token_matches(x_jobs_token, runtime.settings.jobs_access_token):
             raise ApiError(
                 status.HTTP_403_FORBIDDEN,
                 "forbidden",
                 "jobs token 校验失败。",
             )
         return ActorContext(
-            actor_id=_normalize_optional_text(x_actor_id) or "jobs-client",
+            actor_id="jobs-client",
             actor_role="jobs",
             source="jobs_token",
+            claimed_actor_id=_sanitize_claimed_actor_id(x_actor_id),
         )
     return require_admin_actor(runtime, None, x_admin_token, x_actor_id)
 
@@ -126,16 +129,17 @@ def require_admin_actor(
             "service_unavailable",
             "ADMIN_TOKEN 未配置，管理接口不可用。",
         )
-    if x_admin_token != runtime.settings.admin_token:
+    if not _constant_time_token_matches(x_admin_token, runtime.settings.admin_token):
         raise ApiError(
             status.HTTP_403_FORBIDDEN,
             "forbidden",
             "admin token 校验失败。",
         )
     return ActorContext(
-        actor_id=_normalize_optional_text(x_actor_id) or "admin",
+        actor_id="admin",
         actor_role="admin",
         source="admin_token",
+        claimed_actor_id=_sanitize_claimed_actor_id(x_actor_id),
     )
 
 
@@ -175,11 +179,10 @@ def require_current_user_or_admin_token_user(
     if jwt_user is not None:
         return jwt_user
 
-    actor = require_admin_user_or_token_actor(runtime, None, x_admin_token, x_actor_id)
-    actor_id = actor.actor_id or "admin"
+    require_admin_user_or_token_actor(runtime, None, x_admin_token, x_actor_id)
     return AuthenticatedUser(
-        id=actor_id,
-        username=actor_id,
+        id="admin",
+        username="admin",
         role="admin",
         tenant_id="default",
         company_id="default",
@@ -199,6 +202,26 @@ def require_admin_user(
             "当前角色无权限执行该操作。",
         )
     return user
+
+
+def _constant_time_token_matches(provided: str | None, expected: str) -> bool:
+    """使用 UTF-8 字节级常量时间比较共享 Token，避免时序侧信道及非 ASCII header 触发 TypeError。"""
+
+    if not isinstance(provided, str) or not provided or not expected:
+        return False
+    return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _sanitize_claimed_actor_id(value: str | None) -> str | None:
+    """清洗客户端自报的 X-Actor-Id（去控制字符并截断至 64 字符），仅作非权威审计标签。"""
+
+    normalized = _normalize_optional_text(value)
+    if normalized is None:
+        return None
+    cleaned = "".join(ch for ch in normalized if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not cleaned:
+        return None
+    return cleaned[:64]
 
 
 def _normalize_optional_text(value: str | None) -> str | None:

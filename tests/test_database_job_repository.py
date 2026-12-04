@@ -171,6 +171,7 @@ class _FakeMysqlDatabase:
         self.translation_term_proposal_changes: dict[tuple[str, int], dict[str, Any]] = {}
         self.translation_term_match_traces: dict[str, dict[str, Any]] = {}
         self.next_event_id = 1
+        self.schema_migrations: dict[str, str] = {}
         self.created_tables: set[str] = set()
         self.table_columns: dict[str, set[str]] = {}
         self.table_indexes: dict[str, set[str]] = {}
@@ -216,8 +217,27 @@ class _FakeMysqlCursor:
         normalized = " ".join(sql.lower().split())
         self.database.executed_sql.append(normalized)
         self.rowcount = 0
+        if normalized.startswith("select get_lock("):
+            self._rows = [{"lock_acquired": 1}]
+            return
+        if normalized.startswith("select release_lock("):
+            self._rows = [{"lock_released": 1}]
+            return
+        if normalized.startswith("insert into schema_migrations"):
+            version, applied_at = params
+            self.database.schema_migrations.setdefault(str(version), str(applied_at))
+            self.rowcount = 1
+            self._rows = []
+            return
+        if normalized.startswith("select version from schema_migrations where version = %s"):
+            if "schema_migrations" not in self.database.created_tables:
+                raise RuntimeError("Table 'schema_migrations' doesn't exist")
+            version = str(params[0])
+            self._rows = [{"version": version}] if version in self.database.schema_migrations else []
+            return
         if normalized.startswith("create table"):
             for table in (
+                "schema_migrations",
                 "job_events",
                 "saved_views",
                 "resource_versions",
@@ -1534,6 +1554,7 @@ class PersistenceAdapterTests(TestCase):
         self.assertEqual(
             fake_mysql.created_tables,
             {
+                "schema_migrations",
                 "job_events",
                 "saved_views",
                 "resource_versions",

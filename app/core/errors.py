@@ -19,6 +19,7 @@ ApiErrorCode = Literal[
     "user_conflict",
     "last_admin_conflict",
     "file_too_large",
+    "rate_limited",
     "service_unavailable",
     "auth_unconfigured",
     "job_state_conflict",
@@ -39,6 +40,7 @@ ApplicationErrorCode = Literal[
     "conflict",
     "service_unavailable",
     "file_too_large",
+    "rate_limited",
 ]
 
 # 应用层只表达语义错误码；HTTP 状态只在这里决定，API 处理器与批量条目投影都经 http_status_for 读取。
@@ -52,6 +54,7 @@ APPLICATION_ERROR_HTTP_STATUS: dict[str, int] = {
     "conflict": 409,
     "service_unavailable": 503,
     "file_too_large": 413,
+    "rate_limited": 429,
 }
 
 
@@ -84,9 +87,18 @@ class ApplicationError(Exception):
 class ApiError(ApplicationError):
     """HTTP 层或尚未迁移领域使用的错误，显式携带 HTTP 状态；构造签名保持 (status_code, code, message)。"""
 
-    def __init__(self, status_code: int, code: ApiErrorCode, message: str, *, reason_code: str | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: ApiErrorCode,
+        message: str,
+        *,
+        reason_code: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(code, message, reason_code=reason_code)
         self.status_code = status_code
+        self.headers = dict(headers) if headers else None
 
     def __repr__(self) -> str:
         return (f"ApiError(status_code={self.status_code!r}, code={self.code!r}, message={self.message!r}, "

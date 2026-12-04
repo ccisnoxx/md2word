@@ -3,6 +3,7 @@ from __future__ import annotations
 # app/services/auth/service.py: 提供最小内部账号校验、密码哈希和 HS256 JWT 签发/校验。
 
 import base64
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -62,8 +64,15 @@ def hash_password(password: str, *, salt: str | None = None, iterations: int = 2
     return f"pbkdf2_sha256${iterations}${resolved_salt}${_b64url_encode(digest)}"
 
 
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    """按默认迭代次数懒生成固定虚拟 PBKDF2-SHA256 哈希，用于账号不存在时的等成本校验。"""
+
+    return hash_password("md2word-timing-equalization-dummy", salt="md2word-fixed-dummy-salt-v1", iterations=260_000)
+
+
 def verify_password(password: str, password_hash: str) -> bool:
-    """校验 PBKDF2-SHA256 密码哈希。"""
+    """校验 PBKDF2-SHA256 密码哈希；空密码同样执行等成本哈希并恒返回 False，避免抛出 ValueError。"""
 
     try:
         scheme, iterations_text, salt, expected_digest = password_hash.split("$", 3)
@@ -72,9 +81,12 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
     if scheme != "pbkdf2_sha256" or iterations <= 0:
         return False
+    if not password:
+        hashlib.pbkdf2_hmac("sha256", b"", salt.encode("utf-8"), iterations)
+        return False
     actual_hash = hash_password(password, salt=salt, iterations=iterations)
     actual_digest = actual_hash.rsplit("$", 1)[-1]
-    return hmac.compare_digest(actual_digest, expected_digest)
+    return hmac.compare_digest(actual_digest.encode("utf-8"), expected_digest.encode("utf-8"))
 
 
 class AuthService:
@@ -90,7 +102,12 @@ class AuthService:
         self._ensure_auth_configured()
         normalized_username = normalize_username(username)
         user = self.user_repository.get_internal_user_by_username(normalized_username)
-        if user is None or user.status != "active" or not verify_password(password, user.password_hash):
+        if user is None:
+            # 账号不存在时同样执行一次完整 PBKDF2 校验，降低用户名枚举时序差异。
+            verify_password(password, _dummy_password_hash())
+            raise InvalidCredentialsError("用户名或密码错误。")
+        password_ok = verify_password(password, user.password_hash)
+        if user.status != "active" or not password_ok:
             raise InvalidCredentialsError("用户名或密码错误。")
         return self._to_authenticated_user(user)
 
@@ -101,6 +118,9 @@ class AuthService:
         issued_at = _utc_now()
         expires_at = issued_at + timedelta(minutes=self.settings.auth_access_token_expire_minutes)
         payload = {
+            "iss": self.settings.auth_jwt_issuer,
+            "aud": self.settings.auth_jwt_audience,
+            "jti": uuid4().hex,
             "sub": user.id,
             "username": user.username,
             "role": user.role,
@@ -122,7 +142,7 @@ class AuthService:
         payload = self._decode_jwt(token)
         user_id = str(payload.get("sub") or "")
         token_version = payload.get("token_version")
-        if not isinstance(token_version, int):
+        if type(token_version) is not int:
             raise TokenValidationError("invalid_token", "token 缺少版本信息。")
         user = self.user_repository.get_internal_user(user_id)
         if user is None or user.status != "active":
@@ -144,6 +164,15 @@ class AuthService:
             raise AuthConfigurationError("AUTH_JWT_SECRET_KEY 未配置，JWT 鉴权不可用。")
         return secret
 
+    def _candidate_jwt_secrets(self) -> tuple[str, ...]:
+        """返回按优先级排列的验签密钥：主密钥优先，非空旧密钥用于零停机平滑轮换。"""
+
+        primary = self._require_jwt_secret()
+        previous = self.settings.auth_jwt_previous_secret_key.strip()
+        if previous and previous != primary:
+            return (primary, previous)
+        return (primary,)
+
     def _encode_jwt(self, payload: dict[str, Any], secret: str) -> str:
         header = {"alg": self.settings.auth_jwt_algorithm, "typ": "JWT"}
         encoded_header = _b64url_encode(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))
@@ -153,26 +182,47 @@ class AuthService:
         return f"{signing_input}.{_b64url_encode(signature)}"
 
     def _decode_jwt(self, token: str) -> dict[str, Any]:
-        secret = self._require_jwt_secret()
-        try:
-            encoded_header, encoded_payload, encoded_signature = token.split(".", 2)
-        except ValueError as exc:
-            raise TokenValidationError("invalid_token", "token 格式无效。") from exc
-        signing_input = f"{encoded_header}.{encoded_payload}"
-        expected_signature = _b64url_encode(
-            hmac.new(secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
-        )
-        if not hmac.compare_digest(encoded_signature, expected_signature):
+        candidate_secrets = self._candidate_jwt_secrets()
+        # JWT 紧凑序列化仅允许纯 ASCII；前置校验避免非 ASCII 在 encode("ascii") 或 compare_digest 抛 500。
+        if not isinstance(token, str) or not token or not token.isascii():
+            raise TokenValidationError("invalid_token", "token 格式无效。")
+        parts = token.split(".")
+        if len(parts) != 3 or not all(parts):
+            raise TokenValidationError("invalid_token", "token 格式无效。")
+        encoded_header, encoded_payload, encoded_signature = parts
+        signing_input_bytes = f"{encoded_header}.{encoded_payload}".encode("ascii")
+        encoded_signature_bytes = encoded_signature.encode("ascii")
+        signature_matched = False
+        for secret in candidate_secrets:
+            expected_signature_bytes = _b64url_encode(
+                hmac.new(secret.encode("utf-8"), signing_input_bytes, hashlib.sha256).digest()
+            ).encode("ascii")
+            if hmac.compare_digest(encoded_signature_bytes, expected_signature_bytes):
+                signature_matched = True
+                break
+        if not signature_matched:
             raise TokenValidationError("invalid_token", "token 签名无效。")
         try:
             header = json.loads(_b64url_decode(encoded_header))
             payload = json.loads(_b64url_decode(encoded_payload))
         except (ValueError, json.JSONDecodeError) as exc:
             raise TokenValidationError("invalid_token", "token 内容无效。") from exc
+        if not isinstance(header, dict) or not isinstance(payload, dict):
+            raise TokenValidationError("invalid_token", "token 内容无效。")
         if header.get("alg") != self.settings.auth_jwt_algorithm:
             raise TokenValidationError("invalid_token", "token 签名算法无效。")
+        if "iss" in payload:
+            if not isinstance(payload["iss"], str) or payload["iss"] != self.settings.auth_jwt_issuer:
+                raise TokenValidationError("invalid_token", "token 签发者无效。")
+        elif self.settings.auth_jwt_require_iss_aud:
+            raise TokenValidationError("invalid_token", "token 缺少签发者声明。")
+        if "aud" in payload:
+            if not isinstance(payload["aud"], str) or payload["aud"] != self.settings.auth_jwt_audience:
+                raise TokenValidationError("invalid_token", "token 受众无效。")
+        elif self.settings.auth_jwt_require_iss_aud:
+            raise TokenValidationError("invalid_token", "token 缺少受众声明。")
         expires_at = payload.get("exp")
-        if not isinstance(expires_at, int):
+        if type(expires_at) is not int:
             raise TokenValidationError("invalid_token", "token 缺少过期时间。")
         if expires_at <= int(_utc_now().timestamp()):
             raise TokenValidationError("token_expired", "token 已过期。")

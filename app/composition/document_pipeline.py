@@ -94,8 +94,12 @@ def build_document_pipeline(
     audit_service = platform.audit_service
     document_ir_service = MinerUToDocumentIRService(
         image_budget=settings.image_resource_budget(),
-        pdf_crop_provider=PopplerPdfTableCropProvider(),
-        page_rasterizer=PopplerPdfPageRasterizer(),
+        pdf_crop_provider=PopplerPdfTableCropProvider(
+            max_memory_bytes=settings.poppler_linux_max_memory_bytes,
+        ),
+        page_rasterizer=PopplerPdfPageRasterizer(
+            max_memory_bytes=settings.poppler_linux_max_memory_bytes,
+        ),
         degradation_policy=PageDegradationPolicy(
             max_page_ratio=settings.page_degradation_max_ratio,
             allow_single_page=settings.page_degradation_allow_single_page,

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Annotated, Literal
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domains.templates.manifest import (
@@ -47,7 +47,19 @@ class Settings(BaseSettings):
     jobs_mysql_password: str = ""
     jobs_mysql_database: str = "md2word"
     jobs_mysql_charset: str = "utf8mb4"
-    jobs_mysql_connect_timeout_seconds: int = 10
+    jobs_mysql_connect_timeout_seconds: int = Field(default=10, ge=1, le=300)
+    jobs_mysql_read_timeout_seconds: int = Field(default=30, ge=1, le=600)
+    jobs_mysql_write_timeout_seconds: int = Field(default=30, ge=1, le=600)
+    # 轻量有界 MySQL 连接池参数；设为 0 可立即回退逐次直连。
+    jobs_mysql_pool_size: int = Field(default=8, ge=0, le=128)
+    jobs_mysql_pool_max_overflow: int = Field(default=8, ge=0, le=128)
+    jobs_mysql_pool_recycle_seconds: int = Field(default=1800, ge=30, le=86_400)
+    jobs_mysql_pool_timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
+    jobs_mysql_ssl_enabled: bool = False
+    jobs_mysql_ssl_ca_path: str = ""
+    jobs_mysql_ssl_verify_cert: bool = True
+    # API 启动时是否自动执行建表与 schema 维护；设为 false 时仅只读核对 schema_migrations 版本。
+    jobs_mysql_auto_schema_init: bool = True
     jobs_artifact_storage_backend: Literal["local_file", "local_object", "s3"] = "local_file"
     jobs_artifact_object_store_path: str = "var/object_artifacts"
     jobs_artifact_s3_bucket: str = ""
@@ -66,6 +78,8 @@ class Settings(BaseSettings):
     oss_download_presign_expires_seconds: int = 600
     oss_file_retention_days: int = 90
     pdf_upload_max_pages: int = 200
+    # Linux 环境下通过 prlimit 施加给 Poppler 子进程的虚拟地址空间上限（字节）；0 表示不限制 --as。
+    poppler_linux_max_memory_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0, le=16 * 1024 * 1024 * 1024)
     p0_document_job_timeout_seconds: int = 1200
     # 同一人工代次内的技术失败重试次数上限（与人工新代配额解耦）。
     p0_document_job_max_retries: int = 2
@@ -128,6 +142,10 @@ class Settings(BaseSettings):
     document_jobs_celery_result_backend: str = ""
     document_jobs_celery_queue: str = "document-jobs"
     document_jobs_translation_batch_celery_queue: str = "document-translation-batches"
+    document_jobs_celery_worker_prefetch_multiplier: int = Field(default=1, ge=1, le=16)
+    document_jobs_celery_worker_concurrency: int = Field(default=2, ge=1, le=32)
+    document_jobs_celery_worker_max_tasks_per_child: int = Field(default=50, ge=0, le=10_000)
+    document_jobs_celery_worker_max_memory_per_child_kb: int = Field(default=1_048_576, ge=0, le=16_777_216)
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
     translation_provider_batch_max_attempts: int = 2
@@ -155,8 +173,19 @@ class Settings(BaseSettings):
     files_quota_warning_threshold_ratio: float = 0.8
     files_quota_block_threshold_ratio: float = 1.0
     auth_jwt_secret_key: str = ""
+    # 平滑轮换密钥时配置旧主密钥；新签发始终使用主密钥，验签依次尝试主密钥与旧密钥。
+    auth_jwt_previous_secret_key: str = ""
     auth_jwt_algorithm: Literal["HS256"] = "HS256"
+    auth_jwt_issuer: str = "md2word"
+    auth_jwt_audience: str = "md2word-api"
+    # 默认 false 兼容未到期旧令牌；待一个令牌周期后可置 true 强制校验 iss/aud 声明存在。
+    auth_jwt_require_iss_aud: bool = False
     auth_access_token_expire_minutes: int = 10080
+    auth_login_rate_limit_enabled: bool = True
+    auth_login_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
+    auth_login_rate_limit_max_attempts_per_ip: int = Field(default=30, ge=1, le=1000)
+    auth_login_rate_limit_max_attempts_per_account: int = Field(default=10, ge=1, le=500)
+    auth_login_trusted_proxies: str = ""
     auth_internal_users_file: str = ""
     auth_internal_users_json: str = ""
     default_translation_mode: Literal["direct", "en2zh", "ru2zh", "zh2en", "zh2ru"] = "direct"
@@ -169,8 +198,12 @@ class Settings(BaseSettings):
     mineru_poll_interval_seconds: int = Field(default=10, ge=5, le=300)
     mineru_uid: str = ""
     mineru_result_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn"
+    mineru_upload_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn,aliyuncs.com"
+    mineru_upload_trust_env: bool = False
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
+    # 生产/公开部署严格启动护栏开关：默认 false 保持既有就绪测试兼容，.env.example 默认 true 供生产启用。
+    production_strict_config_guard: bool = False
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = "deepseek-v4-flash"
@@ -277,6 +310,15 @@ class Settings(BaseSettings):
         if candidate.is_absolute():
             return candidate
         return (self.root_dir / candidate).resolve()
+
+    @property
+    def jobs_mysql_ssl_ca_file_path(self) -> Path | None:
+        """返回 MySQL TLS CA 证书绝对路径；未配置时返回 None。"""
+
+        raw_path = self.jobs_mysql_ssl_ca_path.strip()
+        if not raw_path:
+            return None
+        return self._resolve_config_path(raw_path)
 
     @property
     def auth_internal_users_file_path(self) -> Path | None:
@@ -403,10 +445,50 @@ class Settings(BaseSettings):
                 return candidate.resolve()
         return None
 
+    @field_validator("poppler_linux_max_memory_bytes")
+    @classmethod
+    def _validate_poppler_linux_max_memory_bytes(cls, value: int) -> int:
+        min_bytes = 64 * 1024 * 1024
+        if 0 < value < min_bytes:
+            raise ValueError(
+                f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0（关闭）或至少 {min_bytes} bytes（64 MiB）。"
+            )
+        return value
+
+    @field_validator("auth_jwt_issuer", "auth_jwt_audience")
+    @classmethod
+    def _validate_jwt_claim_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("AUTH_JWT_ISSUER 与 AUTH_JWT_AUDIENCE 不能为空白。")
+        return cleaned
+
+    @field_validator("auth_login_trusted_proxies")
+    @classmethod
+    def _validate_auth_login_trusted_proxies(cls, value: str) -> str:
+        from app.services.auth.rate_limit import parse_trusted_proxy_networks
+
+        parse_trusted_proxy_networks(value)
+        return value
+
+    @property
+    def parsed_auth_login_trusted_proxies(self):
+        from app.services.auth.rate_limit import parse_trusted_proxy_networks
+
+        return parse_trusted_proxy_networks(self.auth_login_trusted_proxies)
+
     @property
     def allowed_mineru_result_hosts(self) -> tuple[str, ...]:
+        return self._parse_host_allowlist(self.mineru_result_host_allowlist)
+
+    @property
+    def allowed_mineru_upload_hosts(self) -> tuple[str, ...]:
+        return self._parse_host_allowlist(self.mineru_upload_host_allowlist)
+
+    @staticmethod
+    def _parse_host_allowlist(raw_allowlist: str) -> tuple[str, ...]:
         hosts: list[str] = []
-        for item in self.mineru_result_host_allowlist.split(","):
+        for item in raw_allowlist.split(","):
             host = item.strip().lower()
             if host and host not in hosts:
                 hosts.append(host)

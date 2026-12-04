@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from os import getpid
 
-from celery.signals import worker_ready
+from celery.signals import worker_process_shutdown, worker_ready
 
 from app.core.config import Settings
 from app.core.logging import configure_logging
@@ -15,11 +15,27 @@ from app.main import build_runtime
 from app.workers.celery_app import celery_app
 
 
+_ACTIVE_TASK_RUNTIMES: dict[int, AppRuntime] = {}
+
+
 @lru_cache(maxsize=1)
 def _task_runtime(_pid: int) -> AppRuntime:
     """按执行进程复用成功装配的 Runtime，fork 后使用新 PID。"""
 
-    return build_runtime()
+    runtime = build_runtime()
+    _ACTIVE_TASK_RUNTIMES.clear()
+    _ACTIVE_TASK_RUNTIMES[_pid] = runtime
+    return runtime
+
+
+@worker_process_shutdown.connect(weak=False)
+def _close_task_runtime(**_kwargs) -> None:
+    """Worker 子进程退出时释放当前进程持有的持久化连接池。"""
+
+    runtime = _ACTIVE_TASK_RUNTIMES.pop(getpid(), None)
+    _task_runtime.cache_clear()
+    if runtime is not None:
+        runtime.persistence_adapters.close()
 
 
 @celery_app.task(name="document_jobs.ping")
@@ -64,16 +80,20 @@ def recover_mineru_polling_jobs(sender=None, **_kwargs) -> None:
         configure_logging(settings.app_env, settings.log_format)
         return
     runtime = build_runtime(settings)
-    result = runtime.document_job_recovery_service.run_startup_recovery(
-        trace_id="worker_startup",
-        polling_only=True,
-    )
-    snapshot = runtime.document_job_recovery_service.startup_recovery_tracker.snapshot()
-    runtime.document_job_recovery_service.logger.info(
-        "[document_jobs_recovery=worker_startup status=%s scanned_jobs=%s queued_jobs=%s failed_jobs=%s duration_ms=%s] 已完成已知 MinerU 批次恢复。",
-        snapshot.status,
-        result.scanned_jobs,
-        result.queued_jobs,
-        result.failed_jobs,
-        snapshot.duration_ms,
-    )
+    try:
+        result = runtime.document_job_recovery_service.run_startup_recovery(
+            trace_id="worker_startup",
+            polling_only=True,
+        )
+        snapshot = runtime.document_job_recovery_service.startup_recovery_tracker.snapshot()
+        runtime.document_job_recovery_service.logger.info(
+            "[document_jobs_recovery=worker_startup status=%s scanned_jobs=%s queued_jobs=%s failed_jobs=%s duration_ms=%s] 已完成已知 MinerU 批次恢复。",
+            snapshot.status,
+            result.scanned_jobs,
+            result.queued_jobs,
+            result.failed_jobs,
+            snapshot.duration_ms,
+        )
+    finally:
+        # 主进程恢复完成后立即释放连接池，避免 prefork 子进程继承活跃 MySQL socket fd。
+        runtime.persistence_adapters.close()

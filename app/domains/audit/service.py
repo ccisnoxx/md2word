@@ -53,6 +53,12 @@ class AuditService:
     ) -> AuditEvent:
         """构造审计事件，供需要在业务事务中一并写入的调用方使用。"""
 
+        normalized_details = self._normalize_details(details)
+        claimed_actor_id = self._normalize_optional_text(actor.claimed_actor_id)
+        if claimed_actor_id is not None:
+            merged_details = dict(normalized_details or {})
+            merged_details.setdefault("claimed_actor_id", claimed_actor_id)
+            normalized_details = merged_details
         return AuditEvent(
             audit_id=f"audit_{uuid4().hex[:12]}",
             actor_id=actor.actor_id,
@@ -61,7 +67,7 @@ class AuditService:
             target_type=target_type,
             target_id=target_id,
             reason=self._normalize_optional_text(reason),
-            details=self._normalize_details(details),
+            details=normalized_details,
             trace_id=trace_id,
         )
 

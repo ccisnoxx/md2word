@@ -1,0 +1,4 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "校验错误码注册、脱敏与 MinerU 出站边界回归"}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "校验配置向后兼容、Poppler/Worker 与 Compose 启动合同"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "校验测试范围最小有效原则与项目规则边界"}

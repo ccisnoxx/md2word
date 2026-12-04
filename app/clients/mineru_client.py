@@ -12,7 +12,13 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from app.clients.mineru_result_url import validate_mineru_result_url
+from app.clients.mineru_result_url import (
+    HostIpResolver,
+    MinerUDnsResolutionError,
+    resolve_host_ips,
+    validate_mineru_result_url,
+    validate_mineru_upload_url,
+)
 
 
 class MinerUError(RuntimeError):
@@ -35,15 +41,51 @@ def _parse_content_length(raw_value: str | None) -> int | None:
     return int(text)
 
 
-class _MinerUResultSession(requests.Session):
-    """在真实发送边界约束首跳和 Requests 自动生成的每次跳转。"""
+def _uses_proxy_for_url(url: str | None, proxies: Any) -> bool:
+    """判断当前请求是否经正向代理发出；代理模式下跳过本地 DNS 私网解析检查。"""
 
-    def __init__(self, allowed_hosts: tuple[str, ...]) -> None:
+    if not url or not isinstance(proxies, dict) or not proxies:
+        return False
+    return bool(requests.utils.select_proxy(url, proxies))
+
+
+class _MinerUResultSession(requests.Session):
+    """在真实发送边界约束首跳和 Requests 自动生成的每次跳转，同时保持标准代理/CA 行为。"""
+
+    def __init__(
+        self,
+        allowed_hosts: tuple[str, ...],
+        *,
+        host_ip_resolver: HostIpResolver = resolve_host_ips,
+    ) -> None:
         super().__init__()
         self.allowed_hosts = allowed_hosts
+        self.host_ip_resolver = host_ip_resolver
 
     def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
-        validate_mineru_result_url(request.url, self.allowed_hosts)
+        resolver = None if _uses_proxy_for_url(request.url, kwargs.get("proxies")) else self.host_ip_resolver
+        validate_mineru_result_url(request.url or "", self.allowed_hosts, ip_resolver=resolver)
+        return super().send(request, **kwargs)
+
+
+class _MinerUUploadSession(requests.Session):
+    """隔离预签名上传请求：不继承 API 凭据、默认不读取环境代理，并在发送前强校验目标地址。"""
+
+    def __init__(
+        self,
+        allowed_hosts: tuple[str, ...],
+        *,
+        trust_env: bool = False,
+        host_ip_resolver: HostIpResolver = resolve_host_ips,
+    ) -> None:
+        super().__init__()
+        self.trust_env = trust_env
+        self.allowed_hosts = allowed_hosts
+        self.host_ip_resolver = host_ip_resolver
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        resolver = None if _uses_proxy_for_url(request.url, kwargs.get("proxies")) else self.host_ip_resolver
+        validate_mineru_upload_url(request.url or "", self.allowed_hosts, ip_resolver=resolver)
         return super().send(request, **kwargs)
 
 
@@ -57,6 +99,9 @@ class MinerUClient:
         *,
         api_token: str,
         result_host_allowlist: Sequence[str],
+        upload_host_allowlist: Sequence[str] | None = None,
+        upload_trust_env: bool = False,
+        host_ip_resolver: HostIpResolver | None = None,
         model_version: str = "vlm",
         user_token: str = "",
         max_result_bytes: int = DEFAULT_MAX_RESULT_BYTES,
@@ -67,6 +112,12 @@ class MinerUClient:
             raise ValueError("max_result_bytes 必须为正整数")
         self.api_token = api_token
         self.result_host_allowlist = tuple(result_host_allowlist)
+        # 未显式传上传白名单时退回结果白名单，兼容旧单测构造；正式工厂始终独立注入。
+        self.upload_host_allowlist = (
+            tuple(result_host_allowlist) if upload_host_allowlist is None else tuple(upload_host_allowlist)
+        )
+        self.upload_trust_env = bool(upload_trust_env)
+        self.host_ip_resolver = host_ip_resolver
         self.model_version = model_version
         self.max_result_bytes = max_result_bytes
         self.logger = logging.getLogger("system")
@@ -83,7 +134,8 @@ class MinerUClient:
             total=3,
             backoff_factor=1,
             status_forcelist=(500, 502, 503, 504),
-            allowed_methods=frozenset({"GET", "POST", "PUT"}),
+            # 仅对幂等查询 GET 自动重试，防止 POST /file-urls/batch 在 5xx 时重复创建远端批次。
+            allowed_methods=frozenset({"GET"}),
         )
         adapter = HTTPAdapter(max_retries=retry)
         self.session.mount("http://", adapter)
@@ -136,11 +188,36 @@ class MinerUClient:
         if len(file_urls) != len(file_paths):
             raise MinerUError(f"URL数量({len(file_urls)})与文件数量({len(file_paths)})不匹配")
 
-        for file_path, upload_url in zip(file_paths, file_urls):
-            with file_path.open("rb") as handle:
-                put_response = requests.put(upload_url, data=handle, timeout=300)
-            if put_response.status_code != 200:
-                raise MinerUError(f"上传失败: {file_path.name}, HTTP {put_response.status_code}")
+        try:
+            for upload_url in file_urls:
+                validate_mineru_upload_url(upload_url, self.upload_host_allowlist)
+        except ValueError:
+            raise MinerUError("上传 MinerU 源文件失败：上传地址不符合安全策略") from None
+
+        with _MinerUUploadSession(
+            self.upload_host_allowlist,
+            trust_env=self.upload_trust_env,
+            host_ip_resolver=self.host_ip_resolver or resolve_host_ips,
+        ) as upload_session:
+            for file_path, upload_url in zip(file_paths, file_urls):
+                try:
+                    with file_path.open("rb") as handle, upload_session.put(
+                        upload_url,
+                        data=handle,
+                        timeout=300,
+                        allow_redirects=False,
+                    ) as put_response:
+                        status_code = put_response.status_code
+                except requests.RequestException as exc:
+                    if exc.response is not None:
+                        exc.response.close()
+                    raise MinerUError("上传 MinerU 源文件失败：网络请求失败") from None
+                except MinerUDnsResolutionError:
+                    raise MinerUError("上传 MinerU 源文件失败：目标域名解析失败") from None
+                except ValueError:
+                    raise MinerUError("上传 MinerU 源文件失败：上传地址不符合安全策略") from None
+                if status_code != 200:
+                    raise MinerUError(f"上传失败: {file_path.name}, HTTP {status_code}")
 
         self.logger.info("MinerU upload_files_batch submitted batch_id=%s files=%s", batch_id, len(file_urls))
         return str(batch_id), [str(url) for url in file_urls]
@@ -163,7 +240,10 @@ class MinerUClient:
 
         try:
             validate_mineru_result_url(result_url, self.result_host_allowlist)
-            with _MinerUResultSession(self.result_host_allowlist) as session, ExitStack() as responses:
+            with _MinerUResultSession(
+                self.result_host_allowlist,
+                host_ip_resolver=self.host_ip_resolver or resolve_host_ips,
+            ) as session, ExitStack() as responses:
                 def retain_response(response: requests.Response, **kwargs: Any) -> requests.Response:
                     # 跳转解析/读取失败时 get 尚未返回，仍须释放已取得的响应。
                     return responses.enter_context(response)
@@ -205,6 +285,8 @@ class MinerUClient:
             if exc.response is not None:
                 exc.response.close()
             raise MinerUError("下载 MinerU 结果失败：网络请求或响应读取失败") from None
+        except MinerUDnsResolutionError:
+            raise MinerUError("下载 MinerU 结果失败：目标域名解析失败") from None
         except ValueError:
             raise MinerUError("下载 MinerU 结果失败：结果地址不符合安全策略") from None
         self.logger.info("MinerU 结果 zip 下载完成 path=%s", output_path)

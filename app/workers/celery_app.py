@@ -23,6 +23,10 @@ def create_celery_app(settings: Settings | None = None):
     )
     celery_app.conf.update(
         accept_content=("json",),
+        broker_transport_options={
+            # 覆盖单任务最长执行时限两倍（至少 1 小时），避免重任务尚未完成即触发 Redis 重复可见。
+            "visibility_timeout": max(3600, resolved_settings.p0_document_job_timeout_seconds * 2),
+        },
         enable_utc=True,
         result_serializer="json",
         task_soft_time_limit=resolved_settings.p0_document_job_timeout_seconds,
@@ -37,6 +41,10 @@ def create_celery_app(settings: Settings | None = None):
         task_serializer="json",
         task_track_started=True,
         timezone="UTC",
+        worker_concurrency=resolved_settings.document_jobs_celery_worker_concurrency,
+        worker_max_memory_per_child=resolved_settings.document_jobs_celery_worker_max_memory_per_child_kb or None,
+        worker_max_tasks_per_child=resolved_settings.document_jobs_celery_worker_max_tasks_per_child or None,
+        worker_prefetch_multiplier=resolved_settings.document_jobs_celery_worker_prefetch_multiplier,
         # build_runtime 会重建 StreamHandler；保留真实 stderr，避免 LoggingProxy 递归丢日志。
         worker_redirect_stdouts=False,
     )

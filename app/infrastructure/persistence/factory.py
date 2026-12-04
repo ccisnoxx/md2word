@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,6 +113,12 @@ class PersistenceAdapters:
     term_rule_review_repository: TermRuleReviewRepositoryProtocol | None = None
     term_rule_asset_repository: TermRuleAssetRepositoryProtocol | None = None
     translation_term_repository: TranslationTermRepositoryProtocol | None = None
+    close_callback: Callable[[], None] | None = None
+
+    def close(self) -> None:
+        """释放底层持久化连接池等进程级资源。"""
+        if self.close_callback is not None:
+            self.close_callback()
 
 
 def build_file_persistence_adapters(data_dir: Path, *, initialize: bool = True) -> PersistenceAdapters:
@@ -198,6 +205,7 @@ def build_mysql_persistence_adapters(
         term_rule_review_repository=MysqlTermRuleReviewRepository(backend),
         term_rule_asset_repository=MysqlTermRuleAssetRepository(backend),
         translation_term_repository=MysqlTranslationTermRepository(backend),
+        close_callback=backend.close,
     )
 
 
@@ -224,6 +232,20 @@ def build_persistence_adapters(
                 database=settings.jobs_mysql_database,
                 charset=settings.jobs_mysql_charset,
                 connect_timeout_seconds=settings.jobs_mysql_connect_timeout_seconds,
+                read_timeout_seconds=settings.jobs_mysql_read_timeout_seconds,
+                write_timeout_seconds=settings.jobs_mysql_write_timeout_seconds,
+                pool_size=settings.jobs_mysql_pool_size,
+                pool_max_overflow=settings.jobs_mysql_pool_max_overflow,
+                pool_recycle_seconds=settings.jobs_mysql_pool_recycle_seconds,
+                pool_timeout_seconds=settings.jobs_mysql_pool_timeout_seconds,
+                ssl_enabled=settings.jobs_mysql_ssl_enabled,
+                ssl_ca_path=(
+                    str(settings.jobs_mysql_ssl_ca_file_path)
+                    if settings.jobs_mysql_ssl_ca_file_path is not None
+                    else ""
+                ),
+                ssl_verify_cert=settings.jobs_mysql_ssl_verify_cert,
+                auto_schema_init=settings.jobs_mysql_auto_schema_init,
             ),
             connect_factory=mysql_connect_factory,
             initialize=initialize,

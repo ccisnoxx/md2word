@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import json
+import logging
 from typing import Any
 
 from fastapi import FastAPI
@@ -21,17 +23,18 @@ from app.composition.terminology import build_terminology_services
 from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.core.runtime import AppRuntime
+from app.core.startup_guard import (
+    build_sanitized_startup_config_summary,
+    detect_unknown_env_vars,
+    validate_runtime_guardrails,
+)
 from app.infrastructure.persistence import build_persistence_adapters
 
 
 def _validate_runtime_guardrails(settings: Settings) -> None:
-    """阻止近生产环境以 open jobs 访问模式启动。"""
+    """阻止近生产环境以危险默认配置或占位符凭据启动。"""
 
-    if settings.production_like and settings.jobs_access_mode == "open":
-        raise RuntimeError(
-            "JOBS_ACCESS_MODE=open 不允许用于生产或 single_tenant_public 部署；"
-            "请改用 JOBS_ACCESS_MODE=token 或 admin，并配置对应 token。"
-        )
+    validate_runtime_guardrails(settings)
 
 
 def build_runtime(settings: Settings | None = None, *, initialize: bool = False) -> AppRuntime:
@@ -40,16 +43,34 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
     resolved_settings = settings or Settings()
     _validate_runtime_guardrails(resolved_settings)
     configure_logging(resolved_settings.app_env, resolved_settings.log_format)
+    system_logger = logging.getLogger("system")
+    unknown_env_vars = detect_unknown_env_vars()
+    if unknown_env_vars:
+        system_logger.warning(
+            "检测到未识别的业务前缀环境变量（已忽略，请核对是否拼写错误）: %s",
+            ", ".join(unknown_env_vars),
+        )
     # 持久化适配器在此构造（测试按 app.main.build_persistence_adapters 替换后端）。
     adapters = build_persistence_adapters(resolved_settings, initialize=initialize)
-    platform = build_platform_services(resolved_settings, adapters)
-    pipeline = build_document_pipeline(
-        resolved_settings, adapters, platform, cache_template_manifest=initialize,
-    )
-    terminology = build_terminology_services(resolved_settings, adapters, platform)
+    try:
+        platform = build_platform_services(resolved_settings, adapters)
+        pipeline = build_document_pipeline(
+            resolved_settings, adapters, platform, cache_template_manifest=initialize,
+        )
+        terminology = build_terminology_services(resolved_settings, adapters, platform)
+        if initialize:
+            run_startup_bootstrap(resolved_settings, platform, pipeline, terminology)
+        observability = build_observability_services(resolved_settings, adapters, platform, pipeline)
+    except BaseException:
+        adapters.close()
+        raise
     if initialize:
-        run_startup_bootstrap(resolved_settings, platform, pipeline, terminology)
-    observability = build_observability_services(resolved_settings, adapters, platform, pipeline)
+        summary_json = json.dumps(
+            build_sanitized_startup_config_summary(resolved_settings),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        system_logger.info("运行时启动配置摘要（已脱敏）: %s", summary_json)
     return AppRuntime(
         settings=resolved_settings,
         persistence_adapters=adapters,
@@ -103,12 +124,14 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         job_resource_snapshot_service=pipeline.job_resource_snapshot_service,
         alert_delivery_provider=observability.alert_delivery_provider,
         secret_resolver=observability.secret_resolver,
+        login_rate_limiter=platform.login_rate_limiter,
     )
 
 
 def create_app(runtime: AppRuntime | None = None) -> FastAPI:
     """完成 API 初始化后组装应用，注入的运行时由调用方准备。"""
 
+    owns_runtime = runtime is None
     app_runtime = runtime if runtime is not None else build_runtime(initialize=True)
 
     @asynccontextmanager
@@ -117,32 +140,34 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
         recovery_mode = app.state.runtime.settings.startup_recovery_mode
         recovery_task: asyncio.Task[Any] | None = None
 
-        if recovery_mode == "disabled":
-            recovery_service.startup_recovery_tracker.mark_skipped(
-                "startup_recovery_disabled", mode="disabled"
-            )
-        elif recovery_mode == "blocking":
-            await asyncio.to_thread(
-                recovery_service.run_startup_recovery,
-                trace_id="startup",
-            )
-        else:
-            async def _run_background_recovery() -> None:
+        try:
+            if recovery_mode == "disabled":
+                recovery_service.startup_recovery_tracker.mark_skipped(
+                    "startup_recovery_disabled", mode="disabled"
+                )
+            elif recovery_mode == "blocking":
                 await asyncio.to_thread(
                     recovery_service.run_startup_recovery,
                     trace_id="startup",
                 )
+            else:
+                async def _run_background_recovery() -> None:
+                    await asyncio.to_thread(
+                        recovery_service.run_startup_recovery,
+                        trace_id="startup",
+                    )
 
-            recovery_task = asyncio.create_task(_run_background_recovery())
-            app.state.startup_recovery_task = recovery_task
+                recovery_task = asyncio.create_task(_run_background_recovery())
+                app.state.startup_recovery_task = recovery_task
 
-        try:
             yield
         finally:
             if recovery_task is not None and not recovery_task.done():
                 recovery_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await recovery_task
+            if owns_runtime:
+                app.state.runtime.persistence_adapters.close()
 
     app = FastAPI(title=app_runtime.settings.app_name, lifespan=lifespan)
     app.state.runtime = app_runtime

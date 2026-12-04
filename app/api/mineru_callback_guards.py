@@ -165,8 +165,16 @@ def _verify_mineru_callback_checksum(checksum: str, uid: str, content: str, seed
         raise HTTPException(status_code=400, detail="回调 payload checksum 无效")
     if not isinstance(seed, str) or not seed.strip():
         raise HTTPException(status_code=409, detail="当前任务缺少 callback seed，无法校验 MinerU callback checksum")
-    expected = hashlib.sha256(f"{uid}{seed}{content}".encode("utf-8")).hexdigest()
-    if not secrets.compare_digest(checksum.strip().lower(), expected.lower()):
+    # 合法 SHA-256 十六进制摘要必为纯 ASCII；前置拦截非 ASCII 及 JSON 孤立代理码位（如 \ud800），杜绝 500。
+    normalized_checksum = checksum.strip().lower()
+    if not normalized_checksum.isascii():
+        raise HTTPException(status_code=403, detail="MinerU callback checksum 校验失败")
+    try:
+        signing_bytes = f"{uid}{seed}{content}".encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HTTPException(status_code=400, detail="回调 payload 包含非法字符，无法校验 checksum") from exc
+    expected = hashlib.sha256(signing_bytes).hexdigest()
+    if not secrets.compare_digest(normalized_checksum.encode("ascii"), expected.lower().encode("ascii")):
         raise HTTPException(status_code=403, detail="MinerU callback checksum 校验失败")
 
 

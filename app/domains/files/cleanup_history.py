@@ -328,7 +328,12 @@ class FileRetentionCleanupRunHistoryService:
             raise _plan_mismatch("run_id")
         if plan.plan_id != plan_id:
             raise _plan_mismatch("plan_id")
-        if not hmac.compare_digest(plan.signature, plan_signature):
+        # 前置 ASCII 检查与字节级比对，避免非 ASCII 或孤立代理码位触发 TypeError/UnicodeEncodeError 导致 500。
+        if (
+            not isinstance(plan_signature, str)
+            or not plan_signature.isascii()
+            or not hmac.compare_digest(plan.signature.encode("utf-8"), plan_signature.encode("utf-8"))
+        ):
             raise FileRetentionCleanupPlanValidationError(
                 "cleanup_run_plan_signature_mismatch",
                 "cleanup run signed plan signature 不匹配，请重新 preview。",

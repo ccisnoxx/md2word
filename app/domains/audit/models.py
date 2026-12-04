@@ -26,6 +26,8 @@ class ActorContext(BaseModel):
     actor_id: str | None = None
     actor_role: ActorRole
     source: ActorSource
+    # 共享 Token 场景下客户端自报的补充标识，仅作为非权威审计标签，绝不替代 actor_id。
+    claimed_actor_id: str | None = None
 
 
 class AuditEvent(BaseModel):

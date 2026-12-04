@@ -81,3 +81,4 @@ class AppRuntime:
     word_preview_service: Any | None = None
     alert_delivery_provider: Any | None = None
     secret_resolver: Any | None = None
+    login_rate_limiter: Any | None = None
