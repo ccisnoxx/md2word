@@ -2,7 +2,6 @@ from __future__ import annotations
 
 # app/domains/files/validation.py: 提供上传入口共用的 PDF 基础校验。
 
-import os
 import re
 import shutil
 import subprocess
@@ -12,11 +11,13 @@ from pathlib import Path
 
 
 from app.core.errors import ApplicationError
+from app.infrastructure.poppler_runner import PopplerOutputLimitError, run_poppler_capture
 
 
 _PDF_MIME_TYPES = {"application/pdf", "application/x-pdf"}
 _PDFINFO_PAGES_PATTERN = re.compile(r"^Pages:\s*(\d+)\s*$", re.MULTILINE)
 _PDFINFO_TIMEOUT_SECONDS = 10.0
+_PDFINFO_MAX_OUTPUT_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,7 @@ def validate_pdf_upload(
     content: bytes,
     max_bytes: int,
     max_pages: int,
+    max_memory_bytes: int | None = None,
 ) -> PdfValidationResult:
     """校验 PDF 扩展名、MIME、文件头、大小和真实页数上限。"""
 
@@ -46,7 +48,7 @@ def validate_pdf_upload(
     if not content.startswith(b"%PDF-"):
         raise ApplicationError("invalid_request", "上传文件不是合法 PDF。")
 
-    page_count = read_pdf_page_count(content)
+    page_count = read_pdf_page_count(content, max_memory_bytes=max_memory_bytes)
     if page_count > max_pages:
         raise ApplicationError(
             "invalid_request",
@@ -82,36 +84,55 @@ def validate_pdf_metadata(
         )
 
 
-def read_pdf_page_count(
-    content: bytes,
+def read_pdf_page_count_from_path(
+    pdf_path: Path,
     *,
     pdfinfo: str | None = None,
     timeout: float = _PDFINFO_TIMEOUT_SECONDS,
+    temp_dir: Path | None = None,
+    max_memory_bytes: int | None = None,
 ) -> int:
-    """通过 Poppler pdfinfo 读取真实 PDF 页数；无法解析或工具缺失时失败关闭。"""
+    """直接对磁盘 PDF 文件调用 Poppler pdfinfo 读取真实页数；无法解析或工具缺失时失败关闭。"""
 
     executable = pdfinfo or shutil.which("pdfinfo")
     if not executable:
         raise ApplicationError("service_unavailable", "PDF 页数校验依赖 pdfinfo，但当前运行环境不可用。")
-    with tempfile.TemporaryDirectory(prefix="pdf_upload_validate_") as directory:
-        pdf_path = Path(directory) / "source.pdf"
-        pdf_path.write_bytes(content)
-        try:
-            result = subprocess.run(
-                [executable, str(pdf_path)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=timeout,
-                check=False,
-                env={**os.environ, "LC_ALL": "C"},
-            )
-        except subprocess.TimeoutExpired:
-            raise ApplicationError("invalid_request", "PDF 页数解析超时，文件可能已损坏。") from None
-        except OSError:
-            raise ApplicationError("service_unavailable", "执行 pdfinfo 校验 PDF 页数失败。") from None
-    if result.returncode != 0:
+    if temp_dir is not None:
+        return _invoke_pdfinfo_page_count(
+            executable, pdf_path, timeout=timeout, temp_dir=temp_dir, max_memory_bytes=max_memory_bytes
+        )
+    # 始终为 pdfinfo 提供独立短生命周期的 HOME/TMPDIR，避免污染共享 var/tmp 或 upload_spools 目录。
+    with tempfile.TemporaryDirectory(prefix="pdfinfo_env_") as isolated_env_dir:
+        return _invoke_pdfinfo_page_count(
+            executable, pdf_path, timeout=timeout, temp_dir=Path(isolated_env_dir), max_memory_bytes=max_memory_bytes
+        )
+
+
+def _invoke_pdfinfo_page_count(
+    executable: str,
+    pdf_path: Path,
+    *,
+    timeout: float,
+    temp_dir: Path,
+    max_memory_bytes: int | None = None,
+) -> int:
+    try:
+        return_code, raw_output = run_poppler_capture(
+            [executable, str(pdf_path)],
+            timeout=timeout,
+            max_output_bytes=_PDFINFO_MAX_OUTPUT_BYTES,
+            temp_dir=temp_dir,
+            max_memory_bytes=max_memory_bytes,
+        )
+    except subprocess.TimeoutExpired:
+        raise ApplicationError("invalid_request", "PDF 页数解析超时，文件可能已损坏。") from None
+    except PopplerOutputLimitError:
+        raise ApplicationError("invalid_request", "PDF 元数据输出超过安全上限，拒绝解析。") from None
+    except OSError:
+        raise ApplicationError("service_unavailable", "执行 pdfinfo 校验 PDF 页数失败。") from None
+    if return_code != 0:
         raise ApplicationError("invalid_request", "无法解析 PDF 页数，文件可能已损坏、受密码保护或格式无效。")
-    output = result.stdout.decode("utf-8", errors="replace")
+    output = raw_output.decode("utf-8", errors="replace")
     match = _PDFINFO_PAGES_PATTERN.search(output)
     if match is None:
         raise ApplicationError("invalid_request", "无法识别 PDF 有效页数。")
@@ -119,6 +140,30 @@ def read_pdf_page_count(
     if page_count <= 0:
         raise ApplicationError("invalid_request", "PDF 有效页数必须大于 0。")
     return page_count
+
+
+def read_pdf_page_count(
+    content: bytes,
+    *,
+    pdfinfo: str | None = None,
+    timeout: float = _PDFINFO_TIMEOUT_SECONDS,
+    max_memory_bytes: int | None = None,
+) -> int:
+    """通过 Poppler pdfinfo 读取字节流 PDF 的真实页数；供兼容调用方与测试复用。"""
+
+    executable = pdfinfo or shutil.which("pdfinfo")
+    if not executable:
+        raise ApplicationError("service_unavailable", "PDF 页数校验依赖 pdfinfo，但当前运行环境不可用。")
+    with tempfile.TemporaryDirectory(prefix="pdf_upload_validate_") as directory:
+        pdf_path = Path(directory) / "source.pdf"
+        pdf_path.write_bytes(content)
+        return read_pdf_page_count_from_path(
+            pdf_path,
+            pdfinfo=executable,
+            timeout=timeout,
+            temp_dir=Path(directory),
+            max_memory_bytes=max_memory_bytes,
+        )
 
 
 def _normalize_content_type(content_type: str | None) -> str | None:

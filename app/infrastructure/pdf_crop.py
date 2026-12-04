@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +11,7 @@ import tempfile
 
 from PIL import Image
 
+from app.infrastructure.poppler_runner import run_poppler_to_file
 from app.services.document_ir.table_placeholder import (
     MAX_IMAGE_BYTES, MAX_PIXELS, PdfCropRequest, PdfCropResult, PdfCropSource, TablePlaceholderError,
     checksum, validate_geometry, validate_image,
@@ -23,13 +23,13 @@ def poppler_tools_available() -> bool:
     return all(shutil.which(tool) for tool in ("pdfinfo", "pdftoppm"))
 
 
-def _run_poppler(args, output, *, timeout: float) -> None:
-    """裁切与整页栅格共用的 Poppler 子进程调用：无标准输入、隔离 stderr、超时与非零退出均失败关闭。"""
+def _run_poppler(args, output, *, timeout: float, max_memory_bytes: int | None = None) -> None:
+    """裁切与整页栅格共用的 Poppler 子进程调用：最小环境、进程组清理、资源上限与失败关闭。"""
     try:
-        with output.open("wb") as stream:
-            result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
-                                    timeout=timeout, check=False, env={**os.environ, "LC_ALL": "C"})
-        if result.returncode:
+        return_code = run_poppler_to_file(
+            args, output, timeout=timeout, temp_dir=output.parent, max_memory_bytes=max_memory_bytes
+        )
+        if return_code:
             raise ValueError()
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise TablePlaceholderError("table_placeholder_crop_failed") from None
@@ -37,10 +37,18 @@ def _run_poppler(args, output, *, timeout: float) -> None:
 
 class PopplerPdfTableCropProvider:
     """归一化 bbox 可使用已核验点框的整数截断，绝对点 bbox 要求声明框精确一致。"""
-    def __init__(self, *, pdfinfo: str | None = None, pdftoppm: str | None = None, timeout: float = 20):
+    def __init__(
+        self,
+        *,
+        pdfinfo: str | None = None,
+        pdftoppm: str | None = None,
+        timeout: float = 20,
+        max_memory_bytes: int | None = None,
+    ):
         self.pdfinfo = pdfinfo or shutil.which("pdfinfo")
         self.pdftoppm = pdftoppm or shutil.which("pdftoppm")
         self.timeout = timeout
+        self.max_memory_bytes = max_memory_bytes
 
     def crop(self, request: PdfCropRequest) -> PdfCropResult:
         validate_geometry(request.page_index, request.bbox, request.frame)
@@ -104,16 +112,17 @@ class PopplerPdfTableCropProvider:
             return PdfCropResult(content, request.frame)
 
     def _run(self, args, output):
-        _run_poppler(args, output, timeout=self.timeout)
+        _run_poppler(args, output, timeout=self.timeout, max_memory_bytes=self.max_memory_bytes)
 
 
 class PopplerPdfPageRasterizer:
     """整页降级专用：把源 PDF 单页栅格化为 144 DPI PNG；不经裁切几何校验（整页本就是目标区域）。"""
     DPI = 144
 
-    def __init__(self, *, pdftoppm: str | None = None, timeout: float = 30):
+    def __init__(self, *, pdftoppm: str | None = None, timeout: float = 30, max_memory_bytes: int | None = None):
         self.pdftoppm = pdftoppm or shutil.which("pdftoppm")
         self.timeout = timeout
+        self.max_memory_bytes = max_memory_bytes
 
     def rasterize(self, source: PdfCropSource, page_index: int) -> bytes:
         if (not self.pdftoppm or type(page_index) is not int or page_index < 0
@@ -126,8 +135,13 @@ class PopplerPdfPageRasterizer:
             pdf.write_bytes(source.content)
             page = str(page_index + 1)
             prefix = root / "page"
-            _run_poppler([self.pdftoppm, "-f", page, "-l", page, "-singlefile", "-r", str(self.DPI), "-png",
-                          str(pdf), str(prefix)], root / "raster.log", timeout=self.timeout)
+            _run_poppler(
+                [self.pdftoppm, "-f", page, "-l", page, "-singlefile", "-r", str(self.DPI), "-png",
+                 str(pdf), str(prefix)],
+                root / "raster.log",
+                timeout=self.timeout,
+                max_memory_bytes=self.max_memory_bytes,
+            )
             output = root / "page.png"
             if not output.exists() or output.stat().st_size > MAX_IMAGE_BYTES:
                 raise TablePlaceholderError("table_placeholder_crop_failed")

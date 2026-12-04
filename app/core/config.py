@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Annotated, Literal
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domains.templates.manifest import (
@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     oss_download_presign_expires_seconds: int = 600
     oss_file_retention_days: int = 90
     pdf_upload_max_pages: int = 200
+    # Linux 环境下通过 prlimit 施加给 Poppler 子进程的虚拟地址空间上限（字节）；0 表示不限制 --as。
+    poppler_linux_max_memory_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0, le=16 * 1024 * 1024 * 1024)
     p0_document_job_timeout_seconds: int = 1200
     # 同一人工代次内的技术失败重试次数上限（与人工新代配额解耦）。
     p0_document_job_max_retries: int = 2
@@ -404,6 +406,16 @@ class Settings(BaseSettings):
             if candidate.exists():
                 return candidate.resolve()
         return None
+
+    @field_validator("poppler_linux_max_memory_bytes")
+    @classmethod
+    def _validate_poppler_linux_max_memory_bytes(cls, value: int) -> int:
+        min_bytes = 64 * 1024 * 1024
+        if 0 < value < min_bytes:
+            raise ValueError(
+                f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0（关闭）或至少 {min_bytes} bytes（64 MiB）。"
+            )
+        return value
 
     @property
     def allowed_mineru_result_hosts(self) -> tuple[str, ...]:

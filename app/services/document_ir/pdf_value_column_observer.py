@@ -10,9 +10,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from threading import Timer
+import tempfile
 from time import monotonic
 from xml.etree import ElementTree
+
+from app.infrastructure.poppler_runner import PopplerOutputLimitError, run_poppler_capture
 
 Box = tuple[float, float, float, float]
 Point = tuple[float, float]
@@ -84,40 +86,27 @@ def _observation_timeout(deadline: float | None) -> float:
 def _read_poppler(
     args: list[str], *, max_bytes: int = _MAX_OUTPUT_BYTES, version: bool = False, deadline: float | None = None,
 ) -> bytes:
-    # 版本从 stderr 读取，XML 从 stdout 读取。读取在子进程退出前就受字节和时间上限约束。
-    _observation_timeout(deadline)
+    # 版本从 stderr 读取，XML/光栅从 stdout 读取；每调用独立临时环境，避免共享 /app/var/tmp 残留缓存。
+    timeout = _observation_timeout(deadline)
     try:
-        with subprocess.Popen(
-            args, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL if version else subprocess.PIPE,
-            stderr=subprocess.PIPE if version else subprocess.DEVNULL,
-            env={**os.environ, "LC_ALL": "C"},
-        ) as process:
-            stream = process.stderr if version else process.stdout
-            assert stream is not None
-            try:
-                timeout = _observation_timeout(deadline)
-            except PdfObservationUnavailable:
-                process.kill()
-                raise
-            timer = Timer(timeout, process.kill)
-            timer.start()
-            try:
-                output = stream.read(max_bytes + 1)
-                if len(output) > max_bytes:
-                    process.kill()
-                    raise PdfObservationUnavailable()
-                return_code = process.wait()
-                _observation_timeout(deadline)
-                if return_code != 0 or not output:
-                    raise PdfObservationUnavailable()
-            finally:
-                timer.cancel()
-                if process.poll() is None:
-                    process.kill()
-    except OSError as exc:
+        with tempfile.TemporaryDirectory(prefix="poppler_obs_env_") as isolated_env_dir:
+            return_code, output = run_poppler_capture(
+                args,
+                timeout=timeout,
+                max_output_bytes=max_bytes,
+                temp_dir=Path(isolated_env_dir),
+                capture_stderr=version,
+                max_file_bytes=max(32 * 1024 * 1024, max_bytes),
+            )
+    except subprocess.TimeoutExpired:
+        _observation_timeout(deadline)
+        raise PdfObservationUnavailable() from None
+    except (OSError, PopplerOutputLimitError) as exc:
         _observation_timeout(deadline)
         raise PdfObservationUnavailable() from exc
+    _observation_timeout(deadline)
+    if return_code != 0 or not output:
+        raise PdfObservationUnavailable()
     return output
 
 
