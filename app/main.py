@@ -103,6 +103,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         job_resource_snapshot_service=pipeline.job_resource_snapshot_service,
         alert_delivery_provider=observability.alert_delivery_provider,
         secret_resolver=observability.secret_resolver,
+        login_rate_limiter=platform.login_rate_limiter,
     )
 
 

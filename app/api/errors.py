@@ -19,6 +19,7 @@ _STATUS_ERROR_CODES: dict[int, ApiErrorCode] = {
     status.HTTP_409_CONFLICT: "conflict",
     status.HTTP_413_REQUEST_ENTITY_TOO_LARGE: "file_too_large",
     status.HTTP_422_UNPROCESSABLE_ENTITY: "validation_error",
+    status.HTTP_429_TOO_MANY_REQUESTS: "rate_limited",
     status.HTTP_500_INTERNAL_SERVER_ERROR: "internal_error",
     status.HTTP_503_SERVICE_UNAVAILABLE: "service_unavailable",
 }
@@ -45,7 +46,14 @@ async def _job_resource_snapshot_error_handler(_request: Request, exc: JobResour
 async def _api_error_handler(request: Request, exc: ApplicationError) -> JSONResponse:
     """把应用层错误（含显式状态的 ApiError）输出为统一错误结构；状态码经 http_status_for 决定。"""
 
-    return api_error_response(request, http_status_for(exc), exc.code, exc.message, reason_code=exc.reason_code)
+    return api_error_response(
+        request,
+        http_status_for(exc),
+        exc.code,
+        exc.message,
+        headers=getattr(exc, "headers", None),
+        reason_code=exc.reason_code,
+    )
 
 
 async def _mineru_config_error_handler(request: Request, exc: MinerUConfigError) -> JSONResponse:

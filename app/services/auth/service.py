@@ -3,6 +3,7 @@ from __future__ import annotations
 # app/services/auth/service.py: 提供最小内部账号校验、密码哈希和 HS256 JWT 签发/校验。
 
 import base64
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -62,8 +63,15 @@ def hash_password(password: str, *, salt: str | None = None, iterations: int = 2
     return f"pbkdf2_sha256${iterations}${resolved_salt}${_b64url_encode(digest)}"
 
 
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    """按默认迭代次数懒生成固定虚拟 PBKDF2-SHA256 哈希，用于账号不存在时的等成本校验。"""
+
+    return hash_password("md2word-timing-equalization-dummy", salt="md2word-fixed-dummy-salt-v1", iterations=260_000)
+
+
 def verify_password(password: str, password_hash: str) -> bool:
-    """校验 PBKDF2-SHA256 密码哈希。"""
+    """校验 PBKDF2-SHA256 密码哈希；空密码同样执行等成本哈希并恒返回 False，避免抛出 ValueError。"""
 
     try:
         scheme, iterations_text, salt, expected_digest = password_hash.split("$", 3)
@@ -71,6 +79,9 @@ def verify_password(password: str, password_hash: str) -> bool:
     except ValueError:
         return False
     if scheme != "pbkdf2_sha256" or iterations <= 0:
+        return False
+    if not password:
+        hashlib.pbkdf2_hmac("sha256", b"", salt.encode("utf-8"), iterations)
         return False
     actual_hash = hash_password(password, salt=salt, iterations=iterations)
     actual_digest = actual_hash.rsplit("$", 1)[-1]
@@ -90,7 +101,12 @@ class AuthService:
         self._ensure_auth_configured()
         normalized_username = normalize_username(username)
         user = self.user_repository.get_internal_user_by_username(normalized_username)
-        if user is None or user.status != "active" or not verify_password(password, user.password_hash):
+        if user is None:
+            # 账号不存在时同样执行一次完整 PBKDF2 校验，降低用户名枚举时序差异。
+            verify_password(password, _dummy_password_hash())
+            raise InvalidCredentialsError("用户名或密码错误。")
+        password_ok = verify_password(password, user.password_hash)
+        if user.status != "active" or not password_ok:
             raise InvalidCredentialsError("用户名或密码错误。")
         return self._to_authenticated_user(user)
 

@@ -2,17 +2,17 @@ from __future__ import annotations
 
 # app/api/v1/routers/auth_schemas.py: 定义 auth 路由私有的 v1 请求和响应模型。
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AuthLoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., min_length=1, max_length=256)
+    password: str = Field(..., min_length=1, max_length=1024)
 
 
 class AuthChangePasswordRequest(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: str = Field(..., min_length=1, max_length=1024)
+    new_password: str = Field(..., min_length=1, max_length=1024)
 
 
 class AuthTokenResponse(BaseModel):

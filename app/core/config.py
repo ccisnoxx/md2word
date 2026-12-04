@@ -159,6 +159,11 @@ class Settings(BaseSettings):
     auth_jwt_secret_key: str = ""
     auth_jwt_algorithm: Literal["HS256"] = "HS256"
     auth_access_token_expire_minutes: int = 10080
+    auth_login_rate_limit_enabled: bool = True
+    auth_login_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
+    auth_login_rate_limit_max_attempts_per_ip: int = Field(default=30, ge=1, le=1000)
+    auth_login_rate_limit_max_attempts_per_account: int = Field(default=10, ge=1, le=500)
+    auth_login_trusted_proxies: str = ""
     auth_internal_users_file: str = ""
     auth_internal_users_json: str = ""
     default_translation_mode: Literal["direct", "en2zh", "ru2zh", "zh2en", "zh2ru"] = "direct"
@@ -416,6 +421,20 @@ class Settings(BaseSettings):
                 f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0（关闭）或至少 {min_bytes} bytes（64 MiB）。"
             )
         return value
+
+    @field_validator("auth_login_trusted_proxies")
+    @classmethod
+    def _validate_auth_login_trusted_proxies(cls, value: str) -> str:
+        from app.services.auth.rate_limit import parse_trusted_proxy_networks
+
+        parse_trusted_proxy_networks(value)
+        return value
+
+    @property
+    def parsed_auth_login_trusted_proxies(self):
+        from app.services.auth.rate_limit import parse_trusted_proxy_networks
+
+        return parse_trusted_proxy_networks(self.auth_login_trusted_proxies)
 
     @property
     def allowed_mineru_result_hosts(self) -> tuple[str, ...]:

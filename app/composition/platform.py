@@ -12,7 +12,7 @@ from app.domains.resources.service import ResourceVersionService
 from app.domains.saved_views.service import SavedViewService
 from app.domains.users.service import InternalUserManagementService
 from app.infrastructure.persistence import PersistenceAdapters
-from app.services.auth import AuthService
+from app.services.auth import AuthService, LoginRateLimiter
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,7 @@ class PlatformServices:
     audit_service: AuditService
     acceptance_run_service: AcceptanceRunService
     auth_service: AuthService
+    login_rate_limiter: LoginRateLimiter
     internal_user_management_service: InternalUserManagementService
     file_retention_policy_service: FileRetentionPolicyService
     file_upload_service: FileUploadService
@@ -39,6 +40,12 @@ def build_platform_services(settings: Settings, adapters: PersistenceAdapters) -
         audit_service=AuditService(adapters.audit_event_repository),
         acceptance_run_service=AcceptanceRunService(adapters.acceptance_run_repository),
         auth_service=AuthService(settings, adapters.internal_user_repository),
+        login_rate_limiter=LoginRateLimiter(
+            enabled=settings.auth_login_rate_limit_enabled,
+            window_seconds=settings.auth_login_rate_limit_window_seconds,
+            max_attempts_per_ip=settings.auth_login_rate_limit_max_attempts_per_ip,
+            max_attempts_per_account=settings.auth_login_rate_limit_max_attempts_per_account,
+        ),
         internal_user_management_service=InternalUserManagementService(adapters.internal_user_repository),
         file_retention_policy_service=file_retention_policy_service,
         file_upload_service=FileUploadService(
