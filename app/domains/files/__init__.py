@@ -14,7 +14,7 @@ from app.domains.files.cleanup_lock import (
 )
 from app.domains.files.retention_policy import FileRetentionPolicyRecord, FileRetentionPolicyService
 from app.domains.files.retention import DocumentFileRetentionPlan, DocumentFileRetentionPlanner
-from app.domains.files.service import FileUploadAuthorization, FileUploadService
+from app.domains.files.service import FileContentMeasurement, FileUploadAuthorization, FileUploadService
 from app.domains.files.storage_usage import DocumentFileStorageUsageReporter, FileStorageUsageReport
 
 __all__ = [
@@ -29,6 +29,7 @@ __all__ = [
     "FileRetentionPolicyRecord",
     "FileRetentionPolicyService",
     "FileStorageUsageReport",
+    "FileContentMeasurement",
     "FileUploadAuthorization",
     "FileUploadService",
 ]
