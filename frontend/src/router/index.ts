@@ -7,6 +7,7 @@ import AppLayout from "@/layouts/AppLayout.vue";
 import { getDefaultProtectedRoute, type AppAccessContext } from "@/navigation/appShell";
 import { pinia } from "@/stores";
 import { useAuthStore } from "@/stores/auth";
+import { getCsrfTokenFromCookie } from "@/utils/authStorage";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -217,9 +218,14 @@ function loginRedirect(
   };
 }
 
-function authFailureReason(caught: unknown): string {
-  if (typeof caught === "object" && caught !== null && "code" in caught && caught.code === "token_expired") {
-    return "token_expired";
+function authFailureReason(caught: unknown): string | undefined {
+  if (typeof caught === "object" && caught !== null && "code" in caught) {
+    if (caught.code === "token_expired") {
+      return "token_expired";
+    }
+    if (caught.code === "unauthorized") {
+      return undefined;
+    }
   }
   return "invalid_token";
 }
@@ -243,33 +249,48 @@ function routePermissions(to: RouteLocationNormalized): string[] {
   return routeMetaList(to, "permissions");
 }
 
+let bootstrappingAuth = false;
+
 router.beforeEach(async (to) => {
   const auth = useAuthStore(pinia);
   const isPublic = Boolean(to.meta.public);
 
-  if (to.path === "/login" && auth.token) {
-    try {
-      if (!auth.user) {
-        await auth.loadCurrentUser();
-      }
+  if (to.path === "/login") {
+    if (auth.isAuthenticated) {
       return getDefaultProtectedRoute(authAccess(auth));
-    } catch {
-      auth.logout();
-      return true;
     }
+    // 仅在存在同源会话提示（CSRF Cookie）且尚未初始化时探测后端会话，避免未登录访问登录页产生无效 401。
+    if (!auth.bootstrapped && Boolean(getCsrfTokenFromCookie())) {
+      bootstrappingAuth = true;
+      try {
+        await auth.loadCurrentUser();
+      } catch {
+        auth.clearSession();
+      } finally {
+        bootstrappingAuth = false;
+      }
+      if (auth.isAuthenticated) {
+        return getDefaultProtectedRoute(authAccess(auth));
+      }
+    }
+    return true;
   }
 
-  if (!isPublic && !auth.token) {
-    return loginRedirect(to);
-  }
-
-  if (!isPublic && auth.token && !auth.user) {
+  let bootstrapFailure: unknown = null;
+  if (!isPublic && !auth.bootstrapped) {
+    bootstrappingAuth = true;
     try {
       await auth.loadCurrentUser();
     } catch (caught) {
-      auth.logout();
-      return loginRedirect(to, authFailureReason(caught));
+      auth.clearSession();
+      bootstrapFailure = caught;
+    } finally {
+      bootstrappingAuth = false;
     }
+  }
+
+  if (!isPublic && !auth.isAuthenticated) {
+    return loginRedirect(to, bootstrapFailure ? authFailureReason(bootstrapFailure) : undefined);
   }
 
   if (to.name === "protected-root") {
@@ -297,8 +318,9 @@ router.beforeEach(async (to) => {
 
 setUnauthorizedHandler((error) => {
   const auth = useAuthStore(pinia);
-  auth.logout();
-  if (router.currentRoute.value.path !== "/login") {
+  auth.clearSession();
+  // 首次路由守卫拉取 /auth/me 期间由 beforeEach 统一返回带原始目标地址的跳转，避免此处抢跳丢失深链接。
+  if (!bootstrappingAuth && router.currentRoute.value.path !== "/login") {
     void router.push(loginRedirect(router.currentRoute.value, authFailureReason(error)));
   }
 });

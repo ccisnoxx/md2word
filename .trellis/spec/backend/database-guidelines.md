@@ -230,3 +230,12 @@ with file_repository.read_session() as reader:
 - **Worker 大文件流式导出与持久化临时目录清理**：
   - `FileUploadService.export_file_to_path(record, target_path) -> tuple[int, str]` 拒绝符号链接目标，按 1 MiB 分块支持本地与 S3（`iter_chunks`/分块 `read`）流式导出并同步计算体积与 SHA-256，异常时清理半成品；`mineru_execution.py`（源 PDF 上传，先规范化单文件名防路径穿越）、`execution.py`（普通 IR 转换）与 `table_value_column_sources.py::export_table_value_mineru_result_to_path()`（值列绑定分支）均已切换为流式导出；
   - `app/domains/files/temp_cleanup.py::StaleTempFileCleaner` 与 `scripts/ops/cleanup_stale_temp_files.py` 独立负责持久化卷 `var/tmp` 与 `upload_spools` 的受管前缀白名单（含 `word-preview-`/`word-page-observe-`）陈旧清理（默认 `--dry-run`，优先识别悬空符号链接并跳过所有符号链接与 `template_*.docx` 等非受管文件，目录按整棵子树最新 `mtime` 核对宽限期），不改动既有 6 类 `OrphanCategory` 公开 API。测试：`tests/test_worker_streaming_and_temp_cleanup.py`、`tests/test_mysql_pool_and_schema_gate.py`。
+
+## 第三批 C 零缓冲流式文件度量与剩余大文件热点流式校验合同
+
+- **零缓冲流式度量原语（`app/domains/files/service.py`）**：
+  - `FileUploadService.measure_file_content(record, *, prefix_length=0) -> FileContentMeasurement` 与 `export_file_to_path()` 共享内部 `_open_file_chunk_stream()`（统一校验 `deletion_claim`、本地与 S3 1 MiB 分块读取及 `finally` 关闭 S3 响应流），零落盘统计真实体积、`"sha256:..."` 摘要与受限长度前缀字节（硬限制 `0 <= prefix_length <= 64 KiB` 且拒绝 `bool`）。
+- **剩余 4 处大文件读内存热点**：
+  - `app/services/document_ir/pdf_value_column_review_flow.py::verify_table_value_package_origin_path()` 支持直接从已落盘 ZIP 与源 PDF 摘要核验重放来源（原 `verify_table_value_package_origin()` 保留签名向后兼容）；`app/domains/document_jobs/use_cases/table_value_generation.py::prepare_table_value_column_replay()` 新增 `VerifiedPdfSource` 值对象（避免向 `PdfCropSource.content` 塞入截断字节），在独占 `TemporaryDirectory` 中复用 `export_table_value_mineru_result_to_path()` 与路径校验替代 256 MiB ZIP 整包入内存。
+  - `app/domains/document_jobs/render_placeholders.py::RenderPlaceholderSource.verify_dependencies()` 通过 `_verify_current_file()` / `_verify_asset()` 走 `measure_file_content()` 零内存核验源 PDF 与占位图资产，并保持读前/读后及尾部全量 `ensure_file_current()` TOCTOU 对账（`load_source()` 与 `build_image_loader()` 保持原有语义）。
+  - `app/domains/document_jobs/use_cases/publication.py` 的 `_verify_new_generation_source()`（源 PDF 完整性 + 5 字节 `%PDF-` 魔数头）与 `_verify_publication_result()`（最终发布 DOCX 完整性）均已切换至 `measure_file_content()`，对外错误码与 `reason_code` 契约不变。测试：`tests/test_large_file_streaming_batch3c.py`。

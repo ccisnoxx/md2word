@@ -9,6 +9,8 @@ import os
 import tempfile
 from botocore.exceptions import ClientError
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -29,6 +31,7 @@ from app.domains.files.s3_deletion import (
     S3ObjectDeleter,
 )
 from app.domains.files.validation import validate_pdf_metadata, validate_pdf_upload, validate_pdf_upload_path
+from app.infrastructure.pdf_sandbox_client import RemotePdfSandboxClient, build_pdf_sandbox_client
 from app.domains.resources.models import utc_now
 
 RETENTION_DELETE_BATCH_LIMIT = 50
@@ -40,6 +43,15 @@ logger = logging.getLogger(__name__)
 
 class GeneratedArtifactWriteError(RuntimeError):
     """独立审核证据对象保存失败，只携带可公开的受控消息。"""
+
+
+@dataclass(frozen=True, slots=True)
+class FileContentMeasurement:
+    """流式扫描 document_file 得到的真实体积、SHA-256 与受限前缀字节。"""
+
+    size_bytes: int
+    checksum_sha256: str
+    prefix: bytes = b""
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,10 +180,14 @@ class FileUploadService:
         settings: Settings,
         repository: DocumentFileRepositoryProtocol,
         retention_days_resolver: Callable[[str], int] | None = None,
+        pdf_sandbox_client: RemotePdfSandboxClient | None = None,
     ) -> None:
         self.settings = settings
         self.repository = repository
         self.retention_days_resolver = retention_days_resolver or (lambda _file_type: settings.oss_file_retention_days)
+        self.pdf_sandbox_client = (
+            pdf_sandbox_client if pdf_sandbox_client is not None else build_pdf_sandbox_client(settings)
+        )
         self.s3_deleter = S3ObjectDeleter(settings, lambda: self._s3_client())
 
     def s3_deletion_mode(self) -> S3DeleteMode:
@@ -291,6 +307,11 @@ class FileUploadService:
                 max_pages=self.settings.pdf_upload_max_pages,
                 size_bytes=precomputed_size_bytes,
                 max_memory_bytes=self.settings.poppler_linux_max_memory_bytes,
+                page_count_reader=(
+                    self.pdf_sandbox_client.read_page_count_from_path
+                    if self.pdf_sandbox_client is not None
+                    else None
+                ),
             )
             if validation.size_bytes != record.size_bytes:
                 raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")
@@ -310,6 +331,11 @@ class FileUploadService:
                 max_bytes=self.settings.jobs_upload_max_bytes,
                 max_pages=self.settings.pdf_upload_max_pages,
                 max_memory_bytes=self.settings.poppler_linux_max_memory_bytes,
+                page_count_reader=(
+                    self.pdf_sandbox_client.read_page_count_bytes
+                    if self.pdf_sandbox_client is not None
+                    else None
+                ),
             )
             if validation.size_bytes != record.size_bytes:
                 raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")
@@ -360,6 +386,67 @@ class FileUploadService:
             return body.read()
         return self.resolve_file_object_path(record).read_bytes()
 
+    @contextmanager
+    def _open_file_chunk_stream(self, record: DocumentFileRecord) -> Iterator[Iterator[bytes]]:
+        """按 1 MiB 分块流式打开本地或 S3 文件，确保 S3 响应流在退出时关闭。"""
+
+        if record.deletion_claim is not None:
+            raise ApplicationError("conflict", "文件已预留删除，不能读取。")
+        if record.storage_provider == "s3":
+            response = self._s3_client().get_object(Bucket=record.bucket, Key=record.object_key)
+            body = response["Body"]
+
+            def _s3_chunks() -> Iterator[bytes]:
+                iter_chunks = getattr(body, "iter_chunks", None)
+                if callable(iter_chunks):
+                    for chunk in iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
+                        if chunk:
+                            yield chunk
+                else:
+                    while chunk := body.read(_STREAM_CHUNK_BYTES):
+                        yield chunk
+
+            try:
+                yield _s3_chunks()
+            finally:
+                close = getattr(body, "close", None)
+                if callable(close):
+                    close()
+            return
+
+        source_path = self.resolve_file_object_path(record)
+        with source_path.open("rb") as src:
+            def _local_chunks() -> Iterator[bytes]:
+                while chunk := src.read(_STREAM_CHUNK_BYTES):
+                    yield chunk
+
+            yield _local_chunks()
+
+    def measure_file_content(
+        self,
+        record: DocumentFileRecord,
+        *,
+        prefix_length: int = 0,
+    ) -> FileContentMeasurement:
+        """零落盘流式统计文件体积与 SHA-256，可选截取受限长度前缀字节。"""
+
+        if type(prefix_length) is not int or prefix_length < 0 or prefix_length > _MAX_MEASURE_PREFIX_BYTES:
+            raise ValueError(f"prefix_length 必须为 0..{_MAX_MEASURE_PREFIX_BYTES} 之间的整数。")
+        digest = hashlib.sha256()
+        size_bytes = 0
+        prefix = bytearray()
+        with self._open_file_chunk_stream(record) as chunks:
+            for chunk in chunks:
+                digest.update(chunk)
+                size_bytes += len(chunk)
+                if prefix_length > 0 and len(prefix) < prefix_length:
+                    prefix.extend(chunk[: prefix_length - len(prefix)])
+        return FileContentMeasurement(
+            size_bytes=size_bytes,
+            checksum_sha256=f"sha256:{digest.hexdigest()}",
+            prefix=bytes(prefix),
+        )
+
     def export_file_to_path(self, record: DocumentFileRecord, target_path: Path) -> tuple[int, str]:
         """按 1 MiB 分块将 document_file 流式导出到目标路径，并同步返回 (size_bytes, sha256)。"""
 
@@ -367,39 +454,15 @@ class FileUploadService:
             raise ApplicationError("conflict", "文件已预留删除，不能读取。")
         if target_path.is_symlink():
             raise ValueError("导出目标路径不能是符号链接。")
-        target_path.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         size_bytes = 0
         opened_target = False
         try:
-            if record.storage_provider == "s3":
-                response = self._s3_client().get_object(Bucket=record.bucket, Key=record.object_key)
-                body = response["Body"]
-                try:
-                    with target_path.open("wb") as dst:
-                        opened_target = True
-                        iter_chunks = getattr(body, "iter_chunks", None)
-                        if callable(iter_chunks):
-                            for chunk in iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
-                                if not chunk:
-                                    continue
-                                dst.write(chunk)
-                                digest.update(chunk)
-                                size_bytes += len(chunk)
-                        else:
-                            while chunk := body.read(_STREAM_CHUNK_BYTES):
-                                dst.write(chunk)
-                                digest.update(chunk)
-                                size_bytes += len(chunk)
-                finally:
-                    close = getattr(body, "close", None)
-                    if callable(close):
-                        close()
-            else:
-                source_path = self.resolve_file_object_path(record)
-                with source_path.open("rb") as src, target_path.open("wb") as dst:
+            with self._open_file_chunk_stream(record) as chunks:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                with target_path.open("wb") as dst:
                     opened_target = True
-                    while chunk := src.read(_STREAM_CHUNK_BYTES):
+                    for chunk in chunks:
                         dst.write(chunk)
                         digest.update(chunk)
                         size_bytes += len(chunk)
@@ -1552,6 +1615,7 @@ class FileUploadService:
 
 
 _STREAM_CHUNK_BYTES = 1024 * 1024
+_MAX_MEASURE_PREFIX_BYTES = 64 * 1024
 
 
 def _hash_and_size_file(path: Path) -> tuple[int, str]:

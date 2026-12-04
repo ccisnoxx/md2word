@@ -62,54 +62,103 @@ class PopplerPdfTableCropProvider:
             root = Path(directory)
             pdf = root / "source.pdf"
             pdf.write_bytes(request.source.content)
-            info = root / "info.txt"
-            page = str(request.page_index + 1)
-            self._run([self.pdfinfo, "-f", page, "-l", page, "-box", str(pdf)], info)
-            if info.stat().st_size > 64 * 1024:
+            return self._crop_pdf_file(
+                pdf,
+                work_root=root,
+                page_index=request.page_index,
+                bbox=request.bbox,
+                frame=request.frame,
+                from_normalized_bbox=request.from_normalized_bbox,
+            )
+
+    def crop_path(
+        self,
+        pdf_path: Path,
+        *,
+        page_index: int,
+        bbox: tuple[float, float, float, float],
+        frame: tuple[float, float],
+        from_normalized_bbox: bool = False,
+    ) -> PdfCropResult:
+        """直接对已落盘并完成校验的 PDF 路径执行单页裁切，避免在沙箱内额外复制整份 PDF 到堆内存与 /tmp。"""
+        validate_geometry(page_index, bbox, frame)
+        if not self.pdfinfo or not self.pdftoppm or not pdf_path.is_file():
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        if pdf_path.stat().st_size > 128 * 1024 * 1024:
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        with pdf_path.open("rb") as handle:
+            if not handle.read(5).startswith(b"%PDF-"):
                 raise TablePlaceholderError("table_placeholder_crop_failed")
-            text = info.read_text(errors="replace")
-            def values(name, count):
-                match = re.search(r"^(?:Page\s+\d+\s+)?" + name + r":\s*(.*)$", text, re.M)
-                if match is None:
-                    raise TablePlaceholderError("table_placeholder_geometry_invalid")
-                try:
-                    result = tuple(float(n) for n in match.group(1).split()[:count])
-                except ValueError:
-                    raise TablePlaceholderError("table_placeholder_geometry_invalid") from None
-                if len(result) != count or not all(math.isfinite(n) for n in result):
-                    raise TablePlaceholderError("table_placeholder_geometry_invalid")
-                return result
-            media, crop = values("MediaBox", 4), values("CropBox", 4)
-            rotation = re.search(r"^(?:Page\s+\d+\s+rot|Page rot):\s*(-?\d+)", text, re.M)
-            if rotation is None or int(rotation.group(1)) != 0 or media != crop or media[:2] != (0, 0):
+        if frame[0] * frame[1] * 4 > MAX_PIXELS:
+            raise TablePlaceholderError("table_placeholder_geometry_invalid")
+        with tempfile.TemporaryDirectory(prefix="table_crop_") as directory:
+            return self._crop_pdf_file(
+                pdf_path,
+                work_root=Path(directory),
+                page_index=page_index,
+                bbox=bbox,
+                frame=frame,
+                from_normalized_bbox=from_normalized_bbox,
+            )
+
+    def _crop_pdf_file(
+        self,
+        pdf: Path,
+        *,
+        work_root: Path,
+        page_index: int,
+        bbox: tuple[float, float, float, float],
+        frame: tuple[float, float],
+        from_normalized_bbox: bool,
+    ) -> PdfCropResult:
+        info = work_root / "info.txt"
+        page = str(page_index + 1)
+        self._run([self.pdfinfo, "-f", page, "-l", page, "-box", str(pdf)], info)
+        if info.stat().st_size > 64 * 1024:
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        text = info.read_text(errors="replace")
+        def values(name, count):
+            match = re.search(r"^(?:Page\s+\d+\s+)?" + name + r":\s*(.*)$", text, re.M)
+            if match is None:
                 raise TablePlaceholderError("table_placeholder_geometry_invalid")
-            x0, y0, x1, y1 = request.bbox
-            actual_frame = media[2:]
-            if request.frame != actual_frame:
-                actual_width, actual_height = actual_frame
-                if (not request.from_normalized_bbox
-                        or request.frame != (math.floor(actual_width), math.floor(actual_height))
-                        or actual_width * actual_height * 4 > MAX_PIXELS):
-                    raise TablePlaceholderError("table_placeholder_geometry_invalid")
-                # MinerU 给出逐轴截断的点框时，按同一归一化位置换算到实测点框。
-                width, height = request.frame
-                x0, x1 = x0 / width * actual_width, x1 / width * actual_width
-                y0, y1 = y0 / height * actual_height, y1 / height * actual_height
-                validate_geometry(request.page_index, (x0, y0, x1, y1), actual_frame)
-            left, top, right, bottom = math.floor(x0 * 2), math.floor(y0 * 2), math.ceil(x1 * 2), math.ceil(y1 * 2)
-            prefix = root / "crop"
-            self._run([self.pdftoppm, "-f", page, "-l", page, "-singlefile", "-r", "144",
-                       "-x", str(left), "-y", str(top), "-W", str(right-left), "-H", str(bottom-top),
-                       "-png", str(pdf), str(prefix)], root / "raster.log")
-            output = root / "crop.png"
-            if not output.exists() or output.stat().st_size > MAX_IMAGE_BYTES:
+            try:
+                result = tuple(float(n) for n in match.group(1).split()[:count])
+            except ValueError:
+                raise TablePlaceholderError("table_placeholder_geometry_invalid") from None
+            if len(result) != count or not all(math.isfinite(n) for n in result):
+                raise TablePlaceholderError("table_placeholder_geometry_invalid")
+            return result
+        media, crop = values("MediaBox", 4), values("CropBox", 4)
+        rotation = re.search(r"^(?:Page\s+\d+\s+rot|Page rot):\s*(-?\d+)", text, re.M)
+        if rotation is None or int(rotation.group(1)) != 0 or media != crop or media[:2] != (0, 0):
+            raise TablePlaceholderError("table_placeholder_geometry_invalid")
+        x0, y0, x1, y1 = bbox
+        actual_frame = media[2:]
+        if frame != actual_frame:
+            actual_width, actual_height = actual_frame
+            if (not from_normalized_bbox
+                    or frame != (math.floor(actual_width), math.floor(actual_height))
+                    or actual_width * actual_height * 4 > MAX_PIXELS):
+                raise TablePlaceholderError("table_placeholder_geometry_invalid")
+            # MinerU 给出逐轴截断的点框时，按同一归一化位置换算到实测点框。
+            width, height = frame
+            x0, x1 = x0 / width * actual_width, x1 / width * actual_width
+            y0, y1 = y0 / height * actual_height, y1 / height * actual_height
+            validate_geometry(page_index, (x0, y0, x1, y1), actual_frame)
+        left, top, right, bottom = math.floor(x0 * 2), math.floor(y0 * 2), math.ceil(x1 * 2), math.ceil(y1 * 2)
+        prefix = work_root / "crop"
+        self._run([self.pdftoppm, "-f", page, "-l", page, "-singlefile", "-r", "144",
+                   "-x", str(left), "-y", str(top), "-W", str(right-left), "-H", str(bottom-top),
+                   "-png", str(pdf), str(prefix)], work_root / "raster.log")
+        output = work_root / "crop.png"
+        if not output.exists() or output.stat().st_size > MAX_IMAGE_BYTES:
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        content = output.read_bytes()
+        validate_image(content)
+        with Image.open(io.BytesIO(content)) as image:
+            if image.size != (right-left, bottom-top) or image.format != "PNG":
                 raise TablePlaceholderError("table_placeholder_crop_failed")
-            content = output.read_bytes()
-            validate_image(content)
-            with Image.open(io.BytesIO(content)) as image:
-                if image.size != (right-left, bottom-top) or image.format != "PNG":
-                    raise TablePlaceholderError("table_placeholder_crop_failed")
-            return PdfCropResult(content, request.frame)
+        return PdfCropResult(content, frame)
 
     def _run(self, args, output):
         _run_poppler(args, output, timeout=self.timeout, max_memory_bytes=self.max_memory_bytes)
@@ -133,19 +182,34 @@ class PopplerPdfPageRasterizer:
             root = Path(directory)
             pdf = root / "source.pdf"
             pdf.write_bytes(source.content)
-            page = str(page_index + 1)
-            prefix = root / "page"
-            _run_poppler(
-                [self.pdftoppm, "-f", page, "-l", page, "-singlefile", "-r", str(self.DPI), "-png",
-                 str(pdf), str(prefix)],
-                root / "raster.log",
-                timeout=self.timeout,
-                max_memory_bytes=self.max_memory_bytes,
-            )
-            output = root / "page.png"
-            if not output.exists() or output.stat().st_size > MAX_IMAGE_BYTES:
+            return self._rasterize_pdf_file(pdf, work_root=root, page_index=page_index)
+
+    def rasterize_path(self, pdf_path: Path, page_index: int) -> bytes:
+        """直接对已落盘并完成校验的 PDF 路径执行整页栅格化，避免额外内存与 /tmp 副本。"""
+        if not self.pdftoppm or type(page_index) is not int or page_index < 0 or not pdf_path.is_file():
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        if pdf_path.stat().st_size > 128 * 1024 * 1024:
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        with pdf_path.open("rb") as handle:
+            if not handle.read(5).startswith(b"%PDF-"):
                 raise TablePlaceholderError("table_placeholder_crop_failed")
-            content = output.read_bytes()
+        with tempfile.TemporaryDirectory(prefix="page_raster_") as directory:
+            return self._rasterize_pdf_file(pdf_path, work_root=Path(directory), page_index=page_index)
+
+    def _rasterize_pdf_file(self, pdf: Path, *, work_root: Path, page_index: int) -> bytes:
+        page = str(page_index + 1)
+        prefix = work_root / "page"
+        _run_poppler(
+            [self.pdftoppm, "-f", page, "-l", page, "-singlefile", "-r", str(self.DPI), "-png",
+             str(pdf), str(prefix)],
+            work_root / "raster.log",
+            timeout=self.timeout,
+            max_memory_bytes=self.max_memory_bytes,
+        )
+        output = work_root / "page.png"
+        if not output.exists() or output.stat().st_size > MAX_IMAGE_BYTES:
+            raise TablePlaceholderError("table_placeholder_crop_failed")
+        content = output.read_bytes()
         validate_image(content)
         with Image.open(io.BytesIO(content)) as image:
             if image.format != "PNG" or image.width * image.height > MAX_PIXELS:

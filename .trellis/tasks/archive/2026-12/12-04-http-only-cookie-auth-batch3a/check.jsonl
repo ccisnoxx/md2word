@@ -1,0 +1,4 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python3 .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/runtime-configuration.md", "reason": "核验配置项与生产默认安全策略"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核验错误码与非 ASCII/CSRF 失败关闭边界"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核验 OpenAPI 快照、零新增依赖与仓库卫生边界"}

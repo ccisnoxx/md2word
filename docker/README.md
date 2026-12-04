@@ -19,7 +19,7 @@ verification_scope: >-
 
 两个 Dockerfile 均使用 `--isolated --no-index --find-links=/tmp/wheels --require-hashes --only-binary=:all:` 离线安装；缺少匹配 wheel 或 hash 不符时停止，不回退索引或 sdist。当前锁只覆盖 CPython 3.11.18 / Debian 13 trixie / linux/amd64，apt 系统包未锁快照；这不代表整镜像逐字节可复现或生产验收通过。wheelhouse 的来源、57 个运行制品及发布准备见 [P0 依赖锁与构建输入](../docs/deploy/p0-docker-deployment.md#依赖锁与构建输入)。
 
-API/Worker 共用 `MD2WORD_IMAGE`：开发默认 `md2word-dev:local`，生产必填版本化引用。先构建一次 API 镜像，再用 `--no-build` 启动两者；生产切换还需核对实际 image ID。下面是仓库 Compose 的入口，hostdzire 既有分层 override 方式见[部署记录](../docs/deploy/hostdzire-dmit-md2word.md#分层-override-上线当前生产方式)，不能直接套用仓库编排覆盖线上配置。
+API/Worker 共用 `MD2WORD_IMAGE`：开发默认 `md2word-dev:local`，生产必填版本化引用。生产编排同时包含复用同一 `MD2WORD_IMAGE` 的独立无密 `pdf-sandbox` 容器（零 `.env`、零持久卷、零宿主机端口、仅挂载 `internal: true` 的 `pdf-sandbox-internal` 隔离网）；在 `.env` 中设置 `PDF_SANDBOX_BACKEND=remote`、`PDF_SANDBOX_URL=http://pdf-sandbox:8090` 与 `PDF_SANDBOX_TOKEN` 后，可将全部 4 处 Poppler PDF 解析/裁切/栅格化与比对操作隔离至该沙箱执行，并支持一键切回 `local` 应急回退。先构建一次 API 镜像，再用 `--no-build` 启动全部服务；生产切换还需核对实际 image ID。下面是仓库 Compose 的入口，hostdzire 既有分层 override 方式见[部署记录](../docs/deploy/hostdzire-dmit-md2word.md#分层-override-上线当前生产方式)，不能直接套用仓库编排覆盖线上配置。
 
 API 工厂在提供 HTTP 服务前完成 schema 和 seed 初始化。两份 Compose 都通过 `service_healthy` 等待 API 的 `/api/v1/health/live` 探针成功，再启动 Worker。
 

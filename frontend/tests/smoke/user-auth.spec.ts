@@ -1,8 +1,8 @@
-// File: frontend/tests/smoke/user-auth.spec.ts
-// Purpose: Browser smoke coverage for internal user/auth UX hardening.
+// 文件：frontend/tests/smoke/user-auth.spec.ts
+// 用途：内部用户与 Cookie 会话交互的浏览器 Smoke 覆盖。
 import { expect, test, type Page, type Route } from "@playwright/test";
 
-const TOKEN_STORAGE_KEY = "md2word.frontend.access_token";
+const LEGACY_TOKEN_STORAGE_KEY = "md2word.frontend.access_token";
 
 type MockRole = "admin" | "operator";
 
@@ -70,15 +70,12 @@ async function setupAuthApi(page: Page, role: MockRole): Promise<{ patchPayloads
   const patchPayloads: unknown[] = [];
   const passwordPayloads: unknown[] = [];
 
-  await page.addInitScript(
-    ({ tokenKey }) => {
-      window.localStorage.setItem(tokenKey, "smoke-token");
-    },
-    { tokenKey: TOKEN_STORAGE_KEY },
-  );
-
   await page.route("**/api/v1/auth/me", async (route) => {
     await fulfillJson(route, mockUser(role));
+  });
+
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    await fulfillJson(route, { status: "ok" });
   });
 
   await page.route("**/api/v1/auth/change-password", async (route) => {
@@ -157,6 +154,7 @@ test("password change redirects to login with a visible success notice", async (
   });
   await expect(page).toHaveURL(/\/login\?auth=password_changed/);
   await expect(page.getByText("密码已修改，请使用新密码重新登录。")).toBeVisible();
+  expect(await page.evaluate((key) => window.localStorage.getItem(key), LEGACY_TOKEN_STORAGE_KEY)).toBeNull();
 });
 
 test("admin sees confirmation before disabling a managed user", async ({ page }) => {

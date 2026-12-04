@@ -126,11 +126,15 @@ class MinerUToDocumentIRService:
                  image_budget: ImageResourceBudget = DEFAULT_IMAGE_RESOURCE_BUDGET,
                  pdf_crop_provider: PdfTableCropProvider | None = None,
                  page_rasterizer: PdfPageRasterizer | None = None,
+                 pdf_value_column_observer: Callable[..., Any] | None = None,
+                 pdf_page_comparator: Callable[..., Any] | None = None,
                  degradation_policy: PageDegradationPolicy = PageDegradationPolicy()) -> None:
         self.policy = policy
         self.image_budget = image_budget
         self.pdf_crop_provider = pdf_crop_provider
         self.page_rasterizer = page_rasterizer
+        self.pdf_value_column_observer = pdf_value_column_observer
+        self.pdf_page_comparator = pdf_page_comparator
         self.degradation_policy = degradation_policy
 
     def convert_zip(
@@ -560,6 +564,8 @@ class MinerUToDocumentIRService:
                 observation_deadline=value_column_observation_deadline,
                 page_lineage=value_column_page_lineage,
                 frozen_page_equivalence=value_column_frozen_page_equivalence,
+                page_observer=self.pdf_value_column_observer,
+                page_comparator=self.pdf_page_comparator,
             )
         elif table_value_column_reviews:
             attach_table_value_column_reviews(document, table_value_column_reviews, table_sources.checksum, source_loader)

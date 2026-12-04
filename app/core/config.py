@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Annotated, Literal
-from pydantic import Field, StringConstraints, field_validator
+from urllib.parse import urlsplit
+from pydantic import Field, StringConstraints, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domains.templates.manifest import (
@@ -20,6 +22,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 NON_PRODUCTION_ENVS = {"dev", "local", "test"}
 _TableValueScopeId = Annotated[str, StringConstraints(pattern=r"^\S+$")]
+_COOKIE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_COOKIE_DOMAIN_PATTERN = re.compile(
+    r"^\.?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 
 
 class Settings(BaseSettings):
@@ -80,6 +86,14 @@ class Settings(BaseSettings):
     pdf_upload_max_pages: int = 200
     # Linux 环境下通过 prlimit 施加给 Poppler 子进程的虚拟地址空间上限（字节）；0 表示不限制 --as。
     poppler_linux_max_memory_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0, le=16 * 1024 * 1024 * 1024)
+    # 独立无密 PDF 转换沙箱开关：默认 local 保零破坏兼容，生产可切换 remote 将全部 Poppler 隔离至 pdf-sandbox 容器。
+    pdf_sandbox_backend: Literal["local", "remote"] = "local"
+    pdf_sandbox_url: str = ""
+    pdf_sandbox_token: str = ""
+    pdf_sandbox_connect_timeout_seconds: float = Field(default=3.0, ge=0.5, le=30.0)
+    pdf_sandbox_request_timeout_seconds: float = Field(default=60.0, ge=2.0, le=180.0)
+    pdf_sandbox_max_request_bytes: int = Field(default=134_217_728, ge=1_048_576, le=268_435_456)
+    pdf_sandbox_max_concurrency: int = Field(default=4, ge=1, le=32)
     p0_document_job_timeout_seconds: int = 1200
     # 同一人工代次内的技术失败重试次数上限（与人工新代配额解耦）。
     p0_document_job_max_retries: int = 2
@@ -181,6 +195,17 @@ class Settings(BaseSettings):
     # 默认 false 兼容未到期旧令牌；待一个令牌周期后可置 true 强制校验 iss/aud 声明存在。
     auth_jwt_require_iss_aud: bool = False
     auth_access_token_expire_minutes: int = 10080
+    # 浏览器端 HttpOnly Cookie 会话配置（零 DDL 无状态刷新；设为 false 可一键回退纯 Bearer）。
+    auth_cookie_enabled: bool = True
+    auth_access_cookie_name: str = "md2word_access_token"
+    auth_refresh_cookie_name: str = "md2word_refresh_token"
+    auth_csrf_cookie_name: str = "md2word_csrf_token"
+    auth_cookie_access_token_expire_minutes: int = Field(default=30, ge=5, le=1440)
+    auth_refresh_token_expire_minutes: int = Field(default=10080, ge=30, le=43200)
+    # None 表示自动跟随 production_like（生产自动启用 Secure，本地 HTTP 开发/测试为 False）。
+    auth_cookie_secure: bool | None = None
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_cookie_domain: str = ""
     auth_login_rate_limit_enabled: bool = True
     auth_login_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
     auth_login_rate_limit_max_attempts_per_ip: int = Field(default=30, ge=1, le=1000)
@@ -454,6 +479,102 @@ class Settings(BaseSettings):
                 f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0（关闭）或至少 {min_bytes} bytes（64 MiB）。"
             )
         return value
+
+    @property
+    def effective_auth_cookie_secure(self) -> bool:
+        """解析认证 Cookie 是否启用 Secure 属性：显式配置优先，默认在近生产部署强制启用。"""
+
+        if self.auth_cookie_secure is not None:
+            return self.auth_cookie_secure
+        return self.production_like
+
+    @field_validator("auth_cookie_secure", mode="before")
+    @classmethod
+    def _normalize_optional_cookie_secure(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("auth_access_cookie_name", "auth_refresh_cookie_name", "auth_csrf_cookie_name")
+    @classmethod
+    def _validate_auth_cookie_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _COOKIE_NAME_PATTERN.fullmatch(cleaned):
+            raise ValueError("认证 Cookie 名称必须为 1..64 位 ASCII 字母、数字或 ._- 字符。")
+        return cleaned
+
+    @field_validator("auth_cookie_domain")
+    @classmethod
+    def _validate_auth_cookie_domain(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if (
+            len(cleaned) > 253
+            or not cleaned.isascii()
+            or not _COOKIE_DOMAIN_PATTERN.fullmatch(cleaned)
+        ):
+            raise ValueError("AUTH_COOKIE_DOMAIN 必须为空（Host-Only）或合法 ASCII 域名（不含协议、端口、分号或空白）。")
+        return cleaned.lower()
+
+    @field_validator("pdf_sandbox_url")
+    @classmethod
+    def _validate_pdf_sandbox_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            return ""
+        if not cleaned.isascii() or any(ch.isspace() for ch in cleaned):
+            raise ValueError("PDF_SANDBOX_URL 必须为合法 ASCII HTTP(S) 基址，不能包含空白字符。")
+        parsed = urlsplit(cleaned)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("PDF_SANDBOX_URL 包含非法端口号。") from exc
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("PDF_SANDBOX_URL 必须使用 http:// 或 https:// 协议并包含有效主机名。")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("PDF_SANDBOX_URL 禁止内嵌认证凭据（userinfo），请使用 PDF_SANDBOX_TOKEN。")
+        if parsed.query or parsed.fragment:
+            raise ValueError("PDF_SANDBOX_URL 禁止包含 query 或 fragment。")
+        if "\\" in parsed.path or ".." in parsed.path.split("/"):
+            raise ValueError("PDF_SANDBOX_URL 路径非法。")
+        return cleaned
+
+    @field_validator("pdf_sandbox_token")
+    @classmethod
+    def _validate_pdf_sandbox_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if (
+            len(cleaned) < 16
+            or len(cleaned) > 256
+            or not cleaned.isascii()
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned)
+        ):
+            raise ValueError("PDF_SANDBOX_TOKEN 非空时必须为 16..256 位可见 ASCII 字符（不含空白或控制字符）。")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_pdf_sandbox_settings(self) -> "Settings":
+        if self.pdf_sandbox_backend == "remote" and not self.pdf_sandbox_url:
+            raise ValueError("PDF_SANDBOX_BACKEND=remote 时必须配置 PDF_SANDBOX_URL。")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_auth_cookie_settings(self) -> "Settings":
+        names = {
+            self.auth_access_cookie_name,
+            self.auth_refresh_cookie_name,
+            self.auth_csrf_cookie_name,
+        }
+        if len(names) != 3:
+            raise ValueError("AUTH_ACCESS_COOKIE_NAME、AUTH_REFRESH_COOKIE_NAME 与 AUTH_CSRF_COOKIE_NAME 必须互不相同。")
+        if self.auth_cookie_samesite == "none" and not self.effective_auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SAMESITE=none 时必须启用 Secure（AUTH_COOKIE_SECURE=true）。")
+        if self.auth_refresh_token_expire_minutes < self.auth_cookie_access_token_expire_minutes:
+            raise ValueError("AUTH_REFRESH_TOKEN_EXPIRE_MINUTES 不能小于 AUTH_COOKIE_ACCESS_TOKEN_EXPIRE_MINUTES。")
+        return self
 
     @field_validator("auth_jwt_issuer", "auth_jwt_audience")
     @classmethod

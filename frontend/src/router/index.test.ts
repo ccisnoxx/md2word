@@ -11,7 +11,14 @@ vi.mock("vue-router", async (importOriginal) => {
   return { ...actual, createWebHistory: actual.createMemoryHistory };
 });
 vi.mock("element-plus", () => ({ ElMessage: { error: vi.fn() } }));
-vi.mock("@/api/auth", () => ({ authApi: { login: vi.fn(), me: vi.fn() } }));
+vi.mock("@/api/auth", () => ({
+  authApi: {
+    login: vi.fn(),
+    me: vi.fn(),
+    refresh: vi.fn(),
+    logout: vi.fn(),
+  },
+}));
 vi.mock("@/api/client", () => ({ setUnauthorizedHandler: vi.fn() }));
 vi.mock("@/layouts/AppLayout.vue", () => ({ default: { name: "AppLayout", render: () => null } }));
 
@@ -37,13 +44,14 @@ function user(role = "operator", permissions = ["document_jobs:read"]): CurrentU
 }
 
 function signIn(role = "operator", permissions = ["document_jobs:read"]): void {
-  auth.token = "test_token";
   auth.user = user(role, permissions);
+  auth.bootstrapped = true;
 }
 
 let browser: EventTarget & { sessionStorage: Pick<Storage, "getItem" | "setItem">; location: { assign: ReturnType<typeof vi.fn> } };
+let cookieJar: { cookie: string };
 
-// 路由模块导入时注册 vite:preloadError 监听，需先提供最小浏览器对象。
+// 路由模块导入时注册 vite:preloadError 监听，需先提供最小浏览器对象（不提前覆盖 document，避免干扰 Vue runtime-dom 初始化）。
 function stubBrowser(): void {
   const storage = new Map<string, string>();
   browser = Object.assign(new EventTarget(), {
@@ -53,6 +61,7 @@ function stubBrowser(): void {
     },
     location: { assign: vi.fn() },
   });
+  cookieJar = { cookie: "" };
   vi.stubGlobal("window", browser);
 }
 
@@ -81,6 +90,7 @@ beforeEach(async () => {
   const { pinia } = await import("@/stores");
   const { useAuthStore } = await import("@/stores/auth");
   auth = useAuthStore(pinia);
+  vi.stubGlobal("document", cookieJar);
 });
 
 afterEach(() => {
@@ -93,14 +103,25 @@ describe("按需加载的页面路由", () => {
   it("注册路由和进入登录页时不提前加载业务或管理页面", async () => {
     expect(loadedPages).toEqual([]);
     await router.push("/login");
+    expect(authApi.me).not.toHaveBeenCalled();
     expect(loadedPages).toEqual(["LoginPage"]);
+  });
+
+  it("存在会话提示 Cookie 时直接访问登录页自动恢复会话并跳至默认入口", async () => {
+    cookieJar.cookie = "md2word_csrf_token=csrf_demo_token_123456";
+    vi.mocked(authApi.me).mockResolvedValue(user());
+    await router.push("/login");
+    expect(authApi.me).toHaveBeenCalledTimes(1);
+    expect(router.currentRoute.value.path).toBe("/cockpit");
+    expect(loadedPages).toEqual(["OperationsCockpitPage"]);
   });
 
   it("登录后按原 redirect 返回包含查询和锚点的深链接", async () => {
     const target = "/jobs/job_42?tab=events&filter=failed#details";
+    vi.mocked(authApi.me).mockRejectedValue({ code: "unauthorized", status: 401 });
     await router.push(target);
     expect(router.currentRoute.value.path).toBe("/login");
-    expect(router.currentRoute.value.query.redirect).toBe(target);
+    expect(router.currentRoute.value.query).toEqual({ redirect: target });
     expect(loadedPages).toEqual(["LoginPage"]);
     // LoginPage 在认证成功后将该原始 redirect 交给 router.push。
     const redirect = router.currentRoute.value.query.redirect as string;
@@ -119,7 +140,6 @@ describe("按需加载的页面路由", () => {
     ["/settings/templates/template_42?version=2", "settings-template-detail", "TemplateDetailPage", { templateId: "template_42" }],
     ["/settings/word-page-styles/style_42?version=3", "settings-word-page-style-detail", "WordPageStyleDetailPage", { templateId: "style_42" }],
   ] as const)("首次深链接 %s 保留参数、查询和 props", async (target, name, page, params) => {
-    auth.token = "restored_token";
     vi.mocked(authApi.me).mockResolvedValue(user("admin", ["document_jobs:read", "translation_qa:read", "settings:read"]));
     await router.push(target);
     await router.isReady();
@@ -171,11 +191,12 @@ describe("按需加载的页面路由", () => {
     expect(loadedPages).toEqual(["AiProviderConfigPage"]);
   });
 
-  it("恢复令牌失效时保留登录原因和原始深链接", async () => {
-    auth.token = "expired_token";
+  it("恢复会话过期时保留登录原因和原始深链接且不发登出请求", async () => {
     vi.mocked(authApi.me).mockRejectedValue({ code: "token_expired" });
     await router.push("/jobs/job_42?tab=events");
-    expect(auth.token).toBeNull();
+    expect(auth.isAuthenticated).toBe(false);
+    expect(auth.user).toBeNull();
+    expect(authApi.logout).not.toHaveBeenCalled();
     expect(router.currentRoute.value.path).toBe("/login");
     expect(router.currentRoute.value.query).toEqual({
       redirect: "/jobs/job_42?tab=events", auth: "token_expired",
@@ -183,8 +204,7 @@ describe("按需加载的页面路由", () => {
     expect(loadedPages).toEqual(["LoginPage"]);
   });
 
-  it("恢复令牌失效且 401 拦截器先触发时仍回跳原始深链接", async () => {
-    auth.token = "expired_token";
+  it("恢复会话失效且 401 拦截器先触发时仍回跳原始深链接", async () => {
     const handler = vi.mocked(setUnauthorizedHandler).mock.calls[0][0];
     // 真实 apiClient 会在 me() 拒绝前同步调用未授权处理器。
     vi.mocked(authApi.me).mockImplementation(async () => {
@@ -194,14 +214,16 @@ describe("按需加载的页面路由", () => {
     });
     await router.push("/jobs/job_42?tab=events").catch(() => {});
     await router.isReady().catch(() => {});
-    expect(auth.token).toBeNull();
+    expect(auth.isAuthenticated).toBe(false);
+    expect(auth.user).toBeNull();
+    expect(authApi.logout).not.toHaveBeenCalled();
     expect(router.currentRoute.value.path).toBe("/login");
     expect(router.currentRoute.value.query).toEqual({
       redirect: "/jobs/job_42?tab=events", auth: "token_expired",
     });
   });
 
-  it("运行中收到未授权响应时清理认证并保留回跳地址", async () => {
+  it("运行中收到未授权响应时清理本地会话并保留回跳地址", async () => {
     signIn();
     await router.push("/jobs/job_42?tab=events");
     const completed = new Promise<void>((resolve) => {
@@ -210,7 +232,9 @@ describe("按需加载的页面路由", () => {
     const handler = vi.mocked(setUnauthorizedHandler).mock.calls[0][0];
     handler?.({ code: "token_expired" } as Parameters<NonNullable<typeof handler>>[0]);
     await completed;
-    expect(auth.token).toBeNull();
+    expect(auth.isAuthenticated).toBe(false);
+    expect(auth.user).toBeNull();
+    expect(authApi.logout).not.toHaveBeenCalled();
     expect(router.currentRoute.value.path).toBe("/login");
     expect(router.currentRoute.value.query).toEqual({
       redirect: "/jobs/job_42?tab=events", auth: "token_expired",

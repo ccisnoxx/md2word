@@ -484,7 +484,7 @@ async function submit(): Promise<void> {
 
     createStep.value = "upload";
     statusText.value = "正在上传 PDF 内容。";
-    await uploadFileContent(authorization, selectedFile.value, auth.token);
+    await uploadFileContent(authorization, selectedFile.value);
 
     createStep.value = "create";
     statusText.value = "正在创建转换任务。";

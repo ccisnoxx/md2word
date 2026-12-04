@@ -1,8 +1,12 @@
-// frontend/src/utils/upload.ts: PDF file validation and authorized content upload helpers.
+// 文件：frontend/src/utils/upload.ts
+// 用途：PDF 上传前置校验及受控二进制上传（同源代理上传携带 Cookie+CSRF，外部 S3 预签名显式不带凭据）。
+import { notifyUnauthorized, triggerSingleFlightRefresh } from "@/api/client";
 import type { FileUploadResponse, FileUploadUrlResponse } from "@/api/types";
+import { getCsrfTokenFromCookie } from "@/utils/authStorage";
 import { normalizeApiErrorBody, type ApiClientError } from "@/utils/errors";
 
 const DEFAULT_MAX_UPLOAD_BYTES = 52_428_800;
+const API_PROXY_UPLOAD_PATH_RE = /^\/api\/v1\/files\/[^/]+\/content$/;
 
 export function getMaxUploadBytes(): number {
   const configured = Number(import.meta.env.VITE_MAX_UPLOAD_BYTES || DEFAULT_MAX_UPLOAD_BYTES);
@@ -22,36 +26,85 @@ export function validatePdfFile(file: File): string | null {
   return null;
 }
 
-export async function uploadFileContent(
+function buildUploadHeaders(
   authorization: FileUploadUrlResponse,
   file: File,
-  token: string | null,
-): Promise<FileUploadResponse> {
+  isProxyUpload: boolean,
+): Headers {
   const headers = new Headers(authorization.headers);
   if (!headers.has("Content-Type")) {
     headers.set("Content-Type", file.type || "application/pdf");
   }
-  if (token && shouldAttachBearerForApiUpload(authorization.upload_url) && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
+  if (isProxyUpload) {
+    const csrfToken = getCsrfTokenFromCookie();
+    if (csrfToken) {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
   }
+  return headers;
+}
 
-  const response = await fetch(authorization.upload_url, {
+export async function uploadFileContent(
+  authorization: FileUploadUrlResponse,
+  file: File,
+  _legacyToken?: string | null,
+): Promise<FileUploadResponse> {
+  const isProxyUpload = isApiProxyUploadUrl(authorization.upload_url);
+  const credentials: RequestCredentials = isProxyUpload ? "include" : "omit";
+
+  let response = await fetch(authorization.upload_url, {
     method: authorization.method,
-    headers,
+    headers: buildUploadHeaders(authorization, file, isProxyUpload),
+    credentials,
     body: file,
   });
+
+  // 同源代理上传若遇 401：有 CSRF 会话提示时触发单飞刷新并重试一次；无提示或重试仍 401 时通知全局未授权处理器。
+  if (response.status === 401 && isProxyUpload) {
+    if (Boolean(getCsrfTokenFromCookie())) {
+      await triggerSingleFlightRefresh();
+      response = await fetch(authorization.upload_url, {
+        method: authorization.method,
+        headers: buildUploadHeaders(authorization, file, true),
+        credentials: "include",
+        body: file,
+      });
+    }
+    if (response.status === 401) {
+      const apiError = await buildFetchApiError(response);
+      notifyUnauthorized(apiError);
+      throw apiError;
+    }
+  }
 
   if (!response.ok) {
     throw await buildFetchApiError(response);
   }
 
-  return await parseUploadSuccess(response, authorization);
+  return await parseUploadSuccess(response, authorization, isProxyUpload);
 }
 
-function shouldAttachBearerForApiUpload(uploadUrl: string): boolean {
+function allowedApiOrigins(baseOrigin: string): Set<string> {
+  const origins = new Set<string>([baseOrigin]);
+  const configuredBase = import.meta.env.VITE_API_BASE_URL;
+  if (typeof configuredBase === "string" && configuredBase.trim()) {
+    try {
+      origins.add(new URL(configuredBase, baseOrigin).origin);
+    } catch {
+      // 忽略非法构建期 API 地址，仅保留当前页面同源。
+    }
+  }
+  return origins;
+}
+
+export function isApiProxyUploadUrl(uploadUrl: string): boolean {
   try {
-    const parsed = new URL(uploadUrl, window.location.origin);
-    return parsed.pathname.startsWith("/api/v1/files/") && parsed.pathname.endsWith("/content");
+    const baseOrigin = typeof window !== "undefined" ? window.location.origin : "http://localhost";
+    const parsed = new URL(uploadUrl, baseOrigin);
+    if (!allowedApiOrigins(baseOrigin).has(parsed.origin)) {
+      return false;
+    }
+    return API_PROXY_UPLOAD_PATH_RE.test(parsed.pathname);
   } catch {
     return false;
   }
@@ -84,10 +137,11 @@ async function buildFetchApiError(response: Response): Promise<ApiClientError> {
 async function parseUploadSuccess(
   response: Response,
   authorization: FileUploadUrlResponse,
+  isProxyUpload: boolean,
 ): Promise<FileUploadResponse> {
   const text = await response.text();
   if (!text.trim()) {
-    if (shouldAttachBearerForApiUpload(authorization.upload_url)) {
+    if (isProxyUpload) {
       throw {
         status: response.status,
         code: "invalid_upload_response",
@@ -99,16 +153,24 @@ async function parseUploadSuccess(
   }
 
   try {
-    return JSON.parse(text) as FileUploadResponse;
-  } catch (caught) {
-    if (!shouldAttachBearerForApiUpload(authorization.upload_url)) {
+    const parsed = JSON.parse(text) as Partial<FileUploadResponse>;
+    if (parsed && parsed.file) {
+      return parsed as FileUploadResponse;
+    }
+  } catch {
+    if (!isProxyUpload) {
       return { file: authorization.file };
     }
+  }
+
+  if (isProxyUpload) {
     throw {
       status: response.status,
       code: "invalid_upload_response",
-      message: "文件上传接口返回了不可解析的响应。",
-      raw: caught,
+      message: "文件上传接口返回了非预期结果。",
+      raw: text,
     } satisfies ApiClientError;
   }
+
+  return { file: authorization.file };
 }
