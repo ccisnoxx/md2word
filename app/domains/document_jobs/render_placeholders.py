@@ -69,6 +69,19 @@ class RenderPlaceholderSource:
             raise TablePlaceholderError("table_placeholder_integrity_failed")
         return content
 
+    def _verify_current_file(self, job: DocumentJobRecord, file: DocumentFileRecord,
+                             error_code: str = "table_placeholder_integrity_failed") -> None:
+        """零缓冲流式核验文件体积与 SHA-256，读取两侧核对同代快照与生命周期；错误不带存储定位。"""
+        snapshot = file.model_copy(deep=True)
+        self.ensure_file_current(job, snapshot, error_code)
+        try:
+            measured = self.file_service.measure_file_content(snapshot)
+        except Exception:
+            raise TablePlaceholderError(error_code) from None
+        self.ensure_file_current(job, snapshot, error_code)
+        if measured.size_bytes != snapshot.size_bytes or measured.checksum_sha256 != snapshot.checksum_sha256:
+            raise TablePlaceholderError("table_placeholder_integrity_failed")
+
     def _get_source_file(self, job: DocumentJobRecord,
                          error_code: str = "table_placeholder_source_unavailable", *,
                          strict_identity: bool = False) -> DocumentFileRecord:
@@ -104,8 +117,10 @@ class RenderPlaceholderSource:
         content = self._read_current_file(job, file, "table_placeholder_source_unavailable")
         return PdfCropSource(file.id, file.checksum_sha256, content)
 
-    def _read_asset(self, job: DocumentJobRecord, document: DocumentIR, asset: DocumentIRAsset, binding):
-        """仅显式消费的占位图按当前 ID 读取；来源 attempt 可早于翻译 retry，不能硬套最新代。"""
+    def _validate_asset_descriptor(
+        self, job: DocumentJobRecord, document: DocumentIR, asset: DocumentIRAsset, binding,
+    ) -> DocumentFileRecord:
+        """核验显式消费占位图的元数据、归属、来源血缘与重试代；来源 attempt 可早于翻译 retry。"""
         file = self.file_repository.get_document_file(asset.file_id)
         try:
             provenance = TableReferenceProvenance.model_validate(document.metadata.mineru_validation_input)
@@ -128,10 +143,21 @@ class RenderPlaceholderSource:
                 or type(file.metadata.get("retry_count")) is not int
                 or any(file.metadata.get(key) != value for key, value in expected.items())):
             raise TablePlaceholderError("table_placeholder_integrity_failed")
+        return file
+
+    def _read_asset(self, job: DocumentJobRecord, document: DocumentIR, asset: DocumentIRAsset, binding):
+        """仅显式消费的占位图按当前 ID 读取，供 Word 渲染嵌入图片。"""
+        file = self._validate_asset_descriptor(job, document, asset, binding)
         return file, self._read_current_file(job, file)
 
+    def _verify_asset(self, job: DocumentJobRecord, document: DocumentIR, asset: DocumentIRAsset, binding) -> DocumentFileRecord:
+        """流式核验占位图当前描述与实物字节，不驻留整张图片内存。"""
+        file = self._validate_asset_descriptor(job, document, asset, binding)
+        self._verify_current_file(job, file)
+        return file
+
     def verify_dependencies(self, job: DocumentJobRecord, document: DocumentIR) -> None:
-        """未完成 receipt 复核原绑定依赖；只读取原件，不重渲染、重裁图或替换身份。"""
+        """未完成 receipt 复核原绑定依赖；零缓冲流式校验原件，不重渲染、重裁图或替换身份。"""
         bindings = decode_placeholders(document, require_bound=True)
         if not bindings:
             return
@@ -139,12 +165,12 @@ class RenderPlaceholderSource:
         snapshots = [source]
         crop_hashes = {item.source_pdf_sha256 for item in bindings if item.source_kind == "source_pdf_crop"}
         if crop_hashes:
-            self._read_current_file(job, source)
+            self._verify_current_file(job, source)
             if crop_hashes != {source.checksum_sha256}:
                 raise TablePlaceholderError("table_placeholder_integrity_failed")
         assets = {asset.id: asset for asset in document.assets}
         for binding in bindings:
-            file, _ = self._read_asset(job, document, assets[binding.asset_ref], binding)
+            file = self._verify_asset(job, document, assets[binding.asset_ref], binding)
             snapshots.append(file)
         # 后续图片慢读也可能使前面的源/图片失效；所有 I/O 完成后再次对账。
         for file in snapshots:

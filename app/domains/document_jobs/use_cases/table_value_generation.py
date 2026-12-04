@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from pydantic import ValidationError
 
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.models import DocumentJobRecord
 from app.domains.document_jobs.new_generation import NewGenerationConflict, TableValueColumnReplay
 from app.domains.document_jobs.repository import DocumentJobRepositoryProtocol
-from app.domains.document_jobs.table_value_column_sources import read_table_value_mineru_result, table_value_page_lineage
+from app.domains.document_jobs.table_value_column_sources import (
+    export_table_value_mineru_result_to_path,
+    table_value_page_lineage,
+)
 from app.domains.document_jobs.table_evidence import VerifiedTableEvidence, verify_report
 from app.domains.files.models import DocumentFileRecord
 from app.domains.files.repository import DocumentFileRepositoryProtocol
@@ -16,7 +23,7 @@ from app.domains.files.service import FileUploadService
 from app.services.document_ir.integrity import DocumentIntegrityError
 from app.services.document_ir.mineru_package import MinerUPackageError
 from app.services.document_ir.models import TableReferenceProvenance
-from app.services.document_ir.pdf_value_column_review_flow import verify_table_value_package_origin
+from app.services.document_ir.pdf_value_column_review_flow import verify_table_value_package_origin_path
 from app.services.document_ir.table_placeholder import PdfCropSource
 from app.services.document_ir.table_value_column_review import (
     TableValueColumnReview,
@@ -82,10 +89,19 @@ def _verified_reviews(
     return tuple(reviews[pointer] for pointer in sorted(reviews))
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedPdfSource:
+    """已流式校验完整性的源 PDF 身份与魔数描述（不持有整包字节）。"""
+
+    file_id: str
+    checksum_sha256: str
+    has_pdf_header: bool
+
+
 def prepare_table_value_column_replay(
     job: DocumentJobRecord,
     result: DocumentFileRecord | None,
-    source: PdfCropSource,
+    source: PdfCropSource | VerifiedPdfSource,
     submitted: tuple[TableValueColumnReview, ...],
     *,
     job_repository: DocumentJobRepositoryProtocol,
@@ -115,22 +131,32 @@ def prepare_table_value_column_replay(
         provenance = TableReferenceProvenance.model_validate(metadata.mineru_validation_input)
     except ValidationError:
         raise NewGenerationConflict("table_value_column_source_unverified") from None
+    has_pdf_header = (
+        source.has_pdf_header
+        if isinstance(source, VerifiedPdfSource)
+        else source.content.startswith(b"%PDF-")
+    )
     if (raw is None or report is None or provenance.mineru_raw_result_file_id != raw.id
             or provenance.mineru_raw_result_sha256 != raw.checksum_sha256 or provenance.retry_count > job.retry_count
             or (page_equivalence is not None and page_equivalence.lineage.parse_generation > provenance.retry_count)
             or report.package_sha256 != raw.checksum_sha256.removeprefix("sha256:")
-            or not source.content.startswith(b"%PDF-")):
+            or not has_pdf_header):
         raise NewGenerationConflict("table_value_column_source_unverified")
     try:
-        content, qualified = read_table_value_mineru_result(job, raw, job_repository=job_repository,
-            file_repository=file_repository, file_service=file_service)
-        lineage = (table_value_page_lineage(job, raw, frozen=page_equivalence.lineage)
-                   if qualified and page_equivalence is not None else None)
-        sandbox_client = getattr(file_service, "pdf_sandbox_client", None)
-        content_sha256 = verify_table_value_package_origin(
-            content, source, page_lineage=lineage, frozen_page_equivalence=page_equivalence,
-            page_comparator=sandbox_client.compare_pages if sandbox_client is not None else None,
-        ) if qualified else None
+        with TemporaryDirectory(prefix="table_value_replay_zip_") as directory:
+            zip_path = Path(directory) / "input.zip"
+            qualified = export_table_value_mineru_result_to_path(
+                job, raw, target_path=zip_path, job_repository=job_repository,
+                file_repository=file_repository, file_service=file_service,
+            )
+            lineage = (table_value_page_lineage(job, raw, frozen=page_equivalence.lineage)
+                       if qualified and page_equivalence is not None else None)
+            sandbox_client = getattr(file_service, "pdf_sandbox_client", None)
+            content_sha256 = verify_table_value_package_origin_path(
+                zip_path, source.checksum_sha256, raw_sha256=raw.checksum_sha256,
+                page_lineage=lineage, frozen_page_equivalence=page_equivalence,
+                page_comparator=sandbox_client.compare_pages if sandbox_client is not None else None,
+            ) if qualified else None
     except (DocumentIntegrityError, MinerUPackageError, FileNotFoundError):
         raise NewGenerationConflict("table_value_column_source_unverified") from None
     if content_sha256 is None or content_sha256 != report.content_list_sha256:

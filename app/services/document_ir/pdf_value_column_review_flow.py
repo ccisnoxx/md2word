@@ -17,7 +17,7 @@ from app.services.document_ir.layout_signals import (
     read_same_document_layout,
 )
 from app.services.document_ir.mineru_package import (
-    DEFAULT_POLICY, MinerUValidationPolicy, extract_zip, find_content_list, package_sha256,
+    DEFAULT_POLICY, MinerUPackageError, MinerUValidationPolicy, extract_zip, find_content_list, package_sha256,
 )
 from app.services.document_ir.models import DocumentIR, DocumentIRBlock, DocumentIRPage, TableFragment
 from app.services.document_ir.table_placeholder import PdfCropSource, TablePlaceholderError, checksum
@@ -51,7 +51,7 @@ def _package_origin(content_list_path: Path) -> Path | None:
 
 
 def _verified_package_source(
-    content_list_path: Path, source: PdfCropSource, source_hash: str,
+    content_list_path: Path, source: PdfCropSource | str, source_hash: str,
     same_document_layout: tuple[Any, str] | None,
     *,
     page_lineage: PdfValueColumnPageLineage | None,
@@ -63,11 +63,12 @@ def _verified_package_source(
     origin = _package_origin(content_list_path)
     if origin is None:
         return False
+    source_checksum = source.checksum_sha256 if isinstance(source, PdfCropSource) else source
     returned_sha256 = "sha256:" + package_sha256(origin)
-    if returned_sha256.removeprefix("sha256:") == source.checksum_sha256.removeprefix("sha256:"):
+    if returned_sha256.removeprefix("sha256:") == source_checksum.removeprefix("sha256:"):
         return frozen_page_equivalence is None
     if (page_lineage is None or same_document_layout is None
-            or page_lineage.source_pdf_sha256 != source.checksum_sha256):
+            or page_lineage.source_pdf_sha256 != source_checksum):
         return False
     layout, layout_sha256 = same_document_layout
     layout_pages = _layout_pages(layout)
@@ -83,7 +84,7 @@ def _verified_package_source(
         return frozen_page_equivalence if all(
             getattr(frozen_page_equivalence, key) == value for key, value in binding.items()
         ) else False
-    if source_path is None or deadline is None:
+    if source_path is None or deadline is None or not isinstance(source, PdfCropSource):
         return False
 
     source_path.write_bytes(source.content)
@@ -102,22 +103,33 @@ def _verified_package_source(
     )
 
 
-def verify_table_value_package_origin(
-    content: bytes, source: PdfCropSource, *, policy: MinerUValidationPolicy = DEFAULT_POLICY,
+def verify_table_value_package_origin_path(
+    zip_path: Path, source: PdfCropSource | str, *,
+    raw_sha256: str | None = None,
+    policy: MinerUValidationPolicy = DEFAULT_POLICY,
     page_lineage: PdfValueColumnPageLineage | None = None,
     frozen_page_equivalence: PdfValueColumnPageEquivalence | None = None,
     page_comparator: Callable[..., Any] | None = None,
 ) -> str | None:
-    """接纳人工重放时，按正式选包规则核对已核验的源 PDF 与选中的 v2 字节。"""
-    if frozen_page_equivalence is not None and (
-        page_lineage is None or checksum(content) != page_lineage.raw_sha256
-    ):
-        return None
+    """接纳人工重放时，直接从已落盘 ZIP 按正式选包规则核对源 PDF 摘要与选中的 v2 字节。
+
+    raw_sha256 仅允许传入调用方刚针对同一独占落盘 zip_path 实算核验过的 "sha256:..." 摘要；
+    否则必须保持 None，由本函数流式计算 package_sha256(zip_path)。
+    """
+    if frozen_page_equivalence is not None:
+        if page_lineage is None:
+            return None
+        if raw_sha256 is not None:
+            actual_raw_sha256 = raw_sha256
+        else:
+            try:
+                actual_raw_sha256 = "sha256:" + package_sha256(zip_path)
+            except OSError:
+                raise MinerUPackageError("mineru_package_invalid", "unreadable_archive") from None
+        if actual_raw_sha256 != page_lineage.raw_sha256:
+            return None
     with TemporaryDirectory(prefix="table_value_review_source_") as directory:
-        root = Path(directory)
-        zip_path = root / "input.zip"
-        zip_path.write_bytes(content)
-        package_root = root / "package"
+        package_root = Path(directory) / "package"
         package_root.mkdir()
         extract_zip(zip_path, package_root, policy=policy)
         content_list_path = find_content_list(package_root)
@@ -130,6 +142,28 @@ def verify_table_value_package_origin(
             page_comparator=page_comparator,
         )
         return source_hash if paired else None
+
+
+def verify_table_value_package_origin(
+    content: bytes, source: PdfCropSource, *, policy: MinerUValidationPolicy = DEFAULT_POLICY,
+    page_lineage: PdfValueColumnPageLineage | None = None,
+    frozen_page_equivalence: PdfValueColumnPageEquivalence | None = None,
+    page_comparator: Callable[..., Any] | None = None,
+) -> str | None:
+    """接纳人工重放时，按正式选包规则核对已核验的源 PDF 与选中的 v2 字节。"""
+    raw_sha256: str | None = None
+    if frozen_page_equivalence is not None:
+        raw_sha256 = checksum(content)
+        if page_lineage is None or raw_sha256 != page_lineage.raw_sha256:
+            return None
+    with TemporaryDirectory(prefix="table_value_review_zip_") as directory:
+        zip_path = Path(directory) / "input.zip"
+        zip_path.write_bytes(content)
+        return verify_table_value_package_origin_path(
+            zip_path, source, raw_sha256=raw_sha256, policy=policy,
+            page_lineage=page_lineage, frozen_page_equivalence=frozen_page_equivalence,
+            page_comparator=page_comparator,
+        )
 
 
 def _layout_pages(payload: Any) -> list[dict[str, Any]]:

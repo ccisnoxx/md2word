@@ -2,7 +2,6 @@ from __future__ import annotations
 
 # app/domains/document_jobs/use_cases/publication.py: 用例：文档发布、发布记录与发布文件下载、新代请求。
 
-import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -60,7 +59,10 @@ from app.domains.document_jobs.use_cases.download_tokens import (
 )
 from app.domains.document_jobs.use_cases.events import DocumentJobEventWriter
 from app.domains.document_jobs.use_cases.read_model import DocumentJobReadModel
-from app.domains.document_jobs.use_cases.table_value_generation import prepare_table_value_column_replay
+from app.domains.document_jobs.use_cases.table_value_generation import (
+    VerifiedPdfSource,
+    prepare_table_value_column_replay,
+)
 from app.domains.files.models import DocumentFileRecord
 from app.domains.files.repository import DocumentFileRepositoryProtocol
 from app.domains.files.result_registration import file_lifecycle_unavailable, review_source_descriptor
@@ -70,7 +72,6 @@ from app.domains.jobs.resource_snapshots import JobResourceSnapshotError
 from app.domains.resources.models import utc_now
 from app.domains.translation.modes import translation_mode_for_document_job_mode
 from app.services.auth.models import AuthenticatedUser
-from app.services.document_ir.table_placeholder import PdfCropSource
 from app.services.document_ir.table_value_column_review import TableValueColumnReview
 
 
@@ -185,15 +186,14 @@ class DocumentJobPublication:
             result_file = self.access.review_api_file(job, conflict_reason="new_generation_source_changed")
             if observed_review_source(job, result_file) != expected_source:
                 raise NewGenerationConflict("new_generation_source_changed")
-            source, source_content = self._verify_new_generation_source(job)
+            source, has_pdf_header = self._verify_new_generation_source(job)
             replay = None
             replay_files = ()
             if table_value_column_reviews is not None:
                 replay, replay_files = prepare_table_value_column_replay(job, result_file,
-                    PdfCropSource(source.id, source.checksum_sha256, source_content), table_value_column_reviews,
+                    VerifiedPdfSource(source.id, source.checksum_sha256, has_pdf_header), table_value_column_reviews,
                     job_repository=self.job_repository, file_repository=self.file_repository,
                     file_service=self.file_upload_service)
-            del source_content
             self._verify_new_generation_resources(job)
             acceptance, current, replayed = self.job_repository.accept_document_job_new_generation(job.id,
                 submission=NewGenerationSubmission(request_id=key, actor_id=user.id, note=note,
@@ -282,13 +282,13 @@ class DocumentJobPublication:
             "current_generation": current.retry_count, "current_job": {field: getattr(current, field) for field in (
                 "id", "status", "stage", "progress", "retry_count", "result_file_id", "quality_status", "review_status", "delivery_status")}}
 
-    def _verify_new_generation_source(self, job: DocumentJobRecord) -> tuple[DocumentFileRecord, bytes]:
-        """锁外完整读取原 PDF；仓储随后在接受锁内复核冻结 descriptor。"""
+    def _verify_new_generation_source(self, job: DocumentJobRecord) -> tuple[DocumentFileRecord, bool]:
+        """锁外流式校验原 PDF 完整性与魔数头；仓储随后在接受锁内复核冻结 descriptor。"""
         source = self.read_model.new_generation_source_file(job)
         if self.file_upload_service is None:
             raise ApplicationError("service_unavailable", "源文件存储暂不可用。", reason_code="new_generation_storage_unavailable")
         try:
-            content = self.file_upload_service.read_file_content(source)
+            measured = self.file_upload_service.measure_file_content(source, prefix_length=5)
         except FileNotFoundError:
             raise ApplicationError("not_found", "源 PDF 实物不存在。", reason_code="new_generation_source_unavailable") from None
         except ClientError as error:
@@ -301,9 +301,9 @@ class DocumentJobPublication:
             raise NewGenerationConflict("new_generation_source_unavailable") from None
         except ValueError:
             raise NewGenerationConflict("new_generation_source_unavailable") from None
-        if len(content) != source.size_bytes or "sha256:" + hashlib.sha256(content).hexdigest() != source.checksum_sha256:
+        if measured.size_bytes != source.size_bytes or measured.checksum_sha256 != source.checksum_sha256:
             raise NewGenerationConflict("new_generation_source_changed")
-        return source.model_copy(deep=True), content
+        return source.model_copy(deep=True), measured.prefix.startswith(b"%PDF-")
 
     def _verify_new_generation_resources(self, job: DocumentJobRecord) -> None:
         """只物化原绑定版本；缺快照、实物或翻译绑定时拒绝，不读取当前默认值。"""
@@ -391,10 +391,10 @@ class DocumentJobPublication:
                 raise ApplicationError("conflict", "发布结果当前不可读取。", reason_code="publication_result_unavailable")
             try:
                 self.file_upload_service.ensure_publication_physical_exclusive((file,))
-                content = self.file_upload_service.read_file_content(file)
+                measured = self.file_upload_service.measure_file_content(file)
             except (PublicationConflict, ValueError):
                 raise ApplicationError("conflict", "发布结果物理身份不安全。", reason_code="publication_download_source_changed") from None
-            if len(content) != file.size_bytes or "sha256:" + hashlib.sha256(content).hexdigest() != record.result_sha256:
+            if measured.size_bytes != file.size_bytes or measured.checksum_sha256 != record.result_sha256:
                 raise ApplicationError("conflict", "发布结果完整性核验失败。", reason_code="publication_result_integrity_failed")
             self.check_publication_download_current(job, record, file)
             return record, file
