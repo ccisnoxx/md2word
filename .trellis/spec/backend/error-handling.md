@@ -42,8 +42,8 @@ The current error response contains:
 
 `app/core/errors.py` 定义两层错误：
 
-- `ApplicationError(code, message, *, reason_code=None)`：应用层业务错误，只携带语义错误码（`ApplicationErrorCode` 子集）、对外消息和可选原因码，**不选择 HTTP 状态**。`APPLICATION_ERROR_HTTP_STATUS` 与 `http_status_for(error)` 是“错误码 → HTTP 状态”的唯一 owner（400 invalid_request、401 unauthorized、403 forbidden/role_forbidden、404 not_found、409 conflict、422 validation_error、503 service_unavailable）；未登记的类别（`category`，缺省为 `code`）在构造时直接 `ValueError`。映射另含 `file_too_large → 413`。
-- `ApiError(status_code, code, message, *, reason_code=None)`：继承 `ApplicationError`，显式携带 HTTP 状态，**只供 HTTP 层使用**（`app/api/`、各领域 router、`http_responses`、`quality_review_http`）；构造签名不变。
+- `ApplicationError(code, message, *, reason_code=None)`：应用层业务错误，只携带语义错误码（`ApplicationErrorCode` 子集）、对外消息和可选原因码，**不选择 HTTP 状态**。`APPLICATION_ERROR_HTTP_STATUS` 与 `http_status_for(error)` 是“错误码 → HTTP 状态”的唯一 owner（400 invalid_request、401 unauthorized、403 forbidden/role_forbidden、404 not_found、409 conflict、422 validation_error、429 rate_limited、503 service_unavailable）；未登记的类别（`category`，缺省为 `code`）在构造时直接 `ValueError`。映射另含 `file_too_large → 413`。
+- `ApiError(status_code, code, message, *, reason_code=None, headers=None)`：继承 `ApplicationError`，显式携带 HTTP 状态与可选响应头（如登录限流的 `Retry-After`），**只供 HTTP 层使用**（`app/api/`、各领域 router、`http_responses`、`quality_review_http`）；构造签名保持兼容。
 
 `register_api_error_handlers` 把处理器注册在 `ApplicationError` 上（`ApiError` 经 MRO 命中同一处理器），状态码统一经 `http_status_for` 决定。捕获业务错误一律 `except ApplicationError`；需要状态码的地方（批量条目的 `status_code` 合同字段等）调用 `http_status_for`，不读取 `.status_code`。
 
@@ -78,23 +78,24 @@ When introducing a new stable API error code, add it to the `ApiErrorCode` liter
 
 `JobResourceSnapshotError` 仍由正式任务资源绑定使用，只携带语义 `category` 与具体 `code`，HTTP 状态由中央类别映射决定。正式用例转为 `ApplicationError` 并保留具体 code；未经转换直接到 API 时才以 `resource_snapshot_error` 输出。不能随旧 Jobs 实现删除。
 
-## MinerU 结果下载边界
+## MinerU 出站上传与结果下载边界
 
 ### 1. 范围与触发
 
-修改结果 ZIP 下载、callback URL guard 或正式客户端工厂时应用此合同。供应商 API 返回值、已入队消息和持久化结果 URL 均须在实际下载边界检查；入队时已验证不能代替发送前校验。
+修改 MinerU 预签名源文件上传、结果 ZIP 下载、callback URL guard 或正式客户端工厂时应用此合同。供应商 API 返回值、已入队消息和持久化 URL 均须在实际发送边界检查；入队时已验证不能代替发送前校验。
 
 ### 2. 签名与 owner
 
-- 唯一策略：`app/clients/mineru_result_url.py::validate_mineru_result_url(full_zip_url: str, allowed_hosts: Sequence[str]) -> None`，非法时抛安全 `ValueError`。
-- `MinerUClient(*, api_token, result_host_allowlist, model_version="vlm", user_token="")`：结果名单为必传参数，由正式 `DocumentJobExecutionService` 持有的 `MinerUExecution` 默认客户端工厂（`build_mineru_client`）从 `Settings.allowed_mineru_result_hosts` 注入。
-- `download_result_zip(result_url: str, output_path: Path) -> Path`：先检查初始 URL，再由下载专用 Session 在公开 `send` 边界检查每个实际请求。
+- 唯一策略：`app/clients/mineru_result_url.py::validate_mineru_result_url(full_zip_url, allowed_hosts, *, ip_resolver=None)` 与 `validate_mineru_upload_url(upload_url, allowed_hosts, *, allowed_ports=frozenset({443}), ip_resolver=None)`，策略违规抛安全 `ValueError`（含严格域名字符校验，拒绝反斜杠、通配符与 IP 字面量）；`resolve_host_ips()` 在 DNS 解析瞬断时抛独立 `MinerUDnsResolutionError`，与“不符合安全策略”清晰区分；直连模式拒绝解析到回环、RFC1918 私网、链路本地/云元数据、多播、保留及 IPv4-mapped 私网地址。
+- `MinerUClient(*, api_token, result_host_allowlist, upload_host_allowlist=None, upload_trust_env=False, host_ip_resolver=None, model_version="vlm", user_token="", max_result_bytes=...)`：结果与上传白名单均由正式 `MinerUExecution.build_mineru_client()` 从 `Settings.allowed_mineru_result_hosts` / `Settings.allowed_mineru_upload_hosts` 与 `mineru_upload_trust_env` 注入；`Retry.allowed_methods` 仅允许 `{"GET"}`，禁止 `POST /file-urls/batch` 在 5xx 时静默自动重试。
+- `upload_files_batch(...)`：前置静态检查全部 `file_urls`，再由独立 `_MinerUUploadSession`（默认 `trust_env=False`、不复制 API `Authorization`/`token`/`Content-Type`/Cookie、固定 `allow_redirects=False`）逐文件 PUT，直连模式下发送前校验解析 IP 非私网；任何 3xx 或校验失败均抛脱敏 `MinerUError`。
+- `download_result_zip(result_url: str, output_path: Path) -> Path`：先检查初始 URL，再由下载专用 Session（`_MinerUResultSession`）在公开 `send` 边界检查每个实际请求（直连时同时校验解析 IP 非私网；经正向代理发出时跳过本地 DNS 校验）。
 
 ### 3. 合同
 
-仅允许 HTTPS，host 精确或点分隔子域命中非空名单，拒绝 URL userinfo 和无效端口；合法端口、签名 query 保持。复用 Requests 的重定向和跳转上限，不在下载后才检查最终 response，不因越界自动放宽名单或回退旧下载器。
+结果下载仅允许 HTTPS，host 精确或点分隔子域命中非空名单，拒绝 IP 字面量、URL userinfo 和无效端口；合法端口（如 `8443`）、签名 query 保持。复用 Requests 的重定向和跳转上限，不在下载后才检查最终 response，不因越界自动放宽名单或回退旧下载器。
 
-下载 Session 不复制 API Session 的 Authorization、token、auth 或 cookie；保持标准 TLS 验证与代理/CA 环境设置。标准 trust_env/netrc 行为不变，不能把 API 凭据隔离解释为禁用所有环境凭据。
+上传仅允许 HTTPS + 443 端口 + 独立上传白名单，拒绝任何 3xx 重定向与 IP 字面量；默认 `trust_env=False`（仅在显式开启 `MINERU_UPLOAD_TRUST_ENV=true` 时读取环境代理）。下载 Session 不复制 API Session 的 Authorization、token、auth 或 cookie；保持标准 TLS 验证与代理/CA 环境设置。标准 `trust_env`/netrc 行为不变，不能把 API 凭据隔离解释为禁用所有环境凭据。
 
 最终 200 后才创建/打开输出；非法初始 URL、越界跳转和非 200 不得截断已有文件。流读取开始后的失败沿用既有临时目录/Artifact 生命周期，不能登记部分 ZIP。Session 和已持有响应须释放；不新增无限重试。
 
