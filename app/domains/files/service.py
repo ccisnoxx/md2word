@@ -28,7 +28,7 @@ from app.domains.files.s3_deletion import (
     S3DeleteReceipt,
     S3ObjectDeleter,
 )
-from app.domains.files.validation import validate_pdf_metadata, validate_pdf_upload
+from app.domains.files.validation import validate_pdf_metadata, validate_pdf_upload, validate_pdf_upload_path
 from app.domains.resources.models import utc_now
 
 RETENTION_DELETE_BATCH_LIMIT = 50
@@ -249,36 +249,76 @@ class FileUploadService:
             raise ApplicationError("forbidden", "表格证据不能通过通用文件元数据入口访问。")
         return record
 
-    def upload_authorized_content(
+    def ensure_upload_target_ready(
         self,
         *,
         file_id: str,
         user: AuthenticatedUser,
-        content: bytes,
-        content_type: str | None,
     ) -> DocumentFileRecord:
-        """通过后端代理上传已授权文件内容，并回填 checksum / page_count。"""
+        """在落盘流式临时文件前先核对文件存在性、归属与 pending_upload 状态，防止无效请求消耗磁盘。"""
 
         record = self.get_document_file(file_id, user=user)
         if is_result_candidate(record) or is_preview_candidate(record):
             raise ApplicationError("conflict", "内部结果候选不允许代理上传。")
         if record.status != "pending_upload":
             raise ApplicationError("conflict", "文件当前状态不允许重复上传。")
-        validation = validate_pdf_upload(
-            filename=record.original_filename,
-            content_type=content_type or record.mime_type,
-            content=content,
-            max_bytes=self.settings.jobs_upload_max_bytes,
-            max_pages=self.settings.pdf_upload_max_pages,
-        )
-        if validation.size_bytes != record.size_bytes:
-            raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")
+        return record
 
-        checksum_sha256 = f"sha256:{hashlib.sha256(content).hexdigest()}"
-        if record.checksum_sha256 and record.checksum_sha256 != checksum_sha256:
-            raise ApplicationError("conflict", "上传内容 checksum 与授权元数据不一致。")
+    def upload_authorized_content(
+        self,
+        *,
+        file_id: str,
+        user: AuthenticatedUser,
+        content: bytes | None = None,
+        source_path: Path | None = None,
+        content_type: str | None,
+        precomputed_size_bytes: int | None = None,
+        precomputed_sha256: str | None = None,
+    ) -> DocumentFileRecord:
+        """通过后端代理上传已授权文件内容，并回填 checksum / page_count；优先复用 source_path 流式写入。"""
 
-        etag = self._write_object(record, content)
+        if (content is None) == (source_path is None):
+            raise ValueError("content 与 source_path 必须且只能提供一个。")
+
+        record = self.ensure_upload_target_ready(file_id=file_id, user=user)
+
+        if source_path is not None:
+            validation = validate_pdf_upload_path(
+                filename=record.original_filename,
+                content_type=content_type or record.mime_type,
+                source_path=source_path,
+                max_bytes=self.settings.jobs_upload_max_bytes,
+                max_pages=self.settings.pdf_upload_max_pages,
+                size_bytes=precomputed_size_bytes,
+                max_memory_bytes=self.settings.poppler_linux_max_memory_bytes,
+            )
+            if validation.size_bytes != record.size_bytes:
+                raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")
+            if precomputed_sha256 is not None:
+                checksum_sha256 = precomputed_sha256
+            else:
+                _measured_size, checksum_sha256 = _hash_and_size_file(source_path)
+            if record.checksum_sha256 and record.checksum_sha256 != checksum_sha256:
+                raise ApplicationError("conflict", "上传内容 checksum 与授权元数据不一致。")
+            etag = self._write_object_from_path(record, source_path, checksum=checksum_sha256)
+        else:
+            assert content is not None
+            validation = validate_pdf_upload(
+                filename=record.original_filename,
+                content_type=content_type or record.mime_type,
+                content=content,
+                max_bytes=self.settings.jobs_upload_max_bytes,
+                max_pages=self.settings.pdf_upload_max_pages,
+                max_memory_bytes=self.settings.poppler_linux_max_memory_bytes,
+            )
+            if validation.size_bytes != record.size_bytes:
+                raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")
+
+            checksum_sha256 = f"sha256:{hashlib.sha256(content).hexdigest()}"
+            if record.checksum_sha256 and record.checksum_sha256 != checksum_sha256:
+                raise ApplicationError("conflict", "上传内容 checksum 与授权元数据不一致。")
+
+            etag = self._write_object(record, content)
         metadata = dict(record.metadata)
         metadata.update(
             {

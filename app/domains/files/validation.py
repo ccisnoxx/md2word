@@ -57,6 +57,39 @@ def validate_pdf_upload(
     return PdfValidationResult(size_bytes=len(content), page_count=page_count)
 
 
+def validate_pdf_upload_path(
+    *,
+    filename: str,
+    content_type: str | None,
+    source_path: Path,
+    max_bytes: int,
+    max_pages: int,
+    size_bytes: int | None = None,
+    max_memory_bytes: int | None = None,
+) -> PdfValidationResult:
+    """直接基于已落盘文件路径校验 PDF 扩展名、MIME、魔数、大小与真实页数上限，避免整包驻留内存。"""
+
+    resolved_size = source_path.stat().st_size if size_bytes is None else size_bytes
+    validate_pdf_metadata(
+        filename=filename,
+        content_type=content_type,
+        size_bytes=resolved_size,
+        max_bytes=max_bytes,
+    )
+    with source_path.open("rb") as handle:
+        header = handle.read(5)
+    if not header.startswith(b"%PDF-"):
+        raise ApplicationError("invalid_request", "上传文件不是合法 PDF。")
+
+    page_count = read_pdf_page_count_from_path(source_path, max_memory_bytes=max_memory_bytes)
+    if page_count > max_pages:
+        raise ApplicationError(
+            "invalid_request",
+            f"PDF 页数超过限制 {max_pages} 页。",
+        )
+    return PdfValidationResult(size_bytes=resolved_size, page_count=page_count)
+
+
 def validate_pdf_metadata(
     *,
     filename: str,

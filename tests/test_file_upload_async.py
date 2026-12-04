@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from pathlib import Path
+import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
@@ -38,8 +41,11 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
             status="uploaded",
             created_by=self.user.id,
         )
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.spool_root = Path(self.temp_dir.name) / "tmp"
         self.runtime = SimpleNamespace(
-            settings=SimpleNamespace(jobs_upload_max_bytes=8),
+            settings=SimpleNamespace(jobs_upload_max_bytes=8, tmp_dir=self.spool_root),
             file_upload_service=SimpleNamespace(upload_authorized_content=Mock(return_value=self.record)),
             audit_service=SimpleNamespace(record=Mock()),
         )
@@ -83,8 +89,11 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
             phases.append(phase)
             worker_threads.append(threading.get_ident())
 
+        received_payloads: list[bytes] = []
+
         def upload(**kwargs):
             observe_loop_progress("upload")
+            received_payloads.append(kwargs["source_path"].read_bytes())
             return self.record
 
         def audit(**kwargs):
@@ -109,12 +118,17 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
             response.file.model_dump(),
             self.record.model_dump(exclude={"deletion_claim", "review_source_revision"}),
         )
-        self.runtime.file_upload_service.upload_authorized_content.assert_called_once_with(
-            file_id=self.record.id,
-            user=self.user,
-            content=b"%PDFdata",
-            content_type="application/pdf",
+        self.assertEqual(received_payloads, [b"%PDFdata"])
+        call_kwargs = self.runtime.file_upload_service.upload_authorized_content.call_args.kwargs
+        self.assertEqual(call_kwargs["file_id"], self.record.id)
+        self.assertIs(call_kwargs["user"], self.user)
+        self.assertEqual(call_kwargs["content_type"], "application/pdf")
+        self.assertEqual(call_kwargs["precomputed_size_bytes"], 8)
+        self.assertEqual(
+            call_kwargs["precomputed_sha256"],
+            f"sha256:{hashlib.sha256(b'%PDFdata').hexdigest()}",
         )
+        self.assertFalse(call_kwargs["source_path"].exists(), "上传完成后必须清理 spool 临时文件。")
         self.runtime.audit_service.record.assert_called_once_with(
             actor=ActorContext(actor_id=self.user.id, actor_role=self.user.role, source="jwt"),
             action="file.upload_content",
@@ -146,7 +160,7 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
                 process_lock.release()
 
         def upload(**kwargs):
-            name = kwargs["content"].decode("ascii")
+            name = kwargs["source_path"].read_bytes().decode("ascii")
             phases.append(f"upload_{name}")
             if name == "first":
                 loop.call_soon_threadsafe(first_upload_started.set)
@@ -267,6 +281,7 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "file_too_large")
         self.runtime.file_upload_service.upload_authorized_content.assert_not_called()
         self.runtime.audit_service.record.assert_not_called()
+        self.assertEqual(list((self.spool_root / "upload_spools").glob("upload_spool_*")), [])
 
 
 if __name__ == "__main__":
