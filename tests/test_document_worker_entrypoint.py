@@ -59,6 +59,31 @@ class DocumentWorkerEntrypointTests(TestCase):
                 self.assertLogs("scripts.dev.run_document_worker", level="WARNING"):
             check_poppler_tools(Settings(_env_file=None, app_env="dev"))
 
+    def test_remote_pdf_sandbox_worker_startup_check(self):
+        remote_prod = Settings(
+            _env_file=None,
+            app_env="production",
+            pdf_sandbox_backend="remote",
+            pdf_sandbox_url="http://pdf-sandbox:8090",
+            pdf_sandbox_token="WorkerSandboxToken123456",
+        )
+        remote_dev = remote_prod.model_copy(update={"app_env": "dev"})
+
+        # 远端沙箱就绪时，即使本机缺少 Poppler 也正常放行。
+        with patch("scripts.dev.run_document_worker.poppler_tools_available", return_value=False), \
+                patch("app.infrastructure.pdf_sandbox_client.RemotePdfSandboxClient.check_ready", return_value=(True, None)):
+            check_poppler_tools(remote_prod, retry_attempts=1, retry_interval_seconds=0)
+
+        # 远端沙箱不可达或鉴权失败时，生产直接抛错阻断，开发环境只告警。
+        with patch(
+            "app.infrastructure.pdf_sandbox_client.RemotePdfSandboxClient.check_ready",
+            return_value=(False, "pdf_sandbox_auth_failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "pdf_sandbox_auth_failed"):
+                check_poppler_tools(remote_prod, retry_attempts=1, retry_interval_seconds=0)
+            with self.assertLogs("scripts.dev.run_document_worker", level="WARNING"):
+                check_poppler_tools(remote_dev, retry_attempts=1, retry_interval_seconds=0)
+
     def test_create_celery_app_applies_resource_and_visibility_limits(self):
         default_settings = Settings(_env_file=None)
         app = create_celery_app(default_settings)
@@ -98,6 +123,7 @@ class DocumentWorkerEntrypointTests(TestCase):
         for service_name, expected_mem_var, expected_tmpfs_var in (
             ("api", "${MD2WORD_API_MEM_LIMIT:-1g}", "${MD2WORD_API_TMPFS_SIZE:-256m}"),
             ("worker", "${MD2WORD_WORKER_MEM_LIMIT:-3g}", "${MD2WORD_WORKER_TMPFS_SIZE:-512m}"),
+            ("pdf-sandbox", "${MD2WORD_PDF_SANDBOX_MEM_LIMIT:-1536m}", "${MD2WORD_PDF_SANDBOX_TMPFS_SIZE:-512m}"),
         ):
             with self.subTest(service=service_name):
                 service = compose["services"][service_name]
@@ -108,3 +134,17 @@ class DocumentWorkerEntrypointTests(TestCase):
                 self.assertEqual(service["mem_limit"], expected_mem_var)
                 self.assertIn("pids_limit", service)
                 self.assertIn("cpus", service)
+
+        # pdf-sandbox 必须无 .env、无对外端口、无持久卷，且仅挂载 internal: true 网络；mysql/redis 不得接入沙箱网。
+        self.assertTrue(compose["networks"]["pdf-sandbox-internal"]["internal"])
+        sandbox = compose["services"]["pdf-sandbox"]
+        self.assertNotIn("env_file", sandbox)
+        self.assertNotIn("ports", sandbox)
+        self.assertNotIn("volumes", sandbox)
+        self.assertEqual(sandbox["networks"], ["pdf-sandbox-internal"])
+        self.assertEqual(sandbox["environment"]["TMPDIR"], "/tmp")
+        self.assertIn("healthcheck", sandbox)
+        self.assertEqual(set(compose["services"]["api"]["networks"]), {"default", "pdf-sandbox-internal"})
+        self.assertEqual(set(compose["services"]["worker"]["networks"]), {"default", "pdf-sandbox-internal"})
+        self.assertEqual(compose["services"]["mysql"]["networks"], ["default"])
+        self.assertEqual(compose["services"]["redis"]["networks"], ["default"])

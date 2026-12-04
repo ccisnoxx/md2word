@@ -33,6 +33,9 @@ services:
     volumes:
       - md2word-var:/app/var
       - ../../deploy/auth_internal_users.json:/app/deploy/auth_internal_users.json:ro
+    networks:
+      - default
+      - pdf-sandbox-internal
     read_only: true
     cap_drop:
       - ALL
@@ -75,6 +78,9 @@ services:
     volumes:
       - md2word-var:/app/var
       - ../../deploy/auth_internal_users.json:/app/deploy/auth_internal_users.json:ro
+    networks:
+      - default
+      - pdf-sandbox-internal
     read_only: true
     cap_drop:
       - ALL
@@ -87,11 +93,60 @@ services:
     cpus: ${MD2WORD_WORKER_CPUS:-2.0}
     restart: unless-stopped
 
+  pdf-sandbox:
+    # 独立无密 PDF 转换沙箱：复用同版本镜像，零 .env、零持久化卷、零外网出口、零宿主机端口暴露。
+    image: ${MD2WORD_IMAGE:?必须设置同一版本的 API/Worker 镜像引用}
+    command:
+      [
+        "python",
+        "-m",
+        "uvicorn",
+        "app.sandbox.pdf_server:create_pdf_sandbox_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8090",
+      ]
+    environment:
+      TMPDIR: /tmp
+      PDF_SANDBOX_TOKEN: ${PDF_SANDBOX_TOKEN:-}
+      PDF_SANDBOX_MAX_REQUEST_BYTES: ${PDF_SANDBOX_MAX_REQUEST_BYTES:-134217728}
+      PDF_SANDBOX_MAX_CONCURRENCY: ${PDF_SANDBOX_MAX_CONCURRENCY:-4}
+      POPPLER_LINUX_MAX_MEMORY_BYTES: ${POPPLER_LINUX_MAX_MEMORY_BYTES:-2147483648}
+    networks:
+      - pdf-sandbox-internal
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=${MD2WORD_PDF_SANDBOX_TMPFS_SIZE:-512m}
+    pids_limit: ${MD2WORD_PDF_SANDBOX_PIDS_LIMIT:-128}
+    mem_limit: ${MD2WORD_PDF_SANDBOX_MEM_LIMIT:-1536m}
+    cpus: ${MD2WORD_PDF_SANDBOX_CPUS:-1.5}
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health/live', timeout=3).read()",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   redis:
     image: docker.io/library/redis@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - md2word-redis:/data
+    networks:
+      - default
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -114,6 +169,8 @@ services:
       ]
     volumes:
       - md2word-mysql:/var/lib/mysql
+    networks:
+      - default
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
@@ -121,6 +178,11 @@ services:
       timeout: 5s
       retries: 20
       start_period: 30s
+
+networks:
+  default:
+  pdf-sandbox-internal:
+    internal: true
 
 volumes:
   md2word-var:
