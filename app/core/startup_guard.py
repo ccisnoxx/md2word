@@ -96,6 +96,7 @@ def validate_runtime_guardrails(settings: Settings) -> None:
         ("ADMIN_TOKEN", settings.admin_token),
         ("JOBS_ACCESS_TOKEN", settings.jobs_access_token),
         ("JOBS_MYSQL_PASSWORD", settings.jobs_mysql_password),
+        ("PDF_SANDBOX_TOKEN", settings.pdf_sandbox_token),
     ]
     for env_name, raw_value in placeholder_candidates:
         if _is_placeholder_secret(raw_value):
@@ -143,6 +144,8 @@ def validate_runtime_guardrails(settings: Settings) -> None:
         )
     if settings.auth_cookie_enabled and not settings.effective_auth_cookie_secure:
         violations.append("生产严格模式下启用认证 Cookie 时不能关闭 AUTH_COOKIE_SECURE")
+    if settings.pdf_sandbox_backend == "remote" and len(settings.pdf_sandbox_token.strip()) < 16:
+        violations.append("PDF_SANDBOX_BACKEND=remote 时必须配置 PDF_SANDBOX_TOKEN（至少 16 位 ASCII 字符）")
 
     if violations:
         raise RuntimeError(
@@ -203,6 +206,9 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "mineru_callback_configured": bool(settings.mineru_callback_url.strip()),
         "translation_provider_backend": settings.translation_provider_backend,
         "word_preview_backend": settings.word_preview_backend,
+        "pdf_sandbox_backend": settings.pdf_sandbox_backend,
+        "pdf_sandbox_url_configured": bool(settings.pdf_sandbox_url.strip()),
+        "pdf_sandbox_token_configured": bool(settings.pdf_sandbox_token.strip()),
         "startup_recovery_mode": settings.startup_recovery_mode,
         "startup_recovery_gate_ready": settings.startup_recovery_gate_ready,
     }

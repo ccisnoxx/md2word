@@ -52,6 +52,7 @@ class StartupConfigGuardTests(unittest.TestCase):
                 ("admin_token", "ADMIN_TOKEN"),
                 ("jobs_access_token", "JOBS_ACCESS_TOKEN"),
                 ("jobs_mysql_password", "JOBS_MYSQL_PASSWORD"),
+                ("pdf_sandbox_token", "PDF_SANDBOX_TOKEN"),
             ):
                 with self.subTest(field_name=field_name):
                     placeholder_value = "CHANGE-ME-secret-value-do-not-echo"
@@ -95,6 +96,10 @@ class StartupConfigGuardTests(unittest.TestCase):
                 ({"auth_login_trusted_proxies": ""}, "AUTH_LOGIN_TRUSTED_PROXIES"),
                 ({"auth_login_trusted_proxies": ","}, "AUTH_LOGIN_TRUSTED_PROXIES"),
                 ({"auth_login_trusted_proxies": " , , "}, "AUTH_LOGIN_TRUSTED_PROXIES"),
+                (
+                    {"pdf_sandbox_backend": "remote", "pdf_sandbox_url": "http://pdf-sandbox:8090", "pdf_sandbox_token": ""},
+                    "PDF_SANDBOX_TOKEN",
+                ),
             )
             for overrides, expected_token in cases:
                 with self.subTest(overrides=overrides):

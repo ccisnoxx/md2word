@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from pydantic import Field, StringConstraints, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -85,6 +86,14 @@ class Settings(BaseSettings):
     pdf_upload_max_pages: int = 200
     # Linux 环境下通过 prlimit 施加给 Poppler 子进程的虚拟地址空间上限（字节）；0 表示不限制 --as。
     poppler_linux_max_memory_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0, le=16 * 1024 * 1024 * 1024)
+    # 独立无密 PDF 转换沙箱开关：默认 local 保零破坏兼容，生产可切换 remote 将全部 Poppler 隔离至 pdf-sandbox 容器。
+    pdf_sandbox_backend: Literal["local", "remote"] = "local"
+    pdf_sandbox_url: str = ""
+    pdf_sandbox_token: str = ""
+    pdf_sandbox_connect_timeout_seconds: float = Field(default=3.0, ge=0.5, le=30.0)
+    pdf_sandbox_request_timeout_seconds: float = Field(default=60.0, ge=2.0, le=180.0)
+    pdf_sandbox_max_request_bytes: int = Field(default=134_217_728, ge=1_048_576, le=268_435_456)
+    pdf_sandbox_max_concurrency: int = Field(default=4, ge=1, le=32)
     p0_document_job_timeout_seconds: int = 1200
     # 同一人工代次内的技术失败重试次数上限（与人工新代配额解耦）。
     p0_document_job_max_retries: int = 2
@@ -507,6 +516,50 @@ class Settings(BaseSettings):
         ):
             raise ValueError("AUTH_COOKIE_DOMAIN 必须为空（Host-Only）或合法 ASCII 域名（不含协议、端口、分号或空白）。")
         return cleaned.lower()
+
+    @field_validator("pdf_sandbox_url")
+    @classmethod
+    def _validate_pdf_sandbox_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            return ""
+        if not cleaned.isascii() or any(ch.isspace() for ch in cleaned):
+            raise ValueError("PDF_SANDBOX_URL 必须为合法 ASCII HTTP(S) 基址，不能包含空白字符。")
+        parsed = urlsplit(cleaned)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("PDF_SANDBOX_URL 包含非法端口号。") from exc
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("PDF_SANDBOX_URL 必须使用 http:// 或 https:// 协议并包含有效主机名。")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("PDF_SANDBOX_URL 禁止内嵌认证凭据（userinfo），请使用 PDF_SANDBOX_TOKEN。")
+        if parsed.query or parsed.fragment:
+            raise ValueError("PDF_SANDBOX_URL 禁止包含 query 或 fragment。")
+        if "\\" in parsed.path or ".." in parsed.path.split("/"):
+            raise ValueError("PDF_SANDBOX_URL 路径非法。")
+        return cleaned
+
+    @field_validator("pdf_sandbox_token")
+    @classmethod
+    def _validate_pdf_sandbox_token(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if (
+            len(cleaned) < 16
+            or len(cleaned) > 256
+            or not cleaned.isascii()
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned)
+        ):
+            raise ValueError("PDF_SANDBOX_TOKEN 非空时必须为 16..256 位可见 ASCII 字符（不含空白或控制字符）。")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_pdf_sandbox_settings(self) -> "Settings":
+        if self.pdf_sandbox_backend == "remote" and not self.pdf_sandbox_url:
+            raise ValueError("PDF_SANDBOX_BACKEND=remote 时必须配置 PDF_SANDBOX_URL。")
+        return self
 
     @model_validator(mode="after")
     def _validate_auth_cookie_settings(self) -> "Settings":
