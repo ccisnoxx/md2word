@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Annotated, Literal
-from pydantic import Field, StringConstraints, field_validator
+from pydantic import Field, StringConstraints, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domains.templates.manifest import (
@@ -20,6 +21,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 NON_PRODUCTION_ENVS = {"dev", "local", "test"}
 _TableValueScopeId = Annotated[str, StringConstraints(pattern=r"^\S+$")]
+_COOKIE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_COOKIE_DOMAIN_PATTERN = re.compile(
+    r"^\.?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 
 
 class Settings(BaseSettings):
@@ -181,6 +186,17 @@ class Settings(BaseSettings):
     # 默认 false 兼容未到期旧令牌；待一个令牌周期后可置 true 强制校验 iss/aud 声明存在。
     auth_jwt_require_iss_aud: bool = False
     auth_access_token_expire_minutes: int = 10080
+    # 浏览器端 HttpOnly Cookie 会话配置（零 DDL 无状态刷新；设为 false 可一键回退纯 Bearer）。
+    auth_cookie_enabled: bool = True
+    auth_access_cookie_name: str = "md2word_access_token"
+    auth_refresh_cookie_name: str = "md2word_refresh_token"
+    auth_csrf_cookie_name: str = "md2word_csrf_token"
+    auth_cookie_access_token_expire_minutes: int = Field(default=30, ge=5, le=1440)
+    auth_refresh_token_expire_minutes: int = Field(default=10080, ge=30, le=43200)
+    # None 表示自动跟随 production_like（生产自动启用 Secure，本地 HTTP 开发/测试为 False）。
+    auth_cookie_secure: bool | None = None
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_cookie_domain: str = ""
     auth_login_rate_limit_enabled: bool = True
     auth_login_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
     auth_login_rate_limit_max_attempts_per_ip: int = Field(default=30, ge=1, le=1000)
@@ -454,6 +470,58 @@ class Settings(BaseSettings):
                 f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0（关闭）或至少 {min_bytes} bytes（64 MiB）。"
             )
         return value
+
+    @property
+    def effective_auth_cookie_secure(self) -> bool:
+        """解析认证 Cookie 是否启用 Secure 属性：显式配置优先，默认在近生产部署强制启用。"""
+
+        if self.auth_cookie_secure is not None:
+            return self.auth_cookie_secure
+        return self.production_like
+
+    @field_validator("auth_cookie_secure", mode="before")
+    @classmethod
+    def _normalize_optional_cookie_secure(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("auth_access_cookie_name", "auth_refresh_cookie_name", "auth_csrf_cookie_name")
+    @classmethod
+    def _validate_auth_cookie_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _COOKIE_NAME_PATTERN.fullmatch(cleaned):
+            raise ValueError("认证 Cookie 名称必须为 1..64 位 ASCII 字母、数字或 ._- 字符。")
+        return cleaned
+
+    @field_validator("auth_cookie_domain")
+    @classmethod
+    def _validate_auth_cookie_domain(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if (
+            len(cleaned) > 253
+            or not cleaned.isascii()
+            or not _COOKIE_DOMAIN_PATTERN.fullmatch(cleaned)
+        ):
+            raise ValueError("AUTH_COOKIE_DOMAIN 必须为空（Host-Only）或合法 ASCII 域名（不含协议、端口、分号或空白）。")
+        return cleaned.lower()
+
+    @model_validator(mode="after")
+    def _validate_auth_cookie_settings(self) -> "Settings":
+        names = {
+            self.auth_access_cookie_name,
+            self.auth_refresh_cookie_name,
+            self.auth_csrf_cookie_name,
+        }
+        if len(names) != 3:
+            raise ValueError("AUTH_ACCESS_COOKIE_NAME、AUTH_REFRESH_COOKIE_NAME 与 AUTH_CSRF_COOKIE_NAME 必须互不相同。")
+        if self.auth_cookie_samesite == "none" and not self.effective_auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SAMESITE=none 时必须启用 Secure（AUTH_COOKIE_SECURE=true）。")
+        if self.auth_refresh_token_expire_minutes < self.auth_cookie_access_token_expire_minutes:
+            raise ValueError("AUTH_REFRESH_TOKEN_EXPIRE_MINUTES 不能小于 AUTH_COOKIE_ACCESS_TOKEN_EXPIRE_MINUTES。")
+        return self
 
     @field_validator("auth_jwt_issuer", "auth_jwt_audience")
     @classmethod

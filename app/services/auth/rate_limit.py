@@ -55,6 +55,20 @@ def _is_in_networks(
     return any(ip.version == network.version and ip in network for network in networks)
 
 
+def is_trusted_proxy_peer(
+    peer_ip: str | None,
+    trusted_proxies: Sequence[IpNetwork],
+) -> bool:
+    """判断直连 peer IP 是否命中已配置的受信任反向代理网段。"""
+
+    if not trusted_proxies:
+        return False
+    parsed_peer = _parse_ip(peer_ip)
+    if parsed_peer is None:
+        return False
+    return _is_in_networks(parsed_peer, trusted_proxies)
+
+
 def resolve_login_client_ip(
     peer_ip: str | None,
     x_forwarded_for: str | None,

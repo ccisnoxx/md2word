@@ -141,6 +141,8 @@ def validate_runtime_guardrails(settings: Settings) -> None:
         violations.append(
             "启用登录限流时必须配置 AUTH_LOGIN_TRUSTED_PROXIES（精确代理 IP 或 CIDR，禁止 *）"
         )
+    if settings.auth_cookie_enabled and not settings.effective_auth_cookie_secure:
+        violations.append("生产严格模式下启用认证 Cookie 时不能关闭 AUTH_COOKIE_SECURE")
 
     if violations:
         raise RuntimeError(
@@ -189,6 +191,11 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "jwt_secret_fingerprint": _secret_fingerprint(settings.auth_jwt_secret_key),
         "jwt_previous_secret_configured": bool(settings.auth_jwt_previous_secret_key.strip()),
         "jwt_require_iss_aud": settings.auth_jwt_require_iss_aud,
+        "auth_cookie_enabled": settings.auth_cookie_enabled,
+        "auth_cookie_secure": settings.effective_auth_cookie_secure,
+        "auth_cookie_samesite": settings.auth_cookie_samesite,
+        "auth_cookie_access_token_expire_minutes": settings.auth_cookie_access_token_expire_minutes,
+        "auth_refresh_token_expire_minutes": settings.auth_refresh_token_expire_minutes,
         "login_rate_limit_enabled": settings.auth_login_rate_limit_enabled,
         "login_trusted_proxies_count": len(settings.parsed_auth_login_trusted_proxies),
         "mineru_upload_hosts_count": len(settings.allowed_mineru_upload_hosts),

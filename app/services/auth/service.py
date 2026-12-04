@@ -111,16 +111,27 @@ class AuthService:
             raise InvalidCredentialsError("用户名或密码错误。")
         return self._to_authenticated_user(user)
 
-    def issue_access_token(self, user: AuthenticatedUser) -> IssuedToken:
-        """为已认证用户签发短期访问 token。"""
+    def issue_access_token(
+        self,
+        user: AuthenticatedUser,
+        *,
+        expire_minutes: int | None = None,
+    ) -> IssuedToken:
+        """为已认证用户签发访问 token（typ=access）；可单独指定浏览器短期 Cookie 有效期。"""
 
         secret = self._require_jwt_secret()
+        ttl_minutes = (
+            self.settings.auth_access_token_expire_minutes
+            if expire_minutes is None
+            else expire_minutes
+        )
         issued_at = _utc_now()
-        expires_at = issued_at + timedelta(minutes=self.settings.auth_access_token_expire_minutes)
+        expires_at = issued_at + timedelta(minutes=ttl_minutes)
         payload = {
             "iss": self.settings.auth_jwt_issuer,
             "aud": self.settings.auth_jwt_audience,
             "jti": uuid4().hex,
+            "typ": "access",
             "sub": user.id,
             "username": user.username,
             "role": user.role,
@@ -136,10 +147,45 @@ class AuthService:
             expires_at=expires_at,
         )
 
+    def issue_refresh_token(self, user: AuthenticatedUser) -> IssuedToken:
+        """为已认证用户签发无状态刷新 token（typ=refresh，绑定当前 token_version）。"""
+
+        secret = self._require_jwt_secret()
+        issued_at = _utc_now()
+        expires_at = issued_at + timedelta(minutes=self.settings.auth_refresh_token_expire_minutes)
+        payload = {
+            "iss": self.settings.auth_jwt_issuer,
+            "aud": self.settings.auth_jwt_audience,
+            "jti": uuid4().hex,
+            "typ": "refresh",
+            "sub": user.id,
+            "token_version": user.token_version,
+            "iat": int(issued_at.timestamp()),
+            "exp": int(expires_at.timestamp()),
+        }
+        return IssuedToken(
+            access_token=self._encode_jwt(payload, secret),
+            expires_at=expires_at,
+        )
+
     def authenticate_bearer_token(self, token: str) -> AuthenticatedUser:
-        """校验 Bearer token，并确认对应账号仍可用。"""
+        """校验访问 token（兼容 Bearer 与 HttpOnly Access Cookie），拒绝 refresh token 混用。"""
 
         payload = self._decode_jwt(token)
+        token_type = payload.get("typ")
+        if token_type is not None and token_type != "access":
+            raise TokenValidationError("invalid_token", "token 类型无效。")
+        return self._resolve_active_user_from_payload(payload)
+
+    def authenticate_refresh_token(self, token: str) -> AuthenticatedUser:
+        """校验刷新 token：强制要求 typ=refresh 并实时核验账号状态与 token_version。"""
+
+        payload = self._decode_jwt(token)
+        if payload.get("typ") != "refresh":
+            raise TokenValidationError("invalid_token", "刷新 token 类型无效。")
+        return self._resolve_active_user_from_payload(payload)
+
+    def _resolve_active_user_from_payload(self, payload: dict[str, Any]) -> AuthenticatedUser:
         user_id = str(payload.get("sub") or "")
         token_version = payload.get("token_version")
         if type(token_version) is not int:
