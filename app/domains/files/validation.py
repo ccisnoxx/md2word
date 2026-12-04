@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,8 +37,9 @@ def validate_pdf_upload(
     max_bytes: int,
     max_pages: int,
     max_memory_bytes: int | None = None,
+    page_count_reader: Callable[[bytes], int] | None = None,
 ) -> PdfValidationResult:
-    """校验 PDF 扩展名、MIME、文件头、大小和真实页数上限。"""
+    """校验 PDF 扩展名、MIME、文件头、大小和真实页数上限；支持注入远端沙箱页数读取器。"""
 
     validate_pdf_metadata(
         filename=filename,
@@ -48,7 +50,11 @@ def validate_pdf_upload(
     if not content.startswith(b"%PDF-"):
         raise ApplicationError("invalid_request", "上传文件不是合法 PDF。")
 
-    page_count = read_pdf_page_count(content, max_memory_bytes=max_memory_bytes)
+    page_count = (
+        page_count_reader(content)
+        if page_count_reader is not None
+        else read_pdf_page_count(content, max_memory_bytes=max_memory_bytes)
+    )
     if page_count > max_pages:
         raise ApplicationError(
             "invalid_request",
@@ -66,6 +72,7 @@ def validate_pdf_upload_path(
     max_pages: int,
     size_bytes: int | None = None,
     max_memory_bytes: int | None = None,
+    page_count_reader: Callable[[Path], int] | None = None,
 ) -> PdfValidationResult:
     """直接基于已落盘文件路径校验 PDF 扩展名、MIME、魔数、大小与真实页数上限，避免整包驻留内存。"""
 
@@ -81,7 +88,11 @@ def validate_pdf_upload_path(
     if not header.startswith(b"%PDF-"):
         raise ApplicationError("invalid_request", "上传文件不是合法 PDF。")
 
-    page_count = read_pdf_page_count_from_path(source_path, max_memory_bytes=max_memory_bytes)
+    page_count = (
+        page_count_reader(source_path)
+        if page_count_reader is not None
+        else read_pdf_page_count_from_path(source_path, max_memory_bytes=max_memory_bytes)
+    )
     if page_count > max_pages:
         raise ApplicationError(
             "invalid_request",

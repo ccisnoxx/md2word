@@ -7,6 +7,8 @@ import shutil
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from threading import Lock
+import time
 from typing import Any, Literal
 
 from app.api.v1.routers.health_schemas import (
@@ -21,6 +23,7 @@ from app.api.v1.routers.health_schemas import (
 from app.clients import openai_sdk
 from app.core.config import Settings
 from app.infrastructure.pdf_crop import poppler_tools_available
+from app.infrastructure.pdf_sandbox_client import build_pdf_sandbox_client
 from app.domains.audit.repository import AuditEventRepositoryProtocol
 from app.domains.document_jobs.recovery import (
     StartupRecoverySnapshot,
@@ -42,6 +45,7 @@ DEFAULT_TERM_RULE_SET_ID = "electronics-default"
 DEFAULT_TRANSLATION_PROFILE_ID = "electronics-en2zh"
 RESOURCE_TYPES = ("template", "term_rule_set", "translation_profile")
 DOCUMENT_JOB_STALE_SECONDS = 600
+_REMOTE_SANDBOX_HEALTH_CACHE_TTL_SECONDS = 3.0
 
 
 READINESS_REQUIRED_CHECKS = (
@@ -96,6 +100,9 @@ class HealthService:
         self.ai_provider_config_service = ai_provider_config_service
         self.mineru_config_service = mineru_config_service
         self.startup_recovery_tracker = startup_recovery_tracker
+        self._pdf_sandbox_client = build_pdf_sandbox_client(settings)
+        self._pdf_sandbox_health_lock = Lock()
+        self._pdf_sandbox_health_cache: tuple[float, tuple[bool, str | None]] | None = None
         self.started_at = utc_now()
 
     def _is_writable(self, path: Path | None = None) -> bool:
@@ -138,7 +145,7 @@ class HealthService:
         resource_labels = self._build_default_resource_labels()
         mineru_callback_url_configured = bool(self.settings.mineru_callback_url.strip())
         mineru_uid_configured = mineru_config.uid_configured
-        pdf_crop_tools_available = poppler_tools_available()
+        pdf_crop_tools_available, pdf_sandbox_error = self._check_pdf_tools_availability()
         p0_document_jobs = self._build_p0_document_jobs_readiness(
             mineru_api_token_configured=mineru_config.api_token_configured,
             mineru_uid_configured=mineru_uid_configured,
@@ -184,6 +191,9 @@ class HealthService:
             "mineru_uid_configured": mineru_uid_configured,
             "pdf_submission_available": pdf_submission_available,
             "pdf_crop_tools_available": pdf_crop_tools_available,
+            "pdf_sandbox_backend": self.settings.pdf_sandbox_backend,
+            "pdf_sandbox_ready": pdf_crop_tools_available if self.settings.pdf_sandbox_backend == "remote" else None,
+            "pdf_sandbox_error": pdf_sandbox_error,
             "public_deployment_mode": self.settings.public_deployment_mode,
             "p0_document_jobs_required": p0_document_jobs["required"],
             "p0_document_jobs_ready": p0_document_jobs["ready"],
@@ -302,6 +312,26 @@ class HealthService:
             max_output_tokens=self.settings.translation_provider_max_output_tokens,
             source="settings",
         )
+
+    def _check_pdf_tools_availability(self) -> tuple[bool, str | None]:
+        """按 PDF_SANDBOX_BACKEND 核验本地 Poppler 或远端无密 pdf-sandbox 服务可用性（远端结果短 TTL 缓存）。"""
+
+        if self.settings.pdf_sandbox_backend == "remote":
+            client = self._pdf_sandbox_client
+            if client is None:
+                return False, "pdf_sandbox_unconfigured"
+            now = time.monotonic()
+            with self._pdf_sandbox_health_lock:
+                cached = self._pdf_sandbox_health_cache
+                if cached is not None and now < cached[0]:
+                    return cached[1]
+                result = client.check_ready(timeout=1.5)
+                self._pdf_sandbox_health_cache = (
+                    time.monotonic() + _REMOTE_SANDBOX_HEALTH_CACHE_TTL_SECONDS,
+                    result,
+                )
+                return result
+        return poppler_tools_available(), None
 
     def _build_p0_document_jobs_readiness(
         self,

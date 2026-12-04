@@ -29,6 +29,7 @@ from app.domains.files.s3_deletion import (
     S3ObjectDeleter,
 )
 from app.domains.files.validation import validate_pdf_metadata, validate_pdf_upload, validate_pdf_upload_path
+from app.infrastructure.pdf_sandbox_client import RemotePdfSandboxClient, build_pdf_sandbox_client
 from app.domains.resources.models import utc_now
 
 RETENTION_DELETE_BATCH_LIMIT = 50
@@ -168,10 +169,14 @@ class FileUploadService:
         settings: Settings,
         repository: DocumentFileRepositoryProtocol,
         retention_days_resolver: Callable[[str], int] | None = None,
+        pdf_sandbox_client: RemotePdfSandboxClient | None = None,
     ) -> None:
         self.settings = settings
         self.repository = repository
         self.retention_days_resolver = retention_days_resolver or (lambda _file_type: settings.oss_file_retention_days)
+        self.pdf_sandbox_client = (
+            pdf_sandbox_client if pdf_sandbox_client is not None else build_pdf_sandbox_client(settings)
+        )
         self.s3_deleter = S3ObjectDeleter(settings, lambda: self._s3_client())
 
     def s3_deletion_mode(self) -> S3DeleteMode:
@@ -291,6 +296,11 @@ class FileUploadService:
                 max_pages=self.settings.pdf_upload_max_pages,
                 size_bytes=precomputed_size_bytes,
                 max_memory_bytes=self.settings.poppler_linux_max_memory_bytes,
+                page_count_reader=(
+                    self.pdf_sandbox_client.read_page_count_from_path
+                    if self.pdf_sandbox_client is not None
+                    else None
+                ),
             )
             if validation.size_bytes != record.size_bytes:
                 raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")
@@ -310,6 +320,11 @@ class FileUploadService:
                 max_bytes=self.settings.jobs_upload_max_bytes,
                 max_pages=self.settings.pdf_upload_max_pages,
                 max_memory_bytes=self.settings.poppler_linux_max_memory_bytes,
+                page_count_reader=(
+                    self.pdf_sandbox_client.read_page_count_bytes
+                    if self.pdf_sandbox_client is not None
+                    else None
+                ),
             )
             if validation.size_bytes != record.size_bytes:
                 raise ApplicationError("invalid_request", "上传内容大小与授权元数据不一致。")

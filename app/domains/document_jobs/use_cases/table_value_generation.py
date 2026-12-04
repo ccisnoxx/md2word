@@ -126,8 +126,10 @@ def prepare_table_value_column_replay(
             file_repository=file_repository, file_service=file_service)
         lineage = (table_value_page_lineage(job, raw, frozen=page_equivalence.lineage)
                    if qualified and page_equivalence is not None else None)
+        sandbox_client = getattr(file_service, "pdf_sandbox_client", None)
         content_sha256 = verify_table_value_package_origin(
             content, source, page_lineage=lineage, frozen_page_equivalence=page_equivalence,
+            page_comparator=sandbox_client.compare_pages if sandbox_client is not None else None,
         ) if qualified else None
     except (DocumentIntegrityError, MinerUPackageError, FileNotFoundError):
         raise NewGenerationConflict("table_value_column_source_unverified") from None

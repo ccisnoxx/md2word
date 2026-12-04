@@ -28,6 +28,11 @@ from app.domains.translation.provider import build_translation_provider
 from app.domains.translation.provider_config import AiProviderConfigService
 from app.domains.translation.term_version_service import TermVersionService
 from app.infrastructure.pdf_crop import PopplerPdfPageRasterizer, PopplerPdfTableCropProvider
+from app.infrastructure.pdf_sandbox_client import (
+    RemotePdfPageRasterizer,
+    RemotePdfTableCropProvider,
+    build_pdf_sandbox_client,
+)
 from app.infrastructure.persistence import PersistenceAdapters
 from app.services.document_ir import MinerUToDocumentIRService
 from app.services.document_ir.page_degradation import PageDegradationPolicy
@@ -92,14 +97,27 @@ def build_document_pipeline(
 
     file_upload_service = platform.file_upload_service
     audit_service = platform.audit_service
+    pdf_sandbox_client = file_upload_service.pdf_sandbox_client or build_pdf_sandbox_client(settings)
+    if pdf_sandbox_client is not None:
+        pdf_crop_provider = RemotePdfTableCropProvider(pdf_sandbox_client)
+        page_rasterizer = RemotePdfPageRasterizer(pdf_sandbox_client)
+        pdf_value_column_observer = pdf_sandbox_client.observe_value_columns
+        pdf_page_comparator = pdf_sandbox_client.compare_pages
+    else:
+        pdf_crop_provider = PopplerPdfTableCropProvider(
+            max_memory_bytes=settings.poppler_linux_max_memory_bytes,
+        )
+        page_rasterizer = PopplerPdfPageRasterizer(
+            max_memory_bytes=settings.poppler_linux_max_memory_bytes,
+        )
+        pdf_value_column_observer = None
+        pdf_page_comparator = None
     document_ir_service = MinerUToDocumentIRService(
         image_budget=settings.image_resource_budget(),
-        pdf_crop_provider=PopplerPdfTableCropProvider(
-            max_memory_bytes=settings.poppler_linux_max_memory_bytes,
-        ),
-        page_rasterizer=PopplerPdfPageRasterizer(
-            max_memory_bytes=settings.poppler_linux_max_memory_bytes,
-        ),
+        pdf_crop_provider=pdf_crop_provider,
+        page_rasterizer=page_rasterizer,
+        pdf_value_column_observer=pdf_value_column_observer,
+        pdf_page_comparator=pdf_page_comparator,
         degradation_policy=PageDegradationPolicy(
             max_page_ratio=settings.page_degradation_max_ratio,
             allow_single_page=settings.page_degradation_allow_single_page,

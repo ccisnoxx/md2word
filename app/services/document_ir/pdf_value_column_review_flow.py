@@ -58,6 +58,7 @@ def _verified_package_source(
     frozen_page_equivalence: PdfValueColumnPageEquivalence | None,
     source_path: Path | None = None,
     deadline: float | None = None,
+    page_comparator: Callable[..., Any] | None = None,
 ) -> bool | PdfValueColumnPageEquivalence:
     origin = _package_origin(content_list_path)
     if origin is None:
@@ -85,10 +86,13 @@ def _verified_package_source(
     if source_path is None or deadline is None:
         return False
 
-    from app.services.document_ir.pdf_value_source_equivalence import compare_pdf_pages
-
     source_path.write_bytes(source.content)
-    comparison = compare_pdf_pages(source_path, origin, deadline=deadline)
+    if page_comparator is not None:
+        comparison = page_comparator(source_path, origin, deadline=deadline)
+    else:
+        from app.services.document_ir.pdf_value_source_equivalence import compare_pdf_pages
+
+        comparison = compare_pdf_pages(source_path, origin, deadline=deadline)
     if comparison is None or comparison.page_sizes != tuple(
         _parse_page_size(page.get("page_size")) for page in layout_pages
     ):
@@ -102,6 +106,7 @@ def verify_table_value_package_origin(
     content: bytes, source: PdfCropSource, *, policy: MinerUValidationPolicy = DEFAULT_POLICY,
     page_lineage: PdfValueColumnPageLineage | None = None,
     frozen_page_equivalence: PdfValueColumnPageEquivalence | None = None,
+    page_comparator: Callable[..., Any] | None = None,
 ) -> str | None:
     """接纳人工重放时，按正式选包规则核对已核验的源 PDF 与选中的 v2 字节。"""
     if frozen_page_equivalence is not None and (
@@ -122,6 +127,7 @@ def verify_table_value_package_origin(
         paired = _verified_package_source(
             content_list_path, source, source_hash, layout,
             page_lineage=page_lineage, frozen_page_equivalence=frozen_page_equivalence,
+            page_comparator=page_comparator,
         )
         return source_hash if paired else None
 
@@ -224,6 +230,8 @@ def _propose_reviews(
     observation_deadline: float | None,
     page_lineage: PdfValueColumnPageLineage | None,
     frozen_page_equivalence: PdfValueColumnPageEquivalence | None,
+    page_observer: Callable[..., Any] | None = None,
+    page_comparator: Callable[..., Any] | None = None,
 ) -> tuple[tuple[TableValueColumnReview, ...], tuple[PdfValueColumnUnresolved, ...]]:
     from app.services.document_ir.pdf_value_column_binding import match_pdf_value_columns
     from app.services.document_ir.pdf_value_column_observer import (
@@ -273,6 +281,7 @@ def _propose_reviews(
                     content_list_path, source, source_hash, same_document_layout,
                     page_lineage=page_lineage, frozen_page_equivalence=frozen_page_equivalence,
                     source_path=pdf_path, deadline=observation_deadline,
+                    page_comparator=page_comparator,
                 )
             except PdfObservationUnavailable as error:
                 return error.reason if error.reason == PDF_OBSERVATION_BUDGET_EXHAUSTED else "source_pair_unverified"
@@ -295,7 +304,8 @@ def _propose_reviews(
                 assert isinstance(source, PdfCropSource)
                 pdf_path.write_bytes(source.content)
             try:
-                observed = observe_pdf_value_column_page(pdf_path, page_index=page_index, **observation_options)
+                observer_fn = page_observer if page_observer is not None else observe_pdf_value_column_page
+                observed = observer_fn(pdf_path, page_index=page_index, **observation_options)
             except PdfObservationUnavailable as error:
                 return error.reason
             if (observed.page_count != len(layout_pages)
@@ -391,6 +401,8 @@ def attach_automatic_table_value_column_reviews(
     observation_deadline: float | None = None,
     page_lineage: PdfValueColumnPageLineage | None = None,
     frozen_page_equivalence: PdfValueColumnPageEquivalence | None = None,
+    page_observer: Callable[..., Any] | None = None,
+    page_comparator: Callable[..., Any] | None = None,
 ) -> None:
     """先接纳人工版本，整批验证自动修正后再一次挂载两类记录。"""
     @cache
@@ -402,6 +414,7 @@ def attach_automatic_table_value_column_reviews(
         document, source_hash, content_list_path, same_document_layout, verified_source, pending,
         source_pair_eligible=source_pair_eligible, observation_deadline=observation_deadline,
         page_lineage=page_lineage, frozen_page_equivalence=frozen_page_equivalence,
+        page_observer=page_observer, page_comparator=page_comparator,
     )
     if proposed:
         for pointer, (fragment, automatic) in _validate_value_column_reviews(
