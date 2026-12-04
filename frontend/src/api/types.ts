@@ -36,6 +36,10 @@ export type AuthChangePasswordRequest = {
   new_password: string;
 };
 
+export type AuthLogoutResponse = {
+  status: "ok";
+};
+
 export type InternalUserRole = "admin" | "operator";
 export type InternalUserStatus = "active" | "disabled";
 

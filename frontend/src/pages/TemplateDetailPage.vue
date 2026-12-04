@@ -252,7 +252,6 @@ import ApiErrorAlert from "@/components/ApiErrorAlert.vue";
 import RoleGate from "@/components/RoleGate.vue";
 import WorkbenchPageHeader from "@/components/WorkbenchPageHeader.vue";
 import WorkbenchPanelCard from "@/components/WorkbenchPanelCard.vue";
-import { useAuthStore } from "@/stores/auth";
 import { normalizeApiError, type ApiClientError } from "@/utils/errors";
 import {
   documentJobModeCreateLanguage,
@@ -269,7 +268,6 @@ const props = defineProps<{
 
 const router = useRouter();
 const route = useRoute();
-const auth = useAuthStore();
 const template = ref<TemplateDetailResponse | null>(null);
 const versions = ref<TemplateVersionResponse[]>([]);
 const loading = ref(false);
@@ -452,7 +450,7 @@ async function createValidationJob(): Promise<void> {
       size_bytes: validationDialog.file.size,
       file_type: "source_pdf",
     });
-    await uploadFileContent(authorization, validationDialog.file, auth.token);
+    await uploadFileContent(authorization, validationDialog.file);
     const response = await documentJobsApi.create({
       source_file_id: authorization.file_id,
       translation_mode: documentJobModeTranslationMode(validationDialog.mode),

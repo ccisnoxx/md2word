@@ -1098,6 +1098,13 @@ async function mockApi(page: Page, options: MockApiOptions = {}): Promise<MockAp
       body: JSON.stringify(user),
     });
   });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ status: "ok" }),
+    });
+  });
   await page.route(/\/api\/v1\/saved-views(?:\/.*)?(?:\?.*)?$/, async (route) => {
     if (route.request().method() === "GET") {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items: [] }) });
@@ -1852,7 +1859,6 @@ for (const scenario of con102StageScenarios) {
       }
     });
     await mockApi(page);
-    await page.addInitScript(() => window.localStorage.setItem("md2word.frontend.access_token", "smoke-token"));
     let currentJob = {
       ...documentJob,
       mode: "en2zh_pdf_to_word",
@@ -2097,8 +2103,6 @@ test("TR-406：翻译批次展示自动重试、终态失败、拆分成功与�
       await page.addInitScript((theme) => window.localStorage.setItem("md2word.theme.mode", theme), viewport.name === "laptop" ? "dark" : "light");
       currentJob = { ...currentJob, status: "running", stage: "translating", retry_count: 1 };
       batchResponse = autoRetryResponse;
-      await page.goto("/login");
-      await page.evaluate(() => window.localStorage.removeItem("md2word.frontend.access_token"));
       await page.goto("/login");
       await loginAsRole(page, role);
       await page.goto(`/jobs/${currentJob.id}`);

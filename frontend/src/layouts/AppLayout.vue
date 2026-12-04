@@ -224,9 +224,9 @@ function handleSidebarNavigate(): void {
   mobileDrawerOpen.value = false;
 }
 
-function handleLogout(): void {
+async function handleLogout(): Promise<void> {
   workbenchBadges.reset();
-  auth.logout();
+  await auth.logout();
   void router.push("/login");
 }
 
@@ -247,7 +247,7 @@ function handleMobileUserCommand(command: unknown): void {
   if (command === "change-password") {
     showChangePasswordDialog(mobileUserMenuTriggerRef.value?.querySelector("button") ?? null);
   } else if (command === "logout") {
-    handleLogout();
+    void handleLogout();
   }
 }
 
@@ -275,7 +275,7 @@ async function submitChangePassword(): Promise<void> {
     });
     ElMessage.success("密码已修改，请重新登录。");
     changePasswordDialogVisible.value = false;
-    auth.logout();
+    auth.clearSession();
     void router.push({ path: "/login", query: { auth: "password_changed" } });
   } catch (caught) {
     changePasswordError.value = normalizeApiError(caught);

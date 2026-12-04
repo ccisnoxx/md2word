@@ -1,10 +1,11 @@
-// frontend/src/stores/auth.ts: Pinia store for JWT auth and current user state.
+// 文件：frontend/src/stores/auth.ts
+// 用途：基于 HttpOnly Cookie 会话管理当前登录用户状态与权限，不再在 localStorage 中持久化令牌。
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 
 import { authApi } from "@/api/auth";
 import type { AuthLoginRequest, AuthTokenResponse, CurrentUserResponse } from "@/api/types";
-import { clearStoredToken, getStoredToken, setStoredToken } from "@/utils/authStorage";
+import { purgeLegacyStoredToken } from "@/utils/authStorage";
 
 const OPERATOR_PERMISSIONS = [
   "document_jobs:read",
@@ -71,30 +72,39 @@ function userFromTokenResponse(response: AuthTokenResponse): CurrentUserResponse
 }
 
 export const useAuthStore = defineStore("auth", () => {
-  const token = ref<string | null>(getStoredToken());
+  // 初始化时主动清除升级前浏览器遗留在 localStorage 中的旧版 JWT。
+  purgeLegacyStoredToken();
+
   const user = ref<CurrentUserResponse | null>(null);
   const bootstrapped = ref(false);
 
-  const isAuthenticated = computed(() => Boolean(token.value));
+  const isAuthenticated = computed(() => Boolean(user.value));
   const roles = computed(() => user.value?.roles ?? []);
   const permissions = computed(() => user.value?.permissions ?? []);
 
   async function login(payload: AuthLoginRequest): Promise<void> {
     const response = await authApi.login(payload);
-    token.value = response.access_token;
     user.value = userFromTokenResponse(response);
-    setStoredToken(response.access_token);
     bootstrapped.value = true;
+    purgeLegacyStoredToken();
   }
 
   async function loadCurrentUser(): Promise<CurrentUserResponse | null> {
-    if (!token.value) {
+    try {
+      const profile = await authApi.me();
+      if (!profile || !profile.id) {
+        user.value = null;
+        bootstrapped.value = true;
+        return null;
+      }
+      user.value = normalizeUser(profile);
       bootstrapped.value = true;
-      return null;
+      return user.value;
+    } catch (error) {
+      user.value = null;
+      bootstrapped.value = true;
+      throw error;
     }
-    user.value = normalizeUser(await authApi.me());
-    bootstrapped.value = true;
-    return user.value;
   }
 
   function hasRole(requiredRoles: string | string[]): boolean {
@@ -107,24 +117,35 @@ export const useAuthStore = defineStore("auth", () => {
     return expected.some((permission) => permissions.value.includes(permission));
   }
 
-  function logout(): void {
-    token.value = null;
+  /** 仅清空本地会话状态，供 401 被动失效、改密后重登与测试复位使用（不发网络登出请求）。 */
+  function clearSession(): void {
     user.value = null;
     bootstrapped.value = true;
-    clearStoredToken();
+    purgeLegacyStoredToken();
+  }
+
+  /** 用户主动退出：尽力调用后端清理 HttpOnly Cookie，无论网络结果如何均清空本地状态。 */
+  async function logout(): Promise<void> {
+    try {
+      await authApi.logout();
+    } catch {
+      // 后端会话已失效或网络中断时仍继续清理本地状态。
+    } finally {
+      clearSession();
+    }
   }
 
   return {
-    token,
     user,
     bootstrapped,
     isAuthenticated,
     roles,
     permissions,
-    hasRole,
-    hasPermission,
     login,
     loadCurrentUser,
+    hasRole,
+    hasPermission,
+    clearSession,
     logout,
   };
 });

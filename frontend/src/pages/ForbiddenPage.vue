@@ -62,8 +62,8 @@ function goDefaultRoute(): void {
   void router.push(defaultRoute.value);
 }
 
-function logout(): void {
-  auth.logout();
+async function logout(): Promise<void> {
+  await auth.logout();
   void router.push({
     path: "/login",
     query: fromPath.value ? { redirect: fromPath.value } : {},
