@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from pydantic import ValidationError
 
 from app.domains.document_jobs.models import DocumentJobRecord
@@ -51,6 +53,59 @@ def ensure_table_value_mineru_result_current(
         raise _input_failure("mineru_raw_result_binding_mismatch")
 
 
+def _validate_table_value_source_binding(
+    job: DocumentJobRecord,
+    snapshot: DocumentFileRecord,
+) -> bool:
+    """核验 MinerU 结果元数据的任务血缘绑定，并返回是否具备逐页比对资格。"""
+    metadata = snapshot.metadata
+    source_binding = (
+        (job.source_file_id, metadata.get("source_file_id")),
+        (job.mineru_batch_id, metadata.get("mineru_batch_id")),
+        (job.mineru_data_id, metadata.get("mineru_data_id")),
+    )
+    parse_attempt = metadata.get("retry_count")
+    if (any(expected and registered and expected != registered for expected, registered in source_binding)
+            or type(parse_attempt) is int and not 0 <= parse_attempt <= job.retry_count):
+        raise _input_failure("mineru_raw_result_binding_mismatch")
+    return (
+        snapshot.id == job.mineru_raw_result_file_id
+        and bool(snapshot.checksum_sha256)
+        and type(parse_attempt) is int
+        and all(isinstance(registered, str) and bool(registered) and expected == registered
+                for expected, registered in source_binding)
+    )
+
+
+def export_table_value_mineru_result_to_path(
+    job: DocumentJobRecord,
+    raw_file: DocumentFileRecord,
+    *,
+    target_path: Path,
+    job_repository: DocumentJobRepositoryProtocol,
+    file_repository: DocumentFileRepositoryProtocol,
+    file_service: FileUploadService,
+) -> bool:
+    """流式导出实际 ZIP 到目标路径并在两侧复核绑定与完整性，避免 256 MiB 整包入内存。"""
+    snapshot = raw_file.model_copy(deep=True)
+    ensure_table_value_mineru_result_current(
+        job, snapshot, job_repository=job_repository, file_repository=file_repository,
+    )
+    source_pair_eligible = _validate_table_value_source_binding(job, snapshot)
+    size_bytes, actual_sha256 = file_service.export_file_to_path(snapshot, target_path)
+    try:
+        ensure_table_value_mineru_result_current(
+            job, snapshot, job_repository=job_repository, file_repository=file_repository,
+        )
+        if (size_bytes != snapshot.size_bytes
+                or snapshot.checksum_sha256 is not None and actual_sha256 != snapshot.checksum_sha256):
+            raise _input_failure("mineru_raw_result_content_mismatch")
+    except BaseException:
+        target_path.unlink(missing_ok=True)
+        raise
+    return source_pair_eligible
+
+
 def read_table_value_mineru_result(
     job: DocumentJobRecord,
     raw_file: DocumentFileRecord,
@@ -64,16 +119,7 @@ def read_table_value_mineru_result(
     ensure_table_value_mineru_result_current(
         job, snapshot, job_repository=job_repository, file_repository=file_repository,
     )
-    metadata = snapshot.metadata
-    source_binding = (
-        (job.source_file_id, metadata.get("source_file_id")),
-        (job.mineru_batch_id, metadata.get("mineru_batch_id")),
-        (job.mineru_data_id, metadata.get("mineru_data_id")),
-    )
-    parse_attempt = metadata.get("retry_count")
-    if (any(expected and registered and expected != registered for expected, registered in source_binding)
-            or type(parse_attempt) is int and not 0 <= parse_attempt <= job.retry_count):
-        raise _input_failure("mineru_raw_result_binding_mismatch")
+    source_pair_eligible = _validate_table_value_source_binding(job, snapshot)
     content = file_service.read_file_content(snapshot)
     ensure_table_value_mineru_result_current(
         job, snapshot, job_repository=job_repository, file_repository=file_repository,
@@ -81,13 +127,7 @@ def read_table_value_mineru_result(
     if (len(content) != snapshot.size_bytes
             or snapshot.checksum_sha256 is not None and checksum(content) != snapshot.checksum_sha256):
         raise _input_failure("mineru_raw_result_content_mismatch")
-    return content, (
-        snapshot.id == job.mineru_raw_result_file_id
-        and bool(snapshot.checksum_sha256)
-        and type(parse_attempt) is int
-        and all(isinstance(registered, str) and bool(registered) and expected == registered
-                for expected, registered in source_binding)
-    )
+    return content, source_pair_eligible
 
 
 def table_value_page_lineage(

@@ -25,7 +25,7 @@ from app.domains.document_jobs.mineru_execution import MinerUExecution
 from app.domains.document_jobs.render_execution import WordRenderExecution
 from app.domains.document_jobs.table_value_column_sources import (
     ensure_table_value_mineru_result_current,
-    read_table_value_mineru_result,
+    export_table_value_mineru_result_to_path,
     table_value_page_lineage,
 )
 from app.domains.document_jobs.translation_execution import (
@@ -348,8 +348,8 @@ class DocumentJobExecutionService:
             }
             try:
                 if bind_values:
-                    raw_bytes, source_pair_eligible = read_table_value_mineru_result(
-                        job, raw_file, job_repository=self.job_repository,
+                    source_pair_eligible = export_table_value_mineru_result_to_path(
+                        job, raw_file, target_path=raw_zip_path, job_repository=self.job_repository,
                         file_repository=self.file_repository, file_service=self.file_service,
                     )
                     if replay is not None and (
@@ -382,10 +382,8 @@ class DocumentJobExecutionService:
                             value_column_frozen_page_equivalence=frozen_equivalence,
                         )
                 else:
-                    raw_bytes = self.file_service.read_file_content(raw_file)
+                    self.file_service.export_file_to_path(raw_file, raw_zip_path)
                     value_column_options = {}
-                raw_zip_path.write_bytes(raw_bytes)
-                del raw_bytes
                 single_column = is_single_column_strategy(
                     normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
                 )

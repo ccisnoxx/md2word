@@ -100,15 +100,18 @@ class MinerUExecution:
             batch_id = job.mineru_batch_id
             if not batch_id:
                 source_file = require_uploaded_file(self.file_repository, job.source_file_id)
-                source_path = Path(temp_dir) / source_file.original_filename
-                source_bytes = self.file_service.read_file_content(source_file)
-                source_sha256 = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
+                safe_filename = Path(source_file.original_filename).name
+                if not safe_filename or safe_filename in {".", ".."}:
+                    safe_filename = "source.pdf"
+                temp_root = Path(temp_dir).resolve()
+                source_path = (temp_root / safe_filename).resolve()
+                if source_path.parent != temp_root:
+                    raise ValueError("源文件名非法，拒绝写入临时目录外路径。")
+                # 流式落盘并同步计量体积与摘要，避免将源 PDF 整包载入 Worker 内存。
+                source_size, source_sha256 = self.file_service.export_file_to_path(source_file, source_path)
                 upload_binding = (DocumentJobMinerUUpload(
                     source_file_id=source_file.id, source_pdf_sha256=source_sha256, parse_generation=job.retry_count,
-                ) if (len(source_bytes), source_sha256) == (source_file.size_bytes, source_file.checksum_sha256) else None)
-                # 用同一份已量测的字节创建实际 PUT 读取的私有临时文件。
-                source_path.write_bytes(source_bytes)
-                del source_bytes
+                ) if (source_size, source_sha256) == (source_file.size_bytes, source_file.checksum_sha256) else None)
                 callback = self.settings.mineru_callback_url.strip() or None
                 callback_seed = self._build_callback_seed() if callback else None
                 batch_id, _file_urls = client.upload_files_batch(

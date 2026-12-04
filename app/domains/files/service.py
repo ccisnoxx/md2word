@@ -350,7 +350,7 @@ class FileUploadService:
         return candidate
 
     def read_file_content(self, record: DocumentFileRecord) -> bytes:
-        """读取 document_file 二进制内容，供 Worker 提交源文件和解析中间资产。"""
+        """读取 document_file 二进制内容，供中小资产解析与校验使用。"""
 
         if record.deletion_claim is not None:
             raise ApplicationError("conflict", "文件已预留删除，不能读取。")
@@ -359,6 +359,55 @@ class FileUploadService:
             body = response["Body"]
             return body.read()
         return self.resolve_file_object_path(record).read_bytes()
+
+    def export_file_to_path(self, record: DocumentFileRecord, target_path: Path) -> tuple[int, str]:
+        """按 1 MiB 分块将 document_file 流式导出到目标路径，并同步返回 (size_bytes, sha256)。"""
+
+        if record.deletion_claim is not None:
+            raise ApplicationError("conflict", "文件已预留删除，不能读取。")
+        if target_path.is_symlink():
+            raise ValueError("导出目标路径不能是符号链接。")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        size_bytes = 0
+        opened_target = False
+        try:
+            if record.storage_provider == "s3":
+                response = self._s3_client().get_object(Bucket=record.bucket, Key=record.object_key)
+                body = response["Body"]
+                try:
+                    with target_path.open("wb") as dst:
+                        opened_target = True
+                        iter_chunks = getattr(body, "iter_chunks", None)
+                        if callable(iter_chunks):
+                            for chunk in iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
+                                if not chunk:
+                                    continue
+                                dst.write(chunk)
+                                digest.update(chunk)
+                                size_bytes += len(chunk)
+                        else:
+                            while chunk := body.read(_STREAM_CHUNK_BYTES):
+                                dst.write(chunk)
+                                digest.update(chunk)
+                                size_bytes += len(chunk)
+                finally:
+                    close = getattr(body, "close", None)
+                    if callable(close):
+                        close()
+            else:
+                source_path = self.resolve_file_object_path(record)
+                with source_path.open("rb") as src, target_path.open("wb") as dst:
+                    opened_target = True
+                    while chunk := src.read(_STREAM_CHUNK_BYTES):
+                        dst.write(chunk)
+                        digest.update(chunk)
+                        size_bytes += len(chunk)
+        except BaseException:
+            if opened_target:
+                target_path.unlink(missing_ok=True)
+            raise
+        return size_bytes, f"sha256:{digest.hexdigest()}"
 
     def create_presigned_download_url(self, record: DocumentFileRecord, *, expires_seconds: int) -> str:
         """为 S3 文件生成临时下载 URL；本地存储由 API 路由签发本地 URL。"""
