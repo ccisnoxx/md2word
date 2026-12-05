@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -312,6 +313,95 @@ class StageLeaseExecutionFencingTests(unittest.TestCase):
                     self.assertIsNone(latest.mineru_batch_id)
                 finally:
                     runtime.close()
+
+    def test_ir_conversion_lease_abort_db_read_error_does_not_fail_job(self) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = _make_runtime(
+                tmp,
+                document_job_stage_lease_seconds=90,
+                document_job_stage_lease_renew_interval_seconds=0,
+            )
+            try:
+                raw_file = runtime.file_upload_service.register_generated_content(
+                    tenant_id="tenant_default",
+                    company_id="company_default",
+                    job_id="docjob_ir_abort",
+                    created_by="user_1",
+                    file_type="mineru_raw_result",
+                    filename="mineru_raw_result.zip",
+                    mime_type="application/zip",
+                    content=b"PK\x05\x06" + b"\x00" * 18,
+                )
+                job = runtime.document_job_repository.create_document_job(
+                    _make_job(
+                        job_id="docjob_ir_abort",
+                        status="running",
+                        stage="ir_converting",
+                    ).model_copy(update={"mineru_raw_result_file_id": raw_file.id})
+                )
+                lease_expired = False
+                db_down = False
+                orig_get_job = runtime.document_job_repository.get_document_job
+
+                def _flaky_get_job(job_id: str):
+                    if db_down:
+                        raise ConnectionError("db unavailable during abort")
+                    return orig_get_job(job_id)
+
+                fake_image = SimpleNamespace(
+                    asset_id="img_1",
+                    stored_name="fig1.png",
+                    mime_type="image/png",
+                    content=b"png-bytes",
+                    source_path="images/fig1.png",
+                    block_id="blk_1",
+                    normalized_from=None,
+                    pdf_fallback=None,
+                    page_raster=None,
+                )
+                fake_doc = SimpleNamespace(
+                    metadata=SimpleNamespace(
+                        mineru_validation_input=None,
+                        table_structure_reviews=[],
+                        table_placeholders=[],
+                    ),
+                    assets=[],
+                )
+                fake_result = SimpleNamespace(
+                    document=fake_doc,
+                    validation_report=None,
+                    image_assets=[fake_image],
+                    table_reference_assets=[],
+                    table_placeholder_assets=[],
+                )
+
+                def _convert_zip_and_drop_db(*args, **kwargs):
+                    nonlocal lease_expired, db_down
+                    # 模拟 convert_zip 结束后本地租约越过红线且 DB 断连，验证主动让出不会落入 fail_stage_attempt。
+                    lease_expired = True
+                    db_down = True
+                    return fake_result
+
+                exec_service = runtime.document_job_execution_service
+                with (
+                    patch.object(StageLeaseGuard, "_is_locally_expired", side_effect=lambda: lease_expired),
+                    patch.object(exec_service.document_ir_service, "convert_zip", side_effect=_convert_zip_and_drop_db),
+                    patch.object(runtime.document_job_repository, "get_document_job", side_effect=_flaky_get_job),
+                    patch.object(exec_service.file_service, "register_generated_content") as mock_register,
+                    patch.object(exec_service.lifecycle, "fail_stage_attempt") as mock_fail,
+                ):
+                    returned = exec_service.execute_job(job.id, trace_id="trace-ir-abort")
+
+                mock_register.assert_not_called()
+                mock_fail.assert_not_called()
+                self.assertEqual(returned.status, "running")
+                db_down = False
+                persisted = runtime.document_job_repository.get_document_job(job.id)
+                assert persisted is not None
+                self.assertEqual(persisted.status, "running")
+                self.assertEqual(persisted.stage, "ir_converting")
+            finally:
+                runtime.close()
 
     def test_settings_validation_and_sanitized_summary_include_batch1_fields(self) -> None:
         with self.assertRaises(ValidationError):

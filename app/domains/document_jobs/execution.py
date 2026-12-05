@@ -398,6 +398,15 @@ class DocumentJobExecutionService:
                 guard.close()
                 latest_job = self.job_repository.get_document_job(job.id) or job
                 return self.translation_batches.start_generation(latest_job, trace_id=trace_id)
+
+            def _latest_job_after_abort() -> DocumentJobRecord:
+                """租约失守或停机主动让出时安全回读最新任务，避免 DB 断连二次异常误入 fail_stage_attempt。"""
+
+                try:
+                    return self.job_repository.get_document_job(job.id) or job
+                except Exception:
+                    return job
+
             try:
                 direct = not is_translation_document_job_mode(job.mode)
                 replay = (self.job_repository.get_document_job_table_value_column_replay(job.id, job.retry_count)
@@ -464,7 +473,7 @@ class DocumentJobExecutionService:
                             self.file_service.export_file_to_path(raw_file, raw_zip_path)
                             value_column_options = {}
                         if guard.should_abort():
-                            return self.job_repository.get_document_job(job.id) or job
+                            return _latest_job_after_abort()
                         single_column = is_single_column_strategy(
                             normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
                         )
@@ -507,7 +516,7 @@ class DocumentJobExecutionService:
                 image_file_ids: list[str] = []
                 for image_asset in result.image_assets:
                     if not guard.ensure_lease_active():
-                        return self.job_repository.get_document_job(job.id) or job
+                        return _latest_job_after_abort()
                     image_file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id,
                         company_id=job.company_id,
@@ -541,7 +550,7 @@ class DocumentJobExecutionService:
                             ir_asset.checksum_sha256 = image_file.checksum_sha256
                             break
                 if not guard.ensure_lease_active():
-                    return self.job_repository.get_document_job(job.id) or job
+                    return _latest_job_after_abort()
                 image_archive_file = self._register_image_assets_archive(
                     job,
                     raw_file=raw_file,
@@ -553,7 +562,7 @@ class DocumentJobExecutionService:
                 assets_by_id = {asset.id: asset for asset in result.document.assets}
                 for reference in result.table_reference_assets:
                     if not guard.ensure_lease_active():
-                        return self.job_repository.get_document_job(job.id) or job
+                        return _latest_job_after_abort()
                     reference_file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
                         file_type="image_asset",
@@ -574,7 +583,7 @@ class DocumentJobExecutionService:
 
                 for pending in result.table_placeholder_assets:
                     if not guard.ensure_lease_active():
-                        return self.job_repository.get_document_job(job.id) or job
+                        return _latest_job_after_abort()
                     binding = next(item for item in result.document.metadata.table_placeholders if item.asset_ref == pending.asset_id)
                     file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
@@ -590,7 +599,7 @@ class DocumentJobExecutionService:
                 decode_table_references(document_ir, require_bound=True)
                 decode_placeholders(document_ir, require_bound=True)
                 if not guard.ensure_lease_active():
-                    return self.job_repository.get_document_job(job.id) or job
+                    return _latest_job_after_abort()
                 if is_translation_document_job_mode(job.mode):
                     registered = self._register_source_ir_record(
                         job,
