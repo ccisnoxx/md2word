@@ -123,7 +123,7 @@ class DocumentWorkerEntrypointTests(TestCase):
         for service_name, expected_mem_var, expected_tmpfs_var in (
             ("api", "${MD2WORD_API_MEM_LIMIT:-1g}", "${MD2WORD_API_TMPFS_SIZE:-256m}"),
             ("worker", "${MD2WORD_WORKER_MEM_LIMIT:-3g}", "${MD2WORD_WORKER_TMPFS_SIZE:-512m}"),
-            ("pdf-sandbox", "${MD2WORD_PDF_SANDBOX_MEM_LIMIT:-1536m}", "${MD2WORD_PDF_SANDBOX_TMPFS_SIZE:-512m}"),
+            ("pdf-sandbox", "${MD2WORD_PDF_SANDBOX_MEM_LIMIT:-2g}", "${MD2WORD_PDF_SANDBOX_TMPFS_SIZE:-512m}"),
         ):
             with self.subTest(service=service_name):
                 service = compose["services"][service_name]

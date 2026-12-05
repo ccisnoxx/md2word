@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import io
 import json
+import os
 import tempfile
+from threading import Lock
 import zipfile
 from datetime import timedelta
 from pathlib import Path
@@ -807,22 +809,63 @@ class EagerDocumentTranslationBatchTaskQueue:
         return False
 
 
-class CeleryDocumentJobTaskQueue:
-    """生产 Celery 队列 adapter；实际任务函数在 app.workers.document_tasks。"""
+class _BaseCeleryTaskQueue:
+    """线程安全且 fork 隔离的 Celery 客户端单例基类，避免每次投递/撤回泄漏新连接池。"""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._lock = Lock()
+        self._celery_app: Any | None = None
+        self._owner_pid: int | None = None
+
+    def _get_celery_app(self) -> Any:
+        try:
+            from app.workers.celery_app import create_celery_app
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("Celery 依赖未安装，请先安装 requirements.txt。") from exc
+
+        current_pid = os.getpid()
+        with self._lock:
+            if self._celery_app is not None and self._owner_pid != current_pid:
+                # fork 子进程不得误关父进程已继承的底层 socket，直接丢弃引用重建实例。
+                self._celery_app = None
+                self._owner_pid = None
+            if self._celery_app is None:
+                self._celery_app = create_celery_app(self.settings)
+                self._owner_pid = current_pid
+            return self._celery_app
+
+    def close(self) -> None:
+        """在运行时关闭阶段释放已缓存 Celery 实例的 Broker 连接池。"""
+
+        current_pid = os.getpid()
+        with self._lock:
+            app_instance = self._celery_app
+            owner_pid = self._owner_pid
+            self._celery_app = None
+            self._owner_pid = None
+        if app_instance is None or owner_pid != current_pid:
+            return
+        close_fn = getattr(app_instance, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+class CeleryDocumentJobTaskQueue(_BaseCeleryTaskQueue):
+    """生产 Celery 队列 adapter；实际任务函数在 app.workers.document_tasks。"""
 
     def enqueue(self, job_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
         try:
             from celery.exceptions import CeleryError
             from kombu.exceptions import KombuError, OperationalError
-            from app.workers.celery_app import create_celery_app
         except ModuleNotFoundError as exc:
             raise RuntimeError("Celery 依赖未安装，请先安装 requirements.txt。") from exc
 
         try:
-            celery_app = create_celery_app(self.settings)
+            celery_app = self._get_celery_app()
             task = celery_app.send_task(
                 "document_jobs.run",
                 args=(job_id,),
@@ -839,30 +882,25 @@ class CeleryDocumentJobTaskQueue:
         try:
             from celery.exceptions import CeleryError
             from kombu.exceptions import KombuError, OperationalError
-            from app.workers.celery_app import create_celery_app
-            celery_app = create_celery_app(self.settings)
+            celery_app = self._get_celery_app()
             celery_app.control.revoke(task_id, terminate=False)
             return True
-        except (ModuleNotFoundError, CeleryError, KombuError, OperationalError):
+        except (ModuleNotFoundError, RuntimeError, CeleryError, KombuError, OperationalError):
             return False
 
 
-class CeleryDocumentTranslationBatchTaskQueue:
+class CeleryDocumentTranslationBatchTaskQueue(_BaseCeleryTaskQueue):
     """生产 translation batch Celery 队列 adapter；任务函数在 app.workers.document_tasks。"""
-
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
 
     def enqueue(self, batch_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
         try:
             from celery.exceptions import CeleryError
             from kombu.exceptions import KombuError, OperationalError
-            from app.workers.celery_app import create_celery_app
         except ModuleNotFoundError as exc:
             raise RuntimeError("Celery 依赖未安装，请先安装 requirements.txt。") from exc
 
         try:
-            celery_app = create_celery_app(self.settings)
+            celery_app = self._get_celery_app()
             task = celery_app.send_task(
                 "document_jobs.translate_batch",
                 args=(batch_id,),
@@ -879,9 +917,8 @@ class CeleryDocumentTranslationBatchTaskQueue:
         try:
             from celery.exceptions import CeleryError
             from kombu.exceptions import KombuError, OperationalError
-            from app.workers.celery_app import create_celery_app
-            celery_app = create_celery_app(self.settings)
+            celery_app = self._get_celery_app()
             celery_app.control.revoke(task_id, terminate=False)
             return True
-        except (ModuleNotFoundError, CeleryError, KombuError, OperationalError):
+        except (ModuleNotFoundError, RuntimeError, CeleryError, KombuError, OperationalError):
             return False

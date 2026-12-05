@@ -52,6 +52,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         )
     # 持久化适配器在此构造（测试按 app.main.build_persistence_adapters 替换后端）。
     adapters = build_persistence_adapters(resolved_settings, initialize=initialize)
+    pipeline: Any | None = None
     try:
         platform = build_platform_services(resolved_settings, adapters)
         pipeline = build_document_pipeline(
@@ -62,6 +63,12 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
             run_startup_bootstrap(resolved_settings, platform, pipeline, terminology)
         observability = build_observability_services(resolved_settings, adapters, platform, pipeline)
     except BaseException:
+        if pipeline is not None:
+            for queue in (pipeline.document_job_task_queue, pipeline.translation_batch_task_queue):
+                close_fn = getattr(queue, "close", None)
+                if callable(close_fn):
+                    with suppress(Exception):
+                        close_fn()
         adapters.close()
         raise
     if initialize:
@@ -125,6 +132,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         alert_delivery_provider=observability.alert_delivery_provider,
         secret_resolver=observability.secret_resolver,
         login_rate_limiter=platform.login_rate_limiter,
+        translation_batch_task_queue=pipeline.translation_batch_task_queue,
     )
 
 
@@ -167,7 +175,7 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
                 with suppress(asyncio.CancelledError):
                     await recovery_task
             if owns_runtime:
-                app.state.runtime.persistence_adapters.close()
+                app.state.runtime.close()
 
     docs_enabled = app_runtime.settings.effective_api_docs_enabled
     app = FastAPI(

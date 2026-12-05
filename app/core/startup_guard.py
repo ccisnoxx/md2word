@@ -7,7 +7,7 @@ import hashlib
 import ipaddress
 import os
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from app.core.config import Settings
 
@@ -63,6 +63,7 @@ ALLOWED_EXTERNAL_ENV_KEYS: frozenset[str] = frozenset(
         "OPENAI_USER_AGENT",
         "MINERU_CALLBACK_TOKEN",
         "MINERU_CALLBACK_TOKEN_QUERY_NAME",
+        "PDF_SANDBOX_REQUIRE_TOKEN",
     }
 )
 
@@ -80,6 +81,19 @@ def _secret_fingerprint(value: str) -> str | None:
     return hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:12]
 
 
+def _extract_redis_url_password(raw_url: str) -> tuple[bool, str]:
+    """判断 URL 是否为 Redis 协议并提取解码后的访问密码（绝不返回原 URL 明文）。"""
+
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return False, ""
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"redis", "rediss"}:
+        return False, ""
+    return True, unquote(parsed.password or "")
+
+
 def validate_runtime_guardrails(settings: Settings) -> None:
     """在近生产部署中拦截危险默认配置与占位符凭据；严格模式开启时强制核验生产必需项。"""
 
@@ -92,6 +106,8 @@ def validate_runtime_guardrails(settings: Settings) -> None:
             "请改用 JOBS_ACCESS_MODE=token 或 admin，并配置对应 token。"
         )
 
+    broker_is_redis, broker_password = _extract_redis_url_password(settings.document_jobs_celery_broker_url)
+    result_is_redis, result_password = _extract_redis_url_password(settings.document_jobs_celery_result_backend)
     placeholder_candidates: list[tuple[str, str]] = [
         ("AUTH_JWT_SECRET_KEY", settings.auth_jwt_secret_key),
         ("AUTH_JWT_PREVIOUS_SECRET_KEY", settings.auth_jwt_previous_secret_key),
@@ -99,6 +115,8 @@ def validate_runtime_guardrails(settings: Settings) -> None:
         ("JOBS_ACCESS_TOKEN", settings.jobs_access_token),
         ("JOBS_MYSQL_PASSWORD", settings.jobs_mysql_password),
         ("PDF_SANDBOX_TOKEN", settings.pdf_sandbox_token),
+        ("DOCUMENT_JOBS_CELERY_BROKER_URL", broker_password),
+        ("DOCUMENT_JOBS_CELERY_RESULT_BACKEND", result_password),
     ]
     for env_name, raw_value in placeholder_candidates:
         if _is_placeholder_secret(raw_value):
@@ -116,6 +134,13 @@ def validate_runtime_guardrails(settings: Settings) -> None:
         violations.append("JOBS_REPOSITORY_BACKEND=mysql 时 JOBS_MYSQL_PASSWORD 不能为空")
     if settings.document_jobs_worker_backend != "celery":
         violations.append("DOCUMENT_JOBS_WORKER_BACKEND 必须为 celery")
+    else:
+        if broker_is_redis and not broker_password.strip():
+            violations.append("严格生产模式下 DOCUMENT_JOBS_CELERY_BROKER_URL 使用 Redis 时必须配置非空访问密码")
+        if result_is_redis and not result_password.strip():
+            violations.append(
+                "严格生产模式下 DOCUMENT_JOBS_CELERY_RESULT_BACKEND 使用 Redis 时必须配置非空访问密码"
+            )
     if len(settings.auth_jwt_secret_key.strip()) < 32:
         violations.append("AUTH_JWT_SECRET_KEY 不能为空且长度至少 32 字符")
     if settings.auth_jwt_previous_secret_key.strip() and len(settings.auth_jwt_previous_secret_key.strip()) < 32:
@@ -161,7 +186,9 @@ def validate_runtime_guardrails(settings: Settings) -> None:
             violations.append(
                 f"生产严格模式下 APP_CORS_ORIGINS 仅允许 HTTPS 非本地源，检测到不合规项：{origin}"
             )
-    if settings.pdf_sandbox_backend == "remote" and len(settings.pdf_sandbox_token.strip()) < 16:
+    if settings.pdf_sandbox_backend != "remote":
+        violations.append("严格生产模式下 PDF_SANDBOX_BACKEND 必须为 remote")
+    elif len(settings.pdf_sandbox_token.strip()) < 16:
         violations.append("PDF_SANDBOX_BACKEND=remote 时必须配置 PDF_SANDBOX_TOKEN（至少 16 位 ASCII 字符）")
 
     if violations:
@@ -228,6 +255,8 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "pdf_sandbox_backend": settings.pdf_sandbox_backend,
         "pdf_sandbox_url_configured": bool(settings.pdf_sandbox_url.strip()),
         "pdf_sandbox_token_configured": bool(settings.pdf_sandbox_token.strip()),
+        "celery_broker_auth_configured": bool(_extract_redis_url_password(settings.document_jobs_celery_broker_url)[1].strip()),
+        "translation_provider_allowed_private_hosts_count": len(settings.parsed_translation_provider_allowed_private_hosts),
         "startup_recovery_mode": settings.startup_recovery_mode,
         "startup_recovery_gate_ready": settings.startup_recovery_gate_ready,
     }

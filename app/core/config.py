@@ -165,6 +165,10 @@ class Settings(BaseSettings):
     document_jobs_celery_worker_concurrency: int = Field(default=2, ge=1, le=32)
     document_jobs_celery_worker_max_tasks_per_child: int = Field(default=50, ge=0, le=10_000)
     document_jobs_celery_worker_max_memory_per_child_kb: int = Field(default=1_048_576, ge=0, le=16_777_216)
+    document_jobs_celery_socket_timeout_seconds: float = Field(default=10.0, gt=0, le=300.0)
+    document_jobs_celery_socket_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60.0)
+    document_jobs_celery_health_check_interval_seconds: int = Field(default=30, ge=0, le=300)
+    health_write_probe_cache_ttl_seconds: float = Field(default=5.0, ge=0.0, le=60.0)
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
     translation_provider_batch_max_attempts: int = 2
@@ -231,6 +235,7 @@ class Settings(BaseSettings):
     mineru_upload_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn,aliyuncs.com"
     mineru_upload_trust_env: bool = False
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
+    mineru_result_download_total_timeout_seconds: float = Field(default=600.0, gt=0, le=3600.0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
     # 生产/公开部署严格启动护栏开关：默认 false 保持既有就绪测试兼容，.env.example 默认 true 供生产启用。
     production_strict_config_guard: bool = False
@@ -240,6 +245,10 @@ class Settings(BaseSettings):
     translation_provider_backend: Literal["disabled", "openai_compatible"] = "disabled"
     translation_provider_timeout_seconds: float = 120.0
     translation_provider_max_output_tokens: int = 12000
+    # 仅由只读运维环境变量显式放行内网/私有模型主机（逗号分隔主机名或 IP），Web UI 不可绕过 SSRF 护栏。
+    translation_provider_allowed_private_hosts: str = ""
+    # 限制单次翻译 Provider 响应体字节上限（默认 8 MiB），防止恶意/异常上游撑爆 Worker 内存。
+    translation_provider_max_response_bytes: int = Field(default=8_388_608, ge=65_536, le=67_108_864)
     # 表格翻译上下文三态策略：默认 best_effort（单表异常/超预算仅跳过该表上下文，不拖垮整份文档）。
     translation_table_context_mode: Literal["off", "best_effort", "strict"] = "best_effort"
     # 兼容旧布尔环境变量：仅当未显式设置 translation_table_context_mode 时生效（true -> best_effort, false -> off）。
@@ -404,6 +413,17 @@ class Settings(BaseSettings):
         if self.app_enable_api_docs is not None:
             return self.app_enable_api_docs
         return not self.production_like
+
+    @property
+    def parsed_translation_provider_allowed_private_hosts(self) -> tuple[str, ...]:
+        """解析运维显式放行的私有翻译模型主机白名单（去重小写）。"""
+
+        hosts: list[str] = []
+        for raw_item in self.translation_provider_allowed_private_hosts.split(","):
+            normalized = raw_item.strip().lower().strip("[]").rstrip(".")
+            if normalized and normalized not in hosts:
+                hosts.append(normalized)
+        return tuple(hosts)
 
     @property
     def bundled_template_seed(self) -> BundledTemplateSeed | None:

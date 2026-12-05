@@ -82,3 +82,19 @@ class AppRuntime:
     alert_delivery_provider: Any | None = None
     secret_resolver: Any | None = None
     login_rate_limiter: Any | None = None
+    translation_batch_task_queue: Any | None = None
+
+    def close(self) -> None:
+        """统一释放运行时持有的持久化连接池与外部任务队列连接池。"""
+
+        for resource in (
+            self.document_job_task_queue,
+            self.translation_batch_task_queue,
+            self.persistence_adapters,
+        ):
+            close_fn = getattr(resource, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

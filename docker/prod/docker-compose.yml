@@ -1,6 +1,12 @@
 # docker/prod/docker-compose.yml: P0 生产环境编排，运行配置统一来自仓库根目录 .env。
 name: md2word-p0
 
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "${MD2WORD_LOG_MAX_SIZE:-20m}"
+    max-file: "${MD2WORD_LOG_MAX_FILE:-5}"
+
 services:
   api:
     build:
@@ -46,6 +52,7 @@ services:
     pids_limit: ${MD2WORD_API_PIDS_LIMIT:-256}
     mem_limit: ${MD2WORD_API_MEM_LIMIT:-1g}
     cpus: ${MD2WORD_API_CPUS:-2.0}
+    logging: *default-logging
     restart: unless-stopped
     healthcheck:
       test:
@@ -68,6 +75,9 @@ services:
     environment:
       # 将 MinerU 大包下载、解压与裁图临时目录定向到磁盘卷，避免撑爆 RAM-backed /tmp tmpfs。
       TMPDIR: /app/var/tmp
+      # Worker 不承载登录态校验，清空账号文件变量以避免挂载 auth_internal_users.json。
+      AUTH_INTERNAL_USERS_FILE: ""
+      AUTH_INTERNAL_USERS_JSON: ""
     depends_on:
       mysql:
         condition: service_healthy
@@ -75,9 +85,10 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+      pdf-sandbox:
+        condition: service_healthy
     volumes:
       - md2word-var:/app/var
-      - ../../deploy/auth_internal_users.json:/app/deploy/auth_internal_users.json:ro
     networks:
       - default
       - pdf-sandbox-internal
@@ -91,7 +102,20 @@ services:
     pids_limit: ${MD2WORD_WORKER_PIDS_LIMIT:-256}
     mem_limit: ${MD2WORD_WORKER_MEM_LIMIT:-3g}
     cpus: ${MD2WORD_WORKER_CPUS:-2.0}
+    logging: *default-logging
     restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from pathlib import Path; import redis; from app.core.config import Settings; assert 'run_document_worker.py' in Path('/proc/1/cmdline').read_text(errors='ignore'); r = redis.Redis.from_url(Settings().document_jobs_celery_broker_url, socket_timeout=2, socket_connect_timeout=2); assert r.ping()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   pdf-sandbox:
     # 独立无密 PDF 转换沙箱：复用同版本镜像，零 .env、零持久化卷、零外网出口、零宿主机端口暴露。
@@ -110,10 +134,12 @@ services:
       ]
     environment:
       TMPDIR: /tmp
-      PDF_SANDBOX_TOKEN: ${PDF_SANDBOX_TOKEN:-}
+      PDF_SANDBOX_REQUIRE_TOKEN: "true"
+      PDF_SANDBOX_TOKEN: ${PDF_SANDBOX_TOKEN:?PDF_SANDBOX_TOKEN is required}
       PDF_SANDBOX_MAX_REQUEST_BYTES: ${PDF_SANDBOX_MAX_REQUEST_BYTES:-134217728}
-      PDF_SANDBOX_MAX_CONCURRENCY: ${PDF_SANDBOX_MAX_CONCURRENCY:-4}
-      POPPLER_LINUX_MAX_MEMORY_BYTES: ${POPPLER_LINUX_MAX_MEMORY_BYTES:-2147483648}
+      PDF_SANDBOX_MAX_CONCURRENCY: ${PDF_SANDBOX_MAX_CONCURRENCY:-2}
+      # 单子进程 768 MiB × 2 并发 = 1.5 GiB < 2 GiB 容器上限，避免并发触发 cgroup OOM Kill。
+      POPPLER_LINUX_MAX_MEMORY_BYTES: ${POPPLER_LINUX_MAX_MEMORY_BYTES:-805306368}
     networks:
       - pdf-sandbox-internal
     read_only: true
@@ -124,8 +150,9 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=${MD2WORD_PDF_SANDBOX_TMPFS_SIZE:-512m}
     pids_limit: ${MD2WORD_PDF_SANDBOX_PIDS_LIMIT:-128}
-    mem_limit: ${MD2WORD_PDF_SANDBOX_MEM_LIMIT:-1536m}
+    mem_limit: ${MD2WORD_PDF_SANDBOX_MEM_LIMIT:-2g}
     cpus: ${MD2WORD_PDF_SANDBOX_CPUS:-1.5}
+    logging: *default-logging
     restart: unless-stopped
     healthcheck:
       test:
@@ -142,14 +169,33 @@ services:
 
   redis:
     image: docker.io/library/redis@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
-    command: ["redis-server", "--appendonly", "yes"]
+    # 直接以官方 redis:7-alpine 镜像内置 redis(999:1000) 非 root 身份运行，匹配 /data 卷属主并完整兼容 cap_drop: [ALL]。
+    user: "999:1000"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      MD2WORD_REDIS_MAXMEMORY: ${MD2WORD_REDIS_MAXMEMORY:-256mb}
+    # 生产队列必须开启密码与 maxmemory noeviction，防止匿名访问或 LRU 驱逐丢失任务消息。
+    command:
+      [
+        "sh",
+        "-c",
+        "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\" --maxmemory \"$$MD2WORD_REDIS_MAXMEMORY\" --maxmemory-policy noeviction",
+      ]
     volumes:
       - md2word-redis:/data
     networks:
       - default
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: ${MD2WORD_REDIS_PIDS_LIMIT:-128}
+    mem_limit: ${MD2WORD_REDIS_MEM_LIMIT:-384m}
+    cpus: ${MD2WORD_REDIS_CPUS:-1.0}
+    logging: *default-logging
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -qx PONG"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -171,9 +217,10 @@ services:
       - md2word-mysql:/var/lib/mysql
     networks:
       - default
+    logging: *default-logging
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysqladmin ping -h 127.0.0.1 -uroot --silent"]
       interval: 10s
       timeout: 5s
       retries: 20

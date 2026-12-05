@@ -28,14 +28,30 @@ def _task_runtime(_pid: int) -> AppRuntime:
     return runtime
 
 
+def _close_runtime(runtime: object) -> None:
+    """释放运行时持有的队列与持久化连接池；兼容测试桩对象。"""
+
+    if isinstance(runtime, AppRuntime):
+        runtime.close()
+        return
+    for attr in ("document_job_task_queue", "translation_batch_task_queue", "persistence_adapters"):
+        resource = getattr(runtime, attr, None)
+        close_fn = getattr(resource, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
 @worker_process_shutdown.connect(weak=False)
 def _close_task_runtime(**_kwargs) -> None:
-    """Worker 子进程退出时释放当前进程持有的持久化连接池。"""
+    """Worker 子进程退出时释放当前进程持有的持久化与队列连接池。"""
 
     runtime = _ACTIVE_TASK_RUNTIMES.pop(getpid(), None)
     _task_runtime.cache_clear()
     if runtime is not None:
-        runtime.persistence_adapters.close()
+        _close_runtime(runtime)
 
 
 @celery_app.task(name="document_jobs.ping")
@@ -95,5 +111,5 @@ def recover_mineru_polling_jobs(sender=None, **_kwargs) -> None:
             snapshot.duration_ms,
         )
     finally:
-        # 主进程恢复完成后立即释放连接池，避免 prefork 子进程继承活跃 MySQL socket fd。
-        runtime.persistence_adapters.close()
+        # 主进程恢复完成后立即释放连接池，避免 prefork 子进程继承活跃 MySQL/Redis socket fd。
+        _close_runtime(runtime)

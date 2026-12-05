@@ -55,6 +55,7 @@ class DocumentPipeline:
     word_preview_service: DocumentJobPreviewService
     document_job_execution_service: DocumentJobExecutionService
     document_job_task_queue: Any | None
+    translation_batch_task_queue: Any | None
     document_job_recovery_service: DocumentJobRecoveryService
     document_job_use_cases: DocumentJobUseCases
     document_job_incident_service: DocumentJobIncidentService
@@ -231,6 +232,7 @@ def build_document_pipeline(
         word_preview_service=word_preview_service,
         document_job_execution_service=document_job_execution_service,
         document_job_task_queue=document_job_task_queue,
+        translation_batch_task_queue=translation_batch_task_queue,
         document_job_recovery_service=document_job_recovery_service,
         document_job_use_cases=document_job_use_cases,
         document_job_incident_service=DocumentJobIncidentService(

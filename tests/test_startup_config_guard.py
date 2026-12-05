@@ -42,6 +42,10 @@ class StartupConfigGuardTests(unittest.TestCase):
             "auth_login_rate_limit_enabled": True,
             "auth_login_trusted_proxies": "127.0.0.1",
             "app_cors_origins": "https://md2word.example.com",
+            "document_jobs_celery_broker_url": "redis://:RedisProdSecret1234@redis:6379/0",
+            "pdf_sandbox_backend": "remote",
+            "pdf_sandbox_url": "http://pdf-sandbox:8090",
+            "pdf_sandbox_token": "SandboxSecretToken123456",
         }
         kwargs.update(overrides)
         return Settings(**kwargs)
@@ -98,8 +102,20 @@ class StartupConfigGuardTests(unittest.TestCase):
                 ({"auth_login_trusted_proxies": ","}, "AUTH_LOGIN_TRUSTED_PROXIES"),
                 ({"auth_login_trusted_proxies": " , , "}, "AUTH_LOGIN_TRUSTED_PROXIES"),
                 (
+                    {"pdf_sandbox_backend": "local"},
+                    "PDF_SANDBOX_BACKEND",
+                ),
+                (
                     {"pdf_sandbox_backend": "remote", "pdf_sandbox_url": "http://pdf-sandbox:8090", "pdf_sandbox_token": ""},
                     "PDF_SANDBOX_TOKEN",
+                ),
+                (
+                    {"document_jobs_celery_broker_url": "redis://redis:6379/0"},
+                    "DOCUMENT_JOBS_CELERY_BROKER_URL",
+                ),
+                (
+                    {"document_jobs_celery_result_backend": "redis://redis:6379/1"},
+                    "DOCUMENT_JOBS_CELERY_RESULT_BACKEND",
                 ),
             )
             for overrides, expected_token in cases:
