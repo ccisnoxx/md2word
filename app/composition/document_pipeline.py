@@ -209,6 +209,7 @@ def build_document_pipeline(
         adapters.document_job_event_repository,
         adapters.document_job_callback_message_store,
         document_job_task_queue,
+        translation_batch_repository=adapters.document_job_translation_batch_repository,
         coordination_lock_repository=adapters.file_retention_cleanup_lock_repository,
         event_failure_tracker=job_event_failure_tracker,
     )

@@ -289,6 +289,7 @@ def retry_job(
     updated = patched_job(
         job,
         {
+            "dispatched_task_id": None,
             **patch,
             "prepared_result": None,
             "cancellation_settlement": None,

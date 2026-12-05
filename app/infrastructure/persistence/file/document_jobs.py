@@ -39,6 +39,7 @@ from app.domains.document_jobs.stage_lease import (
     merge_stage_lease_payload,
     release_stage_lease,
     renew_stage_lease,
+    to_utc,
 )
 from app.domains.document_jobs.delivery_state import backfill_document_job_state_payload
 from app.domains.document_jobs.list_query import DocumentJobListQuery, DocumentJobListResult, query_document_job_records
@@ -50,6 +51,7 @@ from app.domains.document_jobs.event_telemetry import (
 from app.domains.document_jobs.repository import (
     PendingJobEvents,
     TranslationBatchTreeInvalidError,
+    UNSET_EXPECTED_FIELD,
     reduce_translation_batch_generation,
     reducer_blocks_result_promotion,
     resolve_pending_job_events,
@@ -949,6 +951,7 @@ class FileDocumentJobTranslationBatchRepository:
         expected_attempt_count: int,
         provider_call_budget: int,
         expected_plans: Sequence[Any],
+        dispatched_task_id: str | None = None,
     ) -> DocumentJobTranslationBatchRecord | None:
         existing = self.get_translation_batch(batch_id)
         if existing is None:
@@ -980,9 +983,11 @@ class FileDocumentJobTranslationBatchRepository:
                 or sum(max(0, item.attempt_count) for item in batches) >= provider_call_budget
             ):
                 return None
+            now = utc_now()
             updated = self._updated_record(current, {
                 "status": "queued", "lease_owner": None, "leased_at": None,
-                "lease_expires_at": None,
+                "lease_expires_at": None, "dispatched_task_id": dispatched_task_id,
+                "updated_at": now,
             })
             self._write_record(updated)
             return updated
@@ -1207,6 +1212,8 @@ class FileDocumentJobTranslationBatchRepository:
         expected_generation: int,
         expected_attempt_count: int | None = None,
         expected_lease_owner: str | None = None,
+        expected_dispatched_task_id: Any = UNSET_EXPECTED_FIELD,
+        require_updated_before: datetime | None = None,
         expected_job_id: str | None = None,
         expected_job_status: set[str] | None = None,
         expected_job_stages: set[str] | None = None,
@@ -1235,6 +1242,14 @@ class FileDocumentJobTranslationBatchRepository:
                 or current.status not in allowed_statuses
                 or (expected_attempt_count is not None and current.attempt_count != expected_attempt_count)
                 or (expected_lease_owner is not None and current.lease_owner != expected_lease_owner)
+                or (
+                    expected_dispatched_task_id is not UNSET_EXPECTED_FIELD
+                    and current.dispatched_task_id != expected_dispatched_task_id
+                )
+                or (
+                    require_updated_before is not None
+                    and to_utc(current.updated_at) > to_utc(require_updated_before)
+                )
             ):
                 return None
             if expected_plans is not None:

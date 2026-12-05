@@ -20,7 +20,10 @@ from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.event_telemetry import JobEventFailureTracker
 from app.domains.document_jobs.execution_support import (
     DocumentJobLifecycle,
+    build_document_job_task_id,
+    build_translation_batch_task_id,
     document_ir_layout_metadata,
+    enqueue_with_task_id,
     require_uploaded_file,
 )
 from app.domains.document_jobs.preview import DocumentJobPreviewService
@@ -71,7 +74,14 @@ _VALUE_COLUMN_OBSERVATION_SECONDS = 60.0
 class DocumentJobTaskQueueProtocol(Protocol):
     """document_jobs 后台任务投递端口；业务幂等性由 job_id 执行骨架保证。"""
 
-    def enqueue(self, job_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
+    def enqueue(
+        self,
+        job_id: str,
+        *,
+        trace_id: str | None,
+        run_inline: bool = True,
+        task_id: str | None = None,
+    ) -> str | None:
         """投递一个按 job_id 执行的后台任务，返回底层队列任务 ID。"""
 
 
@@ -453,7 +463,7 @@ class DocumentJobExecutionService:
                         else:
                             self.file_service.export_file_to_path(raw_file, raw_zip_path)
                             value_column_options = {}
-                        if guard.lease_lost.is_set():
+                        if guard.should_abort():
                             return self.job_repository.get_document_job(job.id) or job
                         single_column = is_single_column_strategy(
                             normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
@@ -496,7 +506,7 @@ class DocumentJobExecutionService:
 
                 image_file_ids: list[str] = []
                 for image_asset in result.image_assets:
-                    if guard.lease_lost.is_set():
+                    if guard.should_abort():
                         return self.job_repository.get_document_job(job.id) or job
                     image_file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id,
@@ -530,7 +540,7 @@ class DocumentJobExecutionService:
                             ir_asset.mime_type = image_file.mime_type
                             ir_asset.checksum_sha256 = image_file.checksum_sha256
                             break
-                if guard.lease_lost.is_set():
+                if guard.should_abort():
                     return self.job_repository.get_document_job(job.id) or job
                 image_archive_file = self._register_image_assets_archive(
                     job,
@@ -542,7 +552,7 @@ class DocumentJobExecutionService:
                 # QA 图只由 IR 引用，不能混入渲染图片列表、资源包或主记录 image_asset_file_ids。
                 assets_by_id = {asset.id: asset for asset in result.document.assets}
                 for reference in result.table_reference_assets:
-                    if guard.lease_lost.is_set():
+                    if guard.should_abort():
                         return self.job_repository.get_document_job(job.id) or job
                     reference_file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
@@ -563,7 +573,7 @@ class DocumentJobExecutionService:
                     asset.mime_type, asset.checksum_sha256 = reference_file.mime_type, reference_file.checksum_sha256
 
                 for pending in result.table_placeholder_assets:
-                    if guard.lease_lost.is_set():
+                    if guard.should_abort():
                         return self.job_repository.get_document_job(job.id) or job
                     binding = next(item for item in result.document.metadata.table_placeholders if item.asset_ref == pending.asset_id)
                     file = self.file_service.register_generated_content(
@@ -932,10 +942,17 @@ class EagerDocumentJobTaskQueue:
     def __init__(self, execution_service: DocumentJobExecutionService) -> None:
         self.execution_service = execution_service
 
-    def enqueue(self, job_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
+    def enqueue(
+        self,
+        job_id: str,
+        *,
+        trace_id: str | None,
+        run_inline: bool = True,
+        task_id: str | None = None,
+    ) -> str | None:
         if run_inline:
             self.execution_service.execute_job(job_id, trace_id=trace_id)
-        return f"eager:{job_id}"
+        return task_id or f"eager:{job_id}"
 
     def revoke(self, task_id: str) -> bool:
         """同步队列无待消费 Broker 排队任务，返回 False 表示无须撤回。"""
@@ -948,10 +965,17 @@ class EagerDocumentTranslationBatchTaskQueue:
     def __init__(self, execution_service: DocumentJobExecutionService) -> None:
         self.execution_service = execution_service
 
-    def enqueue(self, batch_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
+    def enqueue(
+        self,
+        batch_id: str,
+        *,
+        trace_id: str | None,
+        run_inline: bool = True,
+        task_id: str | None = None,
+    ) -> str | None:
         if run_inline:
             self.execution_service.translation_batches.execute_translation_batch(batch_id, trace_id=trace_id)
-        return f"eager-translation-batch:{batch_id}"
+        return task_id or f"eager-translation-batch:{batch_id}"
 
     def revoke(self, task_id: str) -> bool:
         """同步队列无待消费 Broker 排队批次，返回 False。"""
@@ -1006,13 +1030,21 @@ class _BaseCeleryTaskQueue:
 class CeleryDocumentJobTaskQueue(_BaseCeleryTaskQueue):
     """生产 Celery 队列 adapter；实际任务函数在 app.workers.document_tasks。"""
 
-    def enqueue(self, job_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
+    def enqueue(
+        self,
+        job_id: str,
+        *,
+        trace_id: str | None,
+        run_inline: bool = True,
+        task_id: str | None = None,
+    ) -> str | None:
         try:
             from celery.exceptions import CeleryError
             from kombu.exceptions import KombuError, OperationalError
         except ModuleNotFoundError as exc:
             raise RuntimeError("Celery 依赖未安装，请先安装 requirements.txt。") from exc
 
+        resolved_task_id = task_id or build_document_job_task_id(job_id)
         try:
             celery_app = self._get_celery_app()
             task = celery_app.send_task(
@@ -1020,7 +1052,7 @@ class CeleryDocumentJobTaskQueue(_BaseCeleryTaskQueue):
                 args=(job_id,),
                 kwargs={"trace_id": trace_id},
                 queue=self.settings.document_jobs_celery_queue,
-                task_id=f"document-job-{job_id}",
+                task_id=resolved_task_id,
             )
         except (CeleryError, KombuError, OperationalError) as exc:
             raise RuntimeError(f"Celery 任务投递失败: {exc}") from exc
@@ -1041,13 +1073,21 @@ class CeleryDocumentJobTaskQueue(_BaseCeleryTaskQueue):
 class CeleryDocumentTranslationBatchTaskQueue(_BaseCeleryTaskQueue):
     """生产 translation batch Celery 队列 adapter；任务函数在 app.workers.document_tasks。"""
 
-    def enqueue(self, batch_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
+    def enqueue(
+        self,
+        batch_id: str,
+        *,
+        trace_id: str | None,
+        run_inline: bool = True,
+        task_id: str | None = None,
+    ) -> str | None:
         try:
             from celery.exceptions import CeleryError
             from kombu.exceptions import KombuError, OperationalError
         except ModuleNotFoundError as exc:
             raise RuntimeError("Celery 依赖未安装，请先安装 requirements.txt。") from exc
 
+        resolved_task_id = task_id or build_translation_batch_task_id(batch_id)
         try:
             celery_app = self._get_celery_app()
             task = celery_app.send_task(
@@ -1055,7 +1095,7 @@ class CeleryDocumentTranslationBatchTaskQueue(_BaseCeleryTaskQueue):
                 args=(batch_id,),
                 kwargs={"trace_id": trace_id},
                 queue=self.settings.document_jobs_translation_batch_celery_queue,
-                task_id=f"document-translation-batch-{batch_id}",
+                task_id=resolved_task_id,
             )
         except (CeleryError, KombuError, OperationalError) as exc:
             raise RuntimeError(f"Celery 任务投递失败: {exc}") from exc

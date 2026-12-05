@@ -134,6 +134,10 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
   - `DOCUMENT_JOB_STAGE_LEASE_SECONDS`（默认 `90`，范围 `15..900`）：单阶段执行租约 TTL（秒），控制 Worker 异常退出后的最长接管等待窗口。
   - `DOCUMENT_JOB_STAGE_LEASE_RENEW_INTERVAL_SECONDS`（默认 `30`，范围 `0..300`）：后台心跳续租间隔（秒），设为 `0` 时关闭后台心跳线程；非零时在 `Settings` 构造期强制校验严格小于 `DOCUMENT_JOB_STAGE_LEASE_SECONDS`。
   - `DOCUMENT_JOB_STAGE_LEASE_RETRY_MAX_DELAY_SECONDS`（默认 `30`，范围 `5..300`）：Celery 命中活跃阶段租约让出后的单次续投延时上限（秒）；三项配置均纳入 `build_sanitized_startup_config_summary()` 脱敏启动摘要。测试：`tests/test_document_job_stage_lease.py`、`tests/test_startup_config_guard.py`。
+- **第三批 A：低频周期扫尾、翻译 `queued` 滞留回收与 Worker 优雅停机配置（`app/core/config.py` / `app/core/startup_guard.py` / `docker/prod/docker-compose.yml` / `.env.example`）**：
+  - `TRANSLATION_BATCH_QUEUED_STALE_SECONDS`（默认 `120`，`0` 关闭或 `30..86400`）：翻译批次滞留 `queued` 自动回退 `pending` 的超时阈值。
+  - `PERIODIC_RECOVERY_SWEEP_ENABLED`（默认 `true`）、`PERIODIC_RECOVERY_SWEEP_INTERVAL_SECONDS`（默认 `60`，`0` 关闭或 `15..3600`）、`PERIODIC_RECOVERY_SWEEP_LOCK_TTL_SECONDS`（默认 `120`）、`PERIODIC_RECOVERY_SWEEP_COOLDOWN_SECONDS`（默认 `45`）、`PERIODIC_RECOVERY_SWEEP_QUEUED_GRACE_SECONDS`（默认 `60`）与 `PERIODIC_RECOVERY_SWEEP_MAX_JOBS_PER_RUN`（默认 `100`）：控制 API `lifespan` 中受集群锁保护的低频守护线程 `md2word-periodic-recovery-sweeper`（仅在 `document_jobs_worker_backend="celery"` 且未禁用启动恢复时自启），关闭时复用 `STARTUP_RECOVERY_SHUTDOWN_TIMEOUT_SECONDS` 协作 `join`，状态摘要经 `PeriodicRecoverySweepStateTracker` 只读透出至 `/health/ready`；上述参数均纳入 `build_sanitized_startup_config_summary()` 脱敏摘要。
+  - `MD2WORD_WORKER_STOP_GRACE_PERIOD`（默认 `120s`）：生产 Compose `worker` 服务的容器停机宽限期，与 `prefork` 跨进程停机标记文件协作释放租约。测试：`tests/test_document_job_async_resilience_batch3a.py`、`tests/test_startup_config_guard.py`。
 
 ## API 初始化和 Worker 装配
 

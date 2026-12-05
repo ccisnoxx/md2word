@@ -6,6 +6,8 @@ import hashlib
 import logging
 from typing import Any
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.execution_support import DocumentJobLifecycle, require_uploaded_file
 from app.domains.document_jobs.models import DocumentJobRecord
@@ -101,6 +103,8 @@ class WordResultFinalizer:
             if verified_report is not None:
                 recheck_verified_report(verified_report, file_repository=self.file_repository,
                                         job_repository=self.job_repository)
+        except SoftTimeLimitExceeded:
+            return self.lifecycle.mark_timed_out(job, trace_id=trace_id)
         except Exception as exc:
             return self.lifecycle.mark_failed(job,
                 failed_stage="quality_checking" if isinstance(exc, (TablePlaceholderError, DocumentIntegrityError, TableEvidenceError)) else "uploading",

@@ -21,6 +21,8 @@ from app.domains.document_jobs.models import (
 )
 from app.domains.document_jobs.stage_lease import StageLeaseClaimResult
 
+UNSET_EXPECTED_FIELD = object()
+
 if TYPE_CHECKING:
     from app.domains.document_jobs.list_query import DocumentJobListQuery, DocumentJobListResult
     from app.domains.document_jobs.workflow import TranslationGenerationSummary, TranslationRootPlan
@@ -442,6 +444,8 @@ class DocumentJobTranslationBatchRepositoryProtocol(Protocol):
         expected_generation: int,
         expected_attempt_count: int | None = None,
         expected_lease_owner: str | None = None,
+        expected_dispatched_task_id: Any = UNSET_EXPECTED_FIELD,
+        require_updated_before: datetime | None = None,
         expected_job_id: str | None = None,
         expected_job_status: set[str] | None = None,
         expected_job_stages: set[str] | None = None,
@@ -472,6 +476,7 @@ class DocumentJobTranslationBatchRepositoryProtocol(Protocol):
         expected_attempt_count: int,
         provider_call_budget: int,
         expected_plans: Sequence["TranslationRootPlan"],
+        dispatched_task_id: str | None = None,
     ) -> DocumentJobTranslationBatchRecord | None: ...
 
     def claim_translation_batch(

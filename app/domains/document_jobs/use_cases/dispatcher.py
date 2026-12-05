@@ -5,7 +5,11 @@ from __future__ import annotations
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
-from app.domains.document_jobs.execution import DocumentJobTaskQueueProtocol
+from app.domains.document_jobs.execution import (
+    DocumentJobTaskQueueProtocol,
+    build_document_job_task_id,
+    enqueue_with_task_id,
+)
 from app.domains.document_jobs.models import DocumentJobRecord
 from app.domains.document_jobs.repository import DocumentJobRepositoryProtocol
 from app.domains.document_jobs.use_cases.events import DocumentJobEventWriter
@@ -29,9 +33,10 @@ class DocumentJobDispatcher:
         self.events = events
 
     def enqueue_created_job(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
-        queued = self.mark_created_job_queued(job, trace_id=trace_id)
+        next_task_id = build_document_job_task_id(job.id, generation=job.retry_count)
+        queued = self.mark_created_job_queued(job, trace_id=trace_id, dispatched_task_id=next_task_id)
         try:
-            self.task_queue.enqueue(queued.id, trace_id=trace_id)
+            enqueue_with_task_id(self.task_queue, queued.id, trace_id=trace_id, task_id=next_task_id)
         except RuntimeError as exc:
             failed = self.mark_enqueue_failed(queued, str(exc), trace_id=trace_id)
             raise ApplicationError(
@@ -40,7 +45,13 @@ class DocumentJobDispatcher:
             ) from exc
         return self.job_repository.get_document_job(job.id) or queued
 
-    def mark_created_job_queued(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
+    def mark_created_job_queued(
+        self,
+        job: DocumentJobRecord,
+        *,
+        trace_id: str | None,
+        dispatched_task_id: str | None = None,
+    ) -> DocumentJobRecord:
         now = utc_now()
         queued = self.job_repository.update_document_job_if_current(
             job.id, allowed_statuses={"pending"}, allowed_stages={"uploaded"},
@@ -59,6 +70,7 @@ class DocumentJobDispatcher:
             status="queued",
             stage="uploaded",
             progress=max(job.progress, 5),
+            dispatched_task_id=dispatched_task_id,
             updated_at=now,
         )
         if queued is None:

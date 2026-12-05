@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import socket
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Event, Lock
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import status
-
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.execution import DocumentJobTaskQueueProtocol
+from app.domains.document_jobs.execution_support import (
+    build_document_job_task_id,
+    enqueue_with_task_id,
+)
 from app.domains.document_jobs.event_telemetry import (
     JobEventFailureTracker,
     record_job_event_write_failure,
@@ -30,8 +33,9 @@ from app.domains.document_jobs.repository import (
     DocumentJobCallbackMessageStoreProtocol,
     DocumentJobEventRepositoryProtocol,
     DocumentJobRepositoryProtocol,
+    DocumentJobTranslationBatchRepositoryProtocol,
 )
-from app.domains.document_jobs.stage_lease import to_utc
+from app.domains.document_jobs.stage_lease import has_active_stage_lease, to_utc
 from app.domains.document_jobs.workflow import ACTIVE_DOCUMENT_JOB_STATUSES, TERMINAL_DOCUMENT_JOB_STATUSES
 from app.domains.files.cleanup_lock import (
     FileRetentionCleanupLockRecord,
@@ -45,6 +49,31 @@ DOCUMENT_JOB_RECOVERY_STALE_SECONDS = 600
 RECENT_PROBLEM_MESSAGE_LIMIT = 5
 STARTUP_RECOVERY_FULL_LOCK_NAME = "document_job_startup_recovery:full"
 STARTUP_RECOVERY_POLLING_LOCK_NAME = "document_job_startup_recovery:worker_polling"
+PERIODIC_RECOVERY_SWEEP_LOCK_NAME = "document_job_periodic_recovery:sweep"
+_PERIODIC_SWEEP_TASK_EPOCH_RE = re.compile(r"-sweep-(\d+)-")
+
+
+def is_periodic_recovery_sweep_active(settings: Settings) -> bool:
+    """统一判断当前运行时是否启用周期扫尾后台循环（与 app.main lifespan 启停条件完全一致）。"""
+
+    return (
+        settings.startup_recovery_mode != "disabled"
+        and settings.document_jobs_worker_backend == "celery"
+        and settings.periodic_recovery_sweep_enabled
+        and settings.periodic_recovery_sweep_interval_seconds > 0
+    )
+
+
+def _parse_periodic_sweep_epoch(dispatched_task_id: str | None) -> int | None:
+    if not dispatched_task_id:
+        return None
+    match = _PERIODIC_SWEEP_TASK_EPOCH_RE.search(dispatched_task_id)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
 def is_mineru_polling_job(settings: Settings, job: DocumentJobRecord) -> bool:
@@ -269,6 +298,121 @@ class StartupRecoveryStateTracker:
             return self._snapshot
 
 
+PeriodicRecoverySweepStatus = Literal["not_started", "running", "succeeded", "degraded", "skipped", "failed"]
+
+
+@dataclass(frozen=True)
+class DocumentJobPeriodicRecoveryResult:
+    """单轮集群锁保护的低频周期扫尾执行摘要。"""
+
+    scanned_jobs: int
+    eligible_jobs: int
+    queued_jobs: int
+    ignored_callback_messages: int
+    failed_jobs: int
+    skipped_reason: str | None = None
+    error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class PeriodicRecoverySweepSnapshot:
+    """周期扫尾运行态只读快照，供 /health/ready 与观测诊断输出。"""
+
+    enabled: bool = True
+    interval_seconds: int = 60
+    status: PeriodicRecoverySweepStatus = "not_started"
+    runs_total: int = 0
+    last_started_at: datetime | None = None
+    last_completed_at: datetime | None = None
+    last_duration_ms: int | None = None
+    scanned_jobs: int = 0
+    eligible_jobs: int = 0
+    queued_jobs: int = 0
+    ignored_callback_messages: int = 0
+    failed_jobs: int = 0
+    skipped_reason: str | None = None
+    error_code: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "interval_seconds": self.interval_seconds,
+            "status": self.status,
+            "runs_total": self.runs_total,
+            "last_started_at": self.last_started_at.isoformat() if self.last_started_at is not None else None,
+            "last_completed_at": self.last_completed_at.isoformat() if self.last_completed_at is not None else None,
+            "last_duration_ms": self.last_duration_ms,
+            "scanned_jobs": self.scanned_jobs,
+            "eligible_jobs": self.eligible_jobs,
+            "queued_jobs": self.queued_jobs,
+            "ignored_callback_messages": self.ignored_callback_messages,
+            "failed_jobs": self.failed_jobs,
+            "skipped_reason": self.skipped_reason,
+            "error_code": self.error_code,
+        }
+
+
+class PeriodicRecoverySweepStateTracker:
+    """线程安全维护当前进程低频周期扫尾状态摘要。"""
+
+    def __init__(self, *, enabled: bool = True, interval_seconds: int = 60) -> None:
+        self._lock = Lock()
+        self._snapshot = PeriodicRecoverySweepSnapshot(
+            enabled=enabled,
+            interval_seconds=interval_seconds,
+            status="not_started",
+        )
+
+    def mark_running(self) -> PeriodicRecoverySweepSnapshot:
+        now = utc_now()
+        with self._lock:
+            self._snapshot = PeriodicRecoverySweepSnapshot(
+                enabled=self._snapshot.enabled,
+                interval_seconds=self._snapshot.interval_seconds,
+                status="running",
+                runs_total=self._snapshot.runs_total,
+                last_started_at=now,
+                last_completed_at=self._snapshot.last_completed_at,
+                last_duration_ms=self._snapshot.last_duration_ms,
+            )
+            return self._snapshot
+
+    def mark_finished(self, result: DocumentJobPeriodicRecoveryResult) -> PeriodicRecoverySweepSnapshot:
+        now = utc_now()
+        with self._lock:
+            started_at = self._snapshot.last_started_at or now
+            duration_ms = max(0, int((now - started_at).total_seconds() * 1000))
+            if result.error_code:
+                resolved_status: PeriodicRecoverySweepStatus = "failed"
+            elif result.skipped_reason:
+                resolved_status = "skipped"
+            elif result.failed_jobs > 0:
+                resolved_status = "degraded"
+            else:
+                resolved_status = "succeeded"
+            self._snapshot = PeriodicRecoverySweepSnapshot(
+                enabled=self._snapshot.enabled,
+                interval_seconds=self._snapshot.interval_seconds,
+                status=resolved_status,
+                runs_total=self._snapshot.runs_total + 1,
+                last_started_at=started_at,
+                last_completed_at=now,
+                last_duration_ms=duration_ms,
+                scanned_jobs=result.scanned_jobs,
+                eligible_jobs=result.eligible_jobs,
+                queued_jobs=result.queued_jobs,
+                ignored_callback_messages=result.ignored_callback_messages,
+                failed_jobs=result.failed_jobs,
+                skipped_reason=result.skipped_reason,
+                error_code=result.error_code,
+            )
+            return self._snapshot
+
+    def snapshot(self) -> PeriodicRecoverySweepSnapshot:
+        with self._lock:
+            return self._snapshot
+
+
 class DocumentJobRecoveryService:
     """收口 document_jobs 任务可靠性和 callback replay 的边界服务。"""
 
@@ -280,7 +424,9 @@ class DocumentJobRecoveryService:
         callback_message_store: DocumentJobCallbackMessageStoreProtocol,
         task_queue: DocumentJobTaskQueueProtocol | None,
         *,
+        translation_batch_repository: DocumentJobTranslationBatchRepositoryProtocol | None = None,
         startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
+        periodic_recovery_tracker: PeriodicRecoverySweepStateTracker | None = None,
         coordination_lock_repository: FileRetentionCleanupLockRepositoryProtocol | None = None,
         event_failure_tracker: JobEventFailureTracker | None = None,
     ) -> None:
@@ -289,8 +435,13 @@ class DocumentJobRecoveryService:
         self.event_repository = event_repository
         self.callback_message_store = callback_message_store
         self.task_queue = task_queue
+        self.translation_batch_repository = translation_batch_repository
         self.startup_recovery_tracker = startup_recovery_tracker or StartupRecoveryStateTracker(
             mode=settings.startup_recovery_mode
+        )
+        self.periodic_recovery_tracker = periodic_recovery_tracker or PeriodicRecoverySweepStateTracker(
+            enabled=is_periodic_recovery_sweep_active(settings),
+            interval_seconds=settings.periodic_recovery_sweep_interval_seconds,
         )
         self.coordination_lock_repository = coordination_lock_repository
         self.event_failure_tracker = event_failure_tracker or JobEventFailureTracker()
@@ -408,7 +559,31 @@ class DocumentJobRecoveryService:
         else:
             if self.task_queue is None:
                 raise ApplicationError("service_unavailable", "document_jobs worker 未启用。")
-            queued_task_id = self.task_queue.enqueue(job.id, trace_id=trace_id, run_inline=run_inline)
+            next_task_id = build_document_job_task_id(job.id, generation=job.retry_count)
+            try:
+                self.job_repository.update_document_job_if_current(
+                    job.id,
+                    allowed_statuses={job.status},
+                    allowed_stages={job.stage},
+                    expected_retry_count=job.retry_count,
+                    keep_stage_lease=True,
+                    dispatched_task_id=next_task_id,
+                )
+            except Exception as record_exc:
+                self.logger.warning(
+                    "[trace_id=%s job_id=%s status=replay_record_task_id_failed error_type=%s] "
+                    "记录 recovery replay dispatched_task_id 失败，将继续按唯一 task_id 投递。",
+                    trace_id,
+                    job.id,
+                    type(record_exc).__name__,
+                )
+            queued_task_id = enqueue_with_task_id(
+                self.task_queue,
+                job.id,
+                trace_id=trace_id,
+                run_inline=run_inline,
+                task_id=next_task_id,
+            )
             if self._record_event(
                 job,
                 event_type="recovery_replay_queued",
@@ -717,6 +892,419 @@ class DocumentJobRecoveryService:
                 failed_jobs=1,
                 error_code=error_code,
             )
+        finally:
+            _release_held_lock(succeeded=False)
+
+    def _has_stale_translation_batches(self, job: DocumentJobRecord, *, now: datetime) -> bool:
+        """检测 translating 阶段是否存在过期 running 批次、滞留 queued 批次或停滞未推进的根计划。"""
+
+        if self.translation_batch_repository is None:
+            return False
+        grace_seconds = self.settings.periodic_recovery_sweep_queued_grace_seconds
+        age_seconds = max(0.0, (now - to_utc(job.updated_at)).total_seconds())
+        batches = [
+            item
+            for item in self.translation_batch_repository.list_translation_batches(
+                job.id,
+                generation=job.retry_count,
+            )
+            if item.generation == job.retry_count and item.status != "split"
+        ]
+        if not batches:
+            return age_seconds >= grace_seconds
+
+        queued_stale_seconds = max(0, int(self.settings.translation_batch_queued_stale_seconds))
+        has_active_healthy = False
+        has_runnable = False
+        for batch in batches:
+            if batch.status == "running":
+                if batch.lease_expires_at is None or to_utc(batch.lease_expires_at) <= now:
+                    return True
+                has_active_healthy = True
+            elif batch.status == "queued":
+                if queued_stale_seconds > 0 and to_utc(batch.updated_at) <= now - timedelta(seconds=queued_stale_seconds):
+                    return True
+                has_active_healthy = True
+            elif batch.status == "pending" or (
+                batch.status == "failed" and batch.retryable and batch.attempt_count < batch.max_attempts
+            ):
+                has_runnable = True
+        if not has_active_healthy and has_runnable:
+            return True
+        if not has_active_healthy and age_seconds >= grace_seconds:
+            return True
+        return False
+
+    def _evaluate_periodic_sweep_reason(
+        self,
+        job: DocumentJobRecord,
+        *,
+        now: datetime,
+        replayable_callbacks: int,
+    ) -> str | None:
+        """周期扫尾专用资格判定（不修改手动 /replay 的 600s 契约）。"""
+
+        if job.is_deleting_or_deleted or job.archived_at is not None:
+            return None
+        if job.status in TERMINAL_DOCUMENT_JOB_STATUSES:
+            return "terminal_callbacks" if replayable_callbacks > 0 else None
+        if job.status not in ACTIVE_DOCUMENT_JOB_STATUSES:
+            return None
+        if has_active_stage_lease(job, now=now):
+            return None
+        grace_seconds = self.settings.periodic_recovery_sweep_queued_grace_seconds
+        age_seconds = max(0.0, (now - to_utc(job.updated_at)).total_seconds())
+        # 通过 dispatched_task_id 中编码的扫尾 UTC 时间戳做跨副本节流，不覆写 job.updated_at 以免致盲滞留告警与 /replay。
+        swept_epoch = _parse_periodic_sweep_epoch(job.dispatched_task_id)
+        if swept_epoch is not None and (now.timestamp() - swept_epoch) < grace_seconds:
+            return None
+        if replayable_callbacks > 0:
+            return "replayable_callbacks"
+        if job.status == "running" and job.timeout_at is not None and to_utc(job.timeout_at) <= now:
+            return "job_timed_out"
+
+        if job.status in {"pending", "queued"}:
+            return "queued_grace_exceeded" if age_seconds >= grace_seconds else None
+
+        # running 且无活跃 stage_lease：按阶段细分判定，避免误干扰正常回调等待或活跃预览。
+        if job.stage == "uploading" and job.word_preview_state is not None:
+            run = job.word_preview_state.current_run
+            if run.status == "running":
+                if (
+                    run.lease_expires_at is not None
+                    and to_utc(run.lease_expires_at) > now
+                    and to_utc(run.run_deadline_at) > now
+                ):
+                    return None
+                return "preview_lease_expired"
+            if run.status in {"pending", "failed"} and (run.status == "pending" or run.retryable) and run.next_retry_at is not None:
+                if to_utc(run.next_retry_at) <= now or to_utc(run.run_deadline_at) <= now:
+                    return "preview_retry_due"
+                return None
+
+        if job.stage == "translating":
+            return "translation_batch_stalled" if self._has_stale_translation_batches(job, now=now) else None
+        if job.stage == "translation_validating":
+            return "translation_validating_stalled" if age_seconds >= grace_seconds else None
+        if job.stage_lease is not None:
+            # has_active_stage_lease 为 False 且 stage_lease 非空意味着租约已过期。
+            return "stage_lease_expired"
+        if is_mineru_polling_job(self.settings, job):
+            min_poll_grace = max(grace_seconds, self.settings.mineru_poll_interval_seconds * 3)
+            return "mineru_polling_stalled" if age_seconds >= min_poll_grace else None
+        if job.stage == "parsing" and job.mineru_batch_id and self.settings.mineru_callback_url.strip():
+            return "mineru_callback_stale" if age_seconds >= DOCUMENT_JOB_RECOVERY_STALE_SECONDS else None
+        return "running_unleased_stalled" if age_seconds >= grace_seconds else None
+
+    def _dispatch_periodic_sweep_job(
+        self,
+        job: DocumentJobRecord,
+        *,
+        reason: str,
+        trace_id: str | None,
+        run_inline: bool,
+        now: datetime,
+    ) -> tuple[bool, int]:
+        """执行单条周期扫尾动作：终态清理回调；活跃任务经 CAS 刷新 updated_at + 新 task_id 后补投。"""
+
+        if reason == "terminal_callbacks":
+            ignored_count = 0
+            for message in self.callback_message_store.list_replayable_callback_messages(job.id):
+                ignored = self.callback_message_store.mark_callback_message_ignored(
+                    message.id,
+                    error_code="job_terminal_recovery_cleanup",
+                    error_message=f"Periodic recovery 忽略终态任务 callback: status={job.status}",
+                    updated_at=now,
+                    allowed_statuses={"pending", "running"},
+                    require_expired_lease_if_running=True,
+                    now=now,
+                )
+                if ignored is None:
+                    continue
+                self._record_event(
+                    job,
+                    event_type="recovery_callback_ignored",
+                    level="warning",
+                    message="周期扫尾已忽略终态任务的 callback message。",
+                    payload={
+                        "message_id": ignored.id,
+                        "callback_status": ignored.status,
+                        "error_code": ignored.error_code,
+                        "reason": reason,
+                        "worker_backend": self.settings.document_jobs_worker_backend,
+                    },
+                    trace_id=trace_id,
+                )
+                ignored_count += 1
+            return False, ignored_count
+
+        if self.task_queue is None:
+            return False, 0
+        latest = self.job_repository.get_document_job(job.id)
+        if (
+            latest is None
+            or latest.is_deleting_or_deleted
+            or latest.archived_at is not None
+            or latest.status != job.status
+            or latest.stage != job.stage
+            or latest.retry_count != job.retry_count
+            or has_active_stage_lease(latest, now=now)
+        ):
+            return False, 0
+        previous_task_id = latest.dispatched_task_id
+        next_task_id = f"document-job-{latest.id}-g{max(0, int(latest.retry_count))}-sweep-{int(now.timestamp())}-{uuid4().hex[:8]}"
+        # 仅更新 dispatched_task_id 编码扫尾时间戳，绝不覆盖 job.updated_at，保证滞留监控告警与手动 /replay 时钟真实有效。
+        marked = self.job_repository.update_document_job_if_current(
+            latest.id,
+            allowed_statuses={latest.status},
+            allowed_stages={latest.stage},
+            expected_retry_count=latest.retry_count,
+            keep_stage_lease=True,
+            dispatched_task_id=next_task_id,
+        )
+        if marked is None:
+            return False, 0
+        try:
+            queued_task_id = enqueue_with_task_id(
+                self.task_queue,
+                marked.id,
+                trace_id=trace_id,
+                run_inline=run_inline,
+                task_id=next_task_id,
+            )
+        except Exception:
+            # 队列投递失败时回退刚写入的 -sweep- 标记，防止错误节流导致下轮跳过。
+            try:
+                self.job_repository.update_document_job_if_current(
+                    marked.id,
+                    allowed_statuses={marked.status},
+                    allowed_stages={marked.stage},
+                    expected_retry_count=marked.retry_count,
+                    keep_stage_lease=True,
+                    dispatched_task_id=previous_task_id,
+                )
+            except Exception:
+                pass
+            raise
+        self._record_event(
+            marked,
+            event_type="recovery_replay_queued",
+            level="warning",
+            message="周期扫尾已补投滞留文档任务至 Worker。",
+            payload={
+                "queued_task_id": queued_task_id,
+                "reason": reason,
+                "worker_backend": self.settings.document_jobs_worker_backend,
+                "run_inline": run_inline,
+            },
+            trace_id=trace_id,
+        )
+        return True, 0
+
+    def run_periodic_recovery_sweep(
+        self,
+        *,
+        trace_id: str | None = "periodic_sweep",
+        stop_event: Event | None = None,
+    ) -> DocumentJobPeriodicRecoveryResult:
+        """执行受集群锁保护的低频周期扫尾，自愈运行期失联任务、翻译批次与残留回调。"""
+
+        if (
+            not self.settings.periodic_recovery_sweep_enabled
+            or self.settings.periodic_recovery_sweep_interval_seconds <= 0
+        ):
+            result = DocumentJobPeriodicRecoveryResult(
+                scanned_jobs=0,
+                eligible_jobs=0,
+                queued_jobs=0,
+                ignored_callback_messages=0,
+                failed_jobs=0,
+                skipped_reason="periodic_recovery_sweep_disabled",
+            )
+            self.periodic_recovery_tracker.mark_finished(result)
+            return result
+
+        if stop_event is not None and stop_event.is_set():
+            result = DocumentJobPeriodicRecoveryResult(
+                scanned_jobs=0,
+                eligible_jobs=0,
+                queued_jobs=0,
+                ignored_callback_messages=0,
+                failed_jobs=0,
+                skipped_reason="periodic_recovery_aborted_on_shutdown",
+            )
+            self.periodic_recovery_tracker.mark_finished(result)
+            return result
+
+        self.periodic_recovery_tracker.mark_running()
+        if self.task_queue is None:
+            result = DocumentJobPeriodicRecoveryResult(
+                scanned_jobs=0,
+                eligible_jobs=0,
+                queued_jobs=0,
+                ignored_callback_messages=0,
+                failed_jobs=0,
+                skipped_reason="document_jobs_worker_backend_disabled",
+            )
+            self.periodic_recovery_tracker.mark_finished(result)
+            return result
+
+        held_lock: FileRetentionCleanupLockRecord | None = None
+        lock_name = PERIODIC_RECOVERY_SWEEP_LOCK_NAME
+        lock_owner = self._recovery_lock_owner("periodic_sweep")
+
+        def _release_held_lock(*, succeeded: bool) -> None:
+            nonlocal held_lock
+            if held_lock is None or self.coordination_lock_repository is None:
+                return
+            lock_to_release = held_lock
+            held_lock = None
+            release_now = utc_now()
+            metadata_patch = {"last_succeeded_at": release_now.isoformat()} if succeeded else None
+            try:
+                self.coordination_lock_repository.release_lock(
+                    lock_name,
+                    owner_id=lock_owner,
+                    fencing_token=lock_to_release.fencing_token,
+                    now=release_now,
+                    metadata_patch=metadata_patch,
+                    allow_expired=True,
+                )
+            except Exception as release_exc:
+                self.logger.warning(
+                    "[trace_id=%s document_jobs_recovery=periodic_sweep lock_name=%s status=lock_release_failed error_type=%s] "
+                    "释放周期扫尾集群租约失败，将等待 TTL 自动过期。",
+                    trace_id,
+                    lock_name,
+                    type(release_exc).__name__,
+                )
+
+        try:
+            if self.coordination_lock_repository is not None:
+                attempt = self.coordination_lock_repository.try_acquire_lock(
+                    lock_name,
+                    owner_id=lock_owner,
+                    ttl_seconds=self.settings.periodic_recovery_sweep_lock_ttl_seconds,
+                    now=utc_now(),
+                    cooldown_seconds=self.settings.periodic_recovery_sweep_cooldown_seconds,
+                    suppress_if_active_or_recent_lock_names=(STARTUP_RECOVERY_FULL_LOCK_NAME,),
+                    metadata={"mode": "periodic_sweep", "trace_id": str(trace_id or "")},
+                )
+                if not attempt.acquired or attempt.record is None:
+                    skipped_reason = (
+                        "periodic_recovery_recently_completed"
+                        if attempt.reason == "recently_completed"
+                        else "periodic_recovery_lock_held"
+                    )
+                    result = DocumentJobPeriodicRecoveryResult(
+                        scanned_jobs=0,
+                        eligible_jobs=0,
+                        queued_jobs=0,
+                        ignored_callback_messages=0,
+                        failed_jobs=0,
+                        skipped_reason=skipped_reason,
+                    )
+                    self.periodic_recovery_tracker.mark_finished(result)
+                    return result
+                held_lock = attempt.record
+
+            candidates = self._load_startup_recovery_candidates(polling_only=False)
+            candidates.sort(key=lambda item: (to_utc(item.updated_at), item.id))
+            max_jobs = max(1, int(self.settings.periodic_recovery_sweep_max_jobs_per_run))
+
+            scanned_jobs = 0
+            eligible_jobs = 0
+            queued_jobs = 0
+            ignored_callback_messages = 0
+            failed_jobs = 0
+            run_inline = self.settings.document_jobs_worker_backend == "eager"
+            for job in candidates:
+                if eligible_jobs >= max_jobs:
+                    break
+                if stop_event is not None and stop_event.is_set():
+                    result = DocumentJobPeriodicRecoveryResult(
+                        scanned_jobs=scanned_jobs,
+                        eligible_jobs=eligible_jobs,
+                        queued_jobs=queued_jobs,
+                        ignored_callback_messages=ignored_callback_messages,
+                        failed_jobs=failed_jobs,
+                        skipped_reason="periodic_recovery_aborted_on_shutdown",
+                    )
+                    _release_held_lock(succeeded=False)
+                    self.periodic_recovery_tracker.mark_finished(result)
+                    return result
+                scanned_jobs += 1
+                try:
+                    sweep_now = to_utc(utc_now())
+                    if has_active_stage_lease(job, now=sweep_now):
+                        continue
+                    replayable_count = len(self.callback_message_store.list_replayable_callback_messages(job.id))
+                    reason = self._evaluate_periodic_sweep_reason(
+                        job,
+                        now=sweep_now,
+                        replayable_callbacks=replayable_count,
+                    )
+                    if reason is None:
+                        continue
+                    eligible_jobs += 1
+                    queued, ignored = self._dispatch_periodic_sweep_job(
+                        job,
+                        reason=reason,
+                        trace_id=trace_id,
+                        run_inline=run_inline,
+                        now=sweep_now,
+                    )
+                    if queued:
+                        queued_jobs += 1
+                    ignored_callback_messages += ignored
+                except Exception:
+                    failed_jobs += 1
+                    self.logger.exception(
+                        "[trace_id=%s document_jobs_recovery=periodic_sweep job_id=%s status=failed]",
+                        trace_id,
+                        job.id,
+                    )
+
+            result = DocumentJobPeriodicRecoveryResult(
+                scanned_jobs=scanned_jobs,
+                eligible_jobs=eligible_jobs,
+                queued_jobs=queued_jobs,
+                ignored_callback_messages=ignored_callback_messages,
+                failed_jobs=failed_jobs,
+            )
+            _release_held_lock(succeeded=(failed_jobs == 0))
+            snapshot = self.periodic_recovery_tracker.mark_finished(result)
+            if queued_jobs > 0 or ignored_callback_messages > 0 or failed_jobs > 0:
+                self.logger.info(
+                    "[trace_id=%s document_jobs_recovery=periodic_sweep status=%s scanned_jobs=%s eligible_jobs=%s queued_jobs=%s ignored_callbacks=%s failed_jobs=%s duration_ms=%s]",
+                    trace_id,
+                    snapshot.status,
+                    snapshot.scanned_jobs,
+                    snapshot.eligible_jobs,
+                    snapshot.queued_jobs,
+                    snapshot.ignored_callback_messages,
+                    snapshot.failed_jobs,
+                    snapshot.last_duration_ms,
+                )
+            return result
+        except Exception as exc:
+            error_code = type(exc).__name__
+            _release_held_lock(succeeded=False)
+            result = DocumentJobPeriodicRecoveryResult(
+                scanned_jobs=0,
+                eligible_jobs=0,
+                queued_jobs=0,
+                ignored_callback_messages=0,
+                failed_jobs=1,
+                error_code=error_code,
+            )
+            self.periodic_recovery_tracker.mark_finished(result)
+            self.logger.exception(
+                "[trace_id=%s document_jobs_recovery=periodic_sweep status=failed error_code=%s]",
+                trace_id,
+                error_code,
+            )
+            return result
         finally:
             _release_held_lock(succeeded=False)
 

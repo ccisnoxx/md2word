@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
 import os
+from pathlib import Path
 import socket
+import tempfile
 from threading import Event, Thread
 from typing import Any
 from uuid import uuid4
@@ -17,6 +19,78 @@ from app.domains.document_jobs.models import (
     DocumentJobStageLeaseSubphase,
 )
 from app.domains.resources.models import utc_now
+
+WORKER_SHUTDOWN_FLAG_ENV = "MD2WORD_WORKER_SHUTDOWN_FLAG_PATH"
+_WORKER_SHUTDOWN_EVENT = Event()
+
+
+def prepare_worker_shutdown_flag() -> Path:
+    """在 Celery MainProcess fork 前预设跨进程停机标记路径，供 prefork 子进程共享感知。"""
+
+    flag_dir = Path(tempfile.gettempdir())
+    try:
+        flag_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        flag_dir = Path("/tmp")
+    flag_path = flag_dir / f"md2word-worker-shutdown-{os.getpid()}-{uuid4().hex[:8]}.flag"
+    try:
+        flag_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    os.environ[WORKER_SHUTDOWN_FLAG_ENV] = str(flag_path)
+    _WORKER_SHUTDOWN_EVENT.clear()
+    return flag_path
+
+
+def request_worker_shutdown() -> None:
+    """置位进程内停机事件并经 POSIX 底层 syscall 原子落盘标记文件，适配 signal handler 上下文。"""
+
+    _WORKER_SHUTDOWN_EVENT.set()
+    flag_path = os.environ.get(WORKER_SHUTDOWN_FLAG_ENV, "").strip()
+    if not flag_path:
+        return
+    fd: int | None = None
+    try:
+        # 避免在信号处理器上下文中触发 Python BufferedWriter/logging 重入。
+        fd = os.open(flag_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, b"shutting_down\n")
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def cleanup_worker_shutdown_flag() -> None:
+    """在 Worker 退出收尾阶段清理停机标记文件与环境变量。"""
+
+    flag_path = os.environ.pop(WORKER_SHUTDOWN_FLAG_ENV, "").strip()
+    if flag_path:
+        try:
+            Path(flag_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    _WORKER_SHUTDOWN_EVENT.clear()
+
+
+def is_worker_shutting_down() -> bool:
+    """检查当前 Worker 是否已进入优雅停机（同时感知内存事件与跨进程标记文件）。"""
+
+    if _WORKER_SHUTDOWN_EVENT.is_set():
+        return True
+    flag_path = os.environ.get(WORKER_SHUTDOWN_FLAG_ENV, "").strip()
+    if not flag_path:
+        return False
+    return os.path.exists(flag_path)
+
+
+def reset_worker_shutdown_for_tests() -> None:
+    """仅供单测复位跨进程停机状态，避免用例间污染。"""
+
+    cleanup_worker_shutdown_flag()
 
 
 def to_utc(value: datetime) -> datetime:
@@ -243,6 +317,11 @@ class StageLeaseGuard:
         self._released = True
         self._stop_event.set()
 
+    def should_abort(self) -> bool:
+        """判断当前阶段执行是否应协作中止（租约已失守或 Worker 进入优雅停机）。"""
+
+        return self.lease_lost.is_set() or is_worker_shutting_down()
+
     def __enter__(self) -> "StageLeaseGuard":
         result = self._job_repository.claim_document_job_stage_lease(
             self._initial_job.id,
@@ -271,7 +350,7 @@ class StageLeaseGuard:
             return
         system_logger = logging.getLogger("system")
         while not self._stop_event.wait(self._renew_interval_seconds):
-            if self._released:
+            if self._released or is_worker_shutting_down():
                 return
             try:
                 renewed = self._job_repository.renew_document_job_stage_lease(

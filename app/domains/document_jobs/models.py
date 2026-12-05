@@ -300,6 +300,7 @@ class DocumentJobRecord(BaseModel):
     request_snapshot: dict[str, Any] = Field(default_factory=dict)
     stage_lease: DocumentJobStageLease | None = None
     stage_lease_sequence: int = Field(default=0, ge=0)
+    dispatched_task_id: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -432,6 +433,7 @@ class DocumentJobTranslationBatchRecord(BaseModel):
     lease_owner: str | None = None
     leased_at: datetime | None = None
     lease_expires_at: datetime | None = None
+    dispatched_task_id: str | None = None
     result_file_id: str | None = None
     ai_call_log_file_ids: list[str] = Field(default_factory=list)
     debug_archive_file_ids: list[str] = Field(default_factory=list)

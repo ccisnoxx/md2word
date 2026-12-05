@@ -134,7 +134,7 @@ class MinerUExecution:
                                 raise ValueError("源文件名非法，拒绝写入临时目录外路径。")
                             # 流式落盘并同步计量体积与摘要，避免将源 PDF 整包载入 Worker 内存。
                             source_size, source_sha256 = self.file_service.export_file_to_path(source_file, source_path)
-                            if guard.lease_lost.is_set():
+                            if guard.should_abort():
                                 return self.job_repository.get_document_job(leased_job.id) or leased_job
                             upload_binding = (DocumentJobMinerUUpload(
                                 source_file_id=source_file.id, source_pdf_sha256=source_sha256, parse_generation=leased_job.retry_count,
@@ -896,10 +896,10 @@ class MinerUExecution:
                         client,
                         full_zip_url,
                         raw_zip_path,
-                        should_cancel=lambda: guard.lease_lost.is_set() or self._is_parse_attempt_canceled(latest),
+                        should_cancel=lambda: guard.should_abort() or self._is_parse_attempt_canceled(latest),
                     )
                 except MinerUDownloadCanceledError:
-                    if guard.lease_lost.is_set() and not self._is_parse_attempt_canceled(latest):
+                    if guard.should_abort() and not self._is_parse_attempt_canceled(latest):
                         current = self.job_repository.get_document_job(latest.id) or latest
                         return current, _still_retryable_in_parsing(current)
                     settled = self.lifecycle.settle_cancellation_if_ready(
@@ -913,7 +913,7 @@ class MinerUExecution:
                 if raw_zip_path.stat().st_size > self.settings.mineru_result_max_bytes:
                     raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.settings.mineru_result_max_bytes} bytes")
                 latest, can_continue = self._refresh_mineru_parse_attempt(latest, trace_id=trace_id)
-                if not can_continue or guard.lease_lost.is_set():
+                if not can_continue or guard.should_abort():
                     current = self.job_repository.get_document_job(latest.id) or latest
                     return current, _still_retryable_in_parsing(current)
                 upload_binding = latest.mineru_upload_binding

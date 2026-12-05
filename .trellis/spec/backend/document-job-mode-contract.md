@@ -168,3 +168,18 @@ if job.retry_count != generation or job.status != "running":
   - `render_execution.py::build_result_artifact_identity_key()` 基于代次、最终 `ir_file`（降级替换 IR 后重算）、实际物化 `template_docx` / `layout_config` / `symbol_rules` / `logo` 字节哈希、`layout_strategy`、`wide_table_landscape_enabled`、`image_budget`、`resources_publishable`、`legacy_internal_only` 与 `renderer_implementation_sha256` 计算 `metadata["artifact_identity_key"]` 写入候选元数据。
   - 在 `StageLeaseGuard` 内、资源解析之后且 `recovery_from` 回退之前，按 `list_document_files_for_job(job.id, file_types=("generated_word",))` 检查同代未物化候选，严格执行 6 步核验：（1）`FileUploadService.verify_result_candidate_object()` 校验未过期/无 `deletion_claim`/完整字节摘要并提取真实存储 `ETag`（S3 优先同次 `get_object` 响应，缺时试 `head_object`，缺失返回 `None`）；（2）核对 `template_version_id` 与质量证据字段；（3）`ensure_renderer_integrity()`；（4）`verify_report(...)` 必须返回非 `None`；（5）`read_private_provenance()` 核对 `publication-render/v1`、IR 与 `renderer` 实现一致；（6）`validate_candidate_binding()`。
   - 6 步全通过则跳过重渲染且不发虚假 `recovery_from` 回退事件，直接 `prepare_document_job_result` → 退出租约后 `finish_prepared_result` 物化完成；任一步失败安全回退正常重渲染并生成新 `file_id`。`point="pending"`（无物理对象）、CON-102 落选候选不可见/下载 409 与独立对象路径字节隔离不变式均保持不变。测试：`tests/test_document_job_stage_lease.py`、`tests/test_document_job_result_persistence.py`。
+
+### 8.11 异步防卡死、跨进程停机、软超时闭环与集群低频周期扫尾（第三批 A）
+
+- **翻译批次 `queued` 永滞消除与软超时/停机收口（R-P0-1）**：
+  - `TranslationGenerationCoordinator.enqueue_runnable()` 先生成唯一 `task_id` 写入 `queued` 并刷新 `updated_at`，调用队列投递若抛异常则原子 CAS 回退 `queued -> pending`（不递增 `attempt_count`）、记 warning 后直接 `return`（严禁上抛破坏 `installation.py` / `provider_call.py`）。
+  - `reset_expired_leases()` 统一 `to_utc()` 比较，除回收过期 `running` 租约外，额外将滞留超 `TRANSLATION_BATCH_QUEUED_STALE_SECONDS`（默认 `120s`，`0` 禁用）的 `queued` 批次安全回退为 `pending`（不耗 `attempt_count`）。
+  - `provider_call.py` 与 `document_ir_translator.py` 放行并捕获 `SoftTimeLimitExceeded`（映射 `translation_batch_timeout` 并经 `failures.handle_failure` 释租）；Worker 优雅停机通过独立 `TranslationWorkerShutdownError` 分支处理，未调用 Provider 前回退 `attempt_count` 释租回 `pending`，绝不混入取消分支误标 `canceled`。
+- **预览 `busy` 续投闭环（R-P0-2）**：
+  - `app/workers/document_tasks.py::preview_busy_retry_countdown()` 覆盖 `running`（含 `artifact_stage="registering"`）与 `pending`/`failed + next_retry_at > now` 两类 `busy` 态，在 `run_document_job` 经 `_task.retry(countdown=...)` 续投（以 `job.timeout_at` 为绝对上限，不设小固定 `max_retries`，不递增 `job.retry_count`）。
+- **Celery `prefork` 跨进程停机、全链路软超时与唯一 `task_id`（R-P0-3）**：
+  - `worker_init` 在 MainProcess fork 前预设 `MD2WORD_WORKER_SHUTDOWN_FLAG_PATH`，`worker_shutting_down` 同时置位内存 Event 与落盘标记文件，`worker_shutdown` 清理；`StageLeaseGuard.should_abort()` 联动停续并释租，`mineru_execution.py` 下载让出严格与用户取消分支隔离。
+  - `DocumentJobLifecycle.mark_timed_out(..., expected_stage_lease_token=...)` 支持租约令牌防僵尸误杀，`render_execution.py`、`render_result.py`、`preview.py` 与 `_failure_policy.py` 全链路准确归类 `SoftTimeLimitExceeded` 为 `document_job_timeout`。
+  - 全仓 6 处入队点经 `enqueue_with_task_id` 按次生成唯一 `task_id`（兼容旧测试桩），`recovery.py` 移除未使用的 `fastapi` 导入。
+- **集群锁保护的低频周期扫尾**：
+  - `DocumentJobRecoveryService.run_periodic_recovery_sweep()` 复用 `document_job_periodic_recovery:sweep` 锁，注入可选 `translation_batch_repository`，通过 Sweeper 专用判定（不改动手动 `/replay` 的 600s 契约）自愈 `<600s` 滞留翻译批次、过期预览租约、`timeout_at` 超时与超宽限 `pending`/`queued` 任务，并 CAS 刷新 `updated_at` 与 `-sweep-` 标记任务 ID 杜绝跨副本重复补投风暴。测试：`tests/test_document_job_async_resilience_batch3a.py`。

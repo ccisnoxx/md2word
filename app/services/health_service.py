@@ -32,8 +32,11 @@ from app.domains.document_jobs.event_telemetry import (
     JobEventFailureTracker,
 )
 from app.domains.document_jobs.recovery import (
+    PeriodicRecoverySweepSnapshot,
+    PeriodicRecoverySweepStateTracker,
     StartupRecoverySnapshot,
     StartupRecoveryStateTracker,
+    is_periodic_recovery_sweep_active,
 )
 from app.domains.document_jobs.repository import (
     DocumentJobCallbackMessageStoreProtocol,
@@ -94,6 +97,7 @@ class HealthService:
         ai_provider_config_service: Any | None = None,
         mineru_config_service: Any,
         startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
+        periodic_recovery_tracker: PeriodicRecoverySweepStateTracker | None = None,
         job_event_failure_tracker: JobEventFailureTracker | None = None,
     ) -> None:
         self.settings = settings
@@ -108,6 +112,7 @@ class HealthService:
         self.ai_provider_config_service = ai_provider_config_service
         self.mineru_config_service = mineru_config_service
         self.startup_recovery_tracker = startup_recovery_tracker
+        self.periodic_recovery_tracker = periodic_recovery_tracker
         self.job_event_failure_tracker = job_event_failure_tracker
         self._pdf_sandbox_client = build_pdf_sandbox_client(settings)
         self._pdf_sandbox_health_lock = Lock()
@@ -177,6 +182,14 @@ class HealthService:
         document_job_observation = self._build_document_job_observation()
         document_job_callback_observation = self._build_document_job_callback_observation()
         startup_recovery = self._startup_recovery_snapshot()
+        periodic_recovery = (
+            self.periodic_recovery_tracker.snapshot()
+            if self.periodic_recovery_tracker is not None
+            else PeriodicRecoverySweepSnapshot(
+                enabled=is_periodic_recovery_sweep_active(self.settings),
+                interval_seconds=self.settings.periodic_recovery_sweep_interval_seconds,
+            )
+        )
         event_failure_snapshot = (
             self.job_event_failure_tracker.snapshot()
             if self.job_event_failure_tracker is not None
@@ -232,6 +245,9 @@ class HealthService:
             "startup_recovery_ready": startup_recovery.ready,
             "startup_recovery_gate_ready": self.settings.startup_recovery_gate_ready,
             "startup_recovery": startup_recovery.to_dict(),
+            "periodic_recovery_sweep_enabled": periodic_recovery.enabled,
+            "periodic_recovery_sweep_status": periodic_recovery.status,
+            "periodic_recovery_sweep": periodic_recovery.to_dict(),
             "document_jobs_running_stale_count": document_job_observation["stale_count"],
             "document_jobs_timed_out_count": document_job_observation["timed_out_count"],
             "document_jobs_running_oldest_age_seconds": document_job_observation["oldest_age_seconds"],

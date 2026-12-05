@@ -4,13 +4,22 @@ finalize 与 enqueue_runnable 互相调用（收口时补投递、投递前发�
 
 from __future__ import annotations
 
+from datetime import timedelta
+import logging
 import sqlite3
 import time
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.core.errors import ApplicationError
 from app.domains.document_jobs import _failure_policy as failure_policy
+from app.domains.document_jobs.execution_support import (
+    build_translation_batch_task_id,
+    enqueue_with_task_id,
+)
 from app.domains.document_jobs.models import DocumentJobRecord, DocumentJobTranslationBatchRecord
 from app.domains.document_jobs.repository import TranslationBatchTreeInvalidError
+from app.domains.document_jobs.stage_lease import to_utc
 from app.domains.document_jobs.translation_execution._support import translation_batch_error_code
 from app.domains.document_jobs.translation_execution.artifacts import TranslationArtifactStore
 from app.domains.document_jobs.translation_execution.deps import TranslationExecutionDeps
@@ -225,6 +234,8 @@ class TranslationGenerationCoordinator:
                     succeeded_batches=leaf_batches,
                     trace_id=trace_id,
                 )
+            except SoftTimeLimitExceeded:
+                return self.deps.lifecycle.mark_timed_out(job, trace_id=trace_id)
             except Exception as exc:
                 error_code = (
                     "oss_failed" if isinstance(exc, (ApplicationError, FileNotFoundError, OSError))
@@ -309,41 +320,73 @@ class TranslationGenerationCoordinator:
         except (DocumentIRTranslationError, TranslationIntegrityError, FileNotFoundError, OSError, ValueError):
             # finalizer 随后会用同一 source/config 失败结论收口；这里不以旧批次自证根树。
             return
+        queued_stale_seconds = max(0, int(self.deps.settings.translation_batch_queued_stale_seconds))
         for batch in batches:
-            if batch.status != "running" or batch.lease_expires_at is None or batch.lease_expires_at > now:
-                continue
-            retryable = batch.attempt_count < batch.max_attempts and self.provider_call_budget_remaining(job, batch)
-            expired = self.deps.translation_batch_repository.release_translation_batch_lease(
-                batch.id,
-                expected_generation=batch.generation,
-                expected_attempt_count=batch.attempt_count,
-                expected_lease_owner=batch.lease_owner or "",
-                now=now,
-                expected_plans=expected_plans,
-                error_code="translation_batch_lease_expired",
-                error_message="翻译批次租约已过期，等待重新投递。",
-                retryable=retryable,
-                updated_at=now,
-            )
-            if expired is None:
-                self.reconcile_atomic_rejection(
-                    batch, generation=generation, trace_id=trace_id,
+            if batch.status == "running" and batch.lease_expires_at is not None and to_utc(batch.lease_expires_at) <= now:
+                retryable = batch.attempt_count < batch.max_attempts and self.provider_call_budget_remaining(job, batch)
+                expired = self.deps.translation_batch_repository.release_translation_batch_lease(
+                    batch.id,
+                    expected_generation=batch.generation,
+                    expected_attempt_count=batch.attempt_count,
+                    expected_lease_owner=batch.lease_owner or "",
+                    now=now,
+                    expected_plans=expected_plans,
+                    error_code="translation_batch_lease_expired",
+                    error_message="翻译批次租约已过期，等待重新投递。",
+                    retryable=retryable,
+                    updated_at=now,
+                )
+                if expired is None:
+                    self.reconcile_atomic_rejection(
+                        batch, generation=generation, trace_id=trace_id,
+                    )
+                    continue
+                self.deps.lifecycle.record_event(
+                    job,
+                    event_type="translation_batch_failed",
+                    stage="translating",
+                    message="翻译批次租约已过期。",
+                    payload={
+                        "batch_id": expired.id,
+                        "generation": expired.generation,
+                        "retryable": expired.retryable,
+                        "error_code": expired.error_code,
+                    },
+                    trace_id=trace_id,
+                    level="warning",
                 )
                 continue
-            self.deps.lifecycle.record_event(
-                job,
-                event_type="translation_batch_failed",
-                stage="translating",
-                message="翻译批次租约已过期。",
-                payload={
-                    "batch_id": expired.id,
-                    "generation": expired.generation,
-                    "retryable": expired.retryable,
-                    "error_code": expired.error_code,
-                },
-                trace_id=trace_id,
-                level="warning",
-            )
+            if (
+                batch.status == "queued"
+                and queued_stale_seconds > 0
+                and to_utc(batch.updated_at) <= now - timedelta(seconds=queued_stale_seconds)
+            ):
+                stale_cutoff = now - timedelta(seconds=queued_stale_seconds)
+                reclaimed = self.deps.translation_batch_repository.update_translation_batch_if_current(
+                    batch.id,
+                    allowed_statuses={"queued"},
+                    expected_generation=batch.generation,
+                    expected_attempt_count=batch.attempt_count,
+                    expected_dispatched_task_id=batch.dispatched_task_id,
+                    require_updated_before=stale_cutoff,
+                    expected_job_id=job.id,
+                    expected_job_status={"running"},
+                    expected_job_stages={"translating"},
+                    expected_plans=expected_plans,
+                    status="pending",
+                    dispatched_task_id=None,
+                    updated_at=now,
+                )
+                if reclaimed is None:
+                    continue
+                logging.getLogger("system").warning(
+                    "[trace_id=%s job_id=%s batch_id=%s generation=%s reason=queued_stale_reclaimed] "
+                    "翻译批次滞留 queued 超过阈值，已原子回退为 pending 等待重投。",
+                    trace_id,
+                    job.id,
+                    reclaimed.id,
+                    reclaimed.generation,
+                )
 
     def enqueue_runnable(
         self,
@@ -385,6 +428,10 @@ class TranslationGenerationCoordinator:
             except (DocumentIRTranslationError, TranslationIntegrityError, FileNotFoundError, OSError, ValueError):
                 self.finalize(job.id, generation=generation, trace_id=trace_id)
                 return
+            next_task_id = build_translation_batch_task_id(
+                candidate.id,
+                attempt_count=candidate.attempt_count,
+            )
             try:
                 queued = self.deps.translation_batch_repository.enqueue_translation_batch(
                     candidate.id,
@@ -392,6 +439,7 @@ class TranslationGenerationCoordinator:
                     expected_attempt_count=candidate.attempt_count,
                     provider_call_budget=candidate.provider_call_budget,
                     expected_plans=expected_plans,
+                    dispatched_task_id=next_task_id,
                 )
             except TranslationBatchTreeInvalidError:
                 self.deps.lifecycle.mark_failed(
@@ -431,7 +479,49 @@ class TranslationGenerationCoordinator:
                 },
                 trace_id=trace_id,
             )
-            self.deps.translation_batch_task_queue.enqueue(queued.id, trace_id=trace_id)
+            try:
+                enqueue_with_task_id(
+                    self.deps.translation_batch_task_queue,
+                    queued.id,
+                    trace_id=trace_id,
+                    task_id=next_task_id,
+                )
+            except Exception as exc:
+                # 队列投递异常必须原子回退为 pending 且绝不上抛，避免误将主任务标为 failed 或伤及已成功批次。
+                reverted = None
+                try:
+                    reverted = self.deps.translation_batch_repository.update_translation_batch_if_current(
+                        queued.id,
+                        allowed_statuses={"queued"},
+                        expected_generation=queued.generation,
+                        expected_attempt_count=queued.attempt_count,
+                        expected_dispatched_task_id=next_task_id,
+                        expected_job_id=job.id,
+                        expected_job_status={"running"},
+                        expected_job_stages={"translating"},
+                        status="pending",
+                        dispatched_task_id=None,
+                        updated_at=utc_now(),
+                    )
+                except Exception as revert_exc:
+                    logging.getLogger("system").warning(
+                        "[trace_id=%s job_id=%s batch_id=%s error_type=%s] 翻译批次入队失败后回退 pending 异常，将等待滞留回收。",
+                        trace_id,
+                        job.id,
+                        queued.id,
+                        type(revert_exc).__name__,
+                    )
+                logging.getLogger("system").warning(
+                    "[trace_id=%s job_id=%s batch_id=%s generation=%s error_type=%s reverted=%s] "
+                    "翻译批次入队失败，已中止本轮投递等待后续重试或周期扫尾补投。",
+                    trace_id,
+                    job.id,
+                    queued.id,
+                    queued.generation,
+                    type(exc).__name__,
+                    reverted is not None,
+                )
+                return
 
     def _next_runnable(
         self,

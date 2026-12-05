@@ -277,3 +277,15 @@ with file_repository.read_session() as reader:
   - `DocumentJobCallbackMessageStoreProtocol` 新增 `release_callback_message_lease(...)`（纯规则位于 `callback_state.py::release_callback_message_lease_state`），按 `(expected_lease_owner, expected_lease_token, expected_attempts)` CAS 将因活跃阶段租约让出的 `running` 回调退回 `pending` 并清空回调租约，严禁误标终态 `ignored` 或覆写已终态消息。
   - `render_result.py::get_existing_result_file` 与 `render_execution.py` 候选扫描统一走 `list_document_files_for_job(job.id, file_types=("generated_word",))`，消除全表扫描。
 - **验证边界**：`tests/test_document_job_stage_lease.py`、`tests/test_document_job_list_query_v2_writers.py` 与 `tests/test_document_job_result_persistence.py` 覆盖真实 File `.lock` / SQLite 双独立连接互斥、僵尸 Worker Fencing、账本与投影保真及 fake MySQL SQL/事务形状；真实 MySQL 8.4 InnoDB 行锁并发及真实 Redis + Celery 多 Worker `SIGKILL` 压测仍为上线前门禁。
+
+## 第三批 A：零 DDL 唯一 `dispatched_task_id`、翻译批次 `queued` 时间戳与集群锁命名空间
+
+- **零 DDL `dispatched_task_id` 与翻译批次 `updated_at` 刷新**：
+  - `DocumentJobRecord` 与 `DocumentJobTranslationBatchRecord` 新增仅内部持久化的可选字段 `dispatched_task_id: str | None = None`（默认 `None`，写入现有 JSON `payload`，零 DDL，不暴露于公开响应）。
+  - 三端（`file` / `sqlite` / `mysql`）`enqueue_translation_batch(...)` 新增可选参数 `dispatched_task_id: str | None = None`，并在切换为 `status="queued"` 时强制刷新 `updated_at=utc_now()`，防止高排队延迟后刚入队的正常批次被 `reset_expired_leases()` 误判为滞留 `queued` 回收。
+  - 换代/重试入口（`new_generation.py::accept_new_generation`、`result_state.py::retry_job`）均显式清零旧代 `dispatched_task_id=None`；取消撤回优先使用 `dispatched_task_id`，为 `None` 时回退历史静态 ID 保持升级过渡兼容。
+  - 三端 `update_translation_batch_if_current(...)` 支持可选 `expected_dispatched_task_id` 与 `require_updated_before`，消除滞留 `queued` 回收与入队失败回退的 ABA 竞态。
+- **集群协调锁复用命名空间（`file_retention_cleanup_locks`，零 DDL）**：
+  - `document_job_periodic_recovery:sweep`：API 低频周期扫尾集群单活锁（`suppress_if_active_or_recent_lock_names=("document_job_startup_recovery:full",)`）。
+  - `file_retention_cleanup:execute`：`POST /files/retention/mark-expired`、`POST /files/retention/delete-expired` 与 `POST /files/retention/cleanup-runs/execute` 共享的清理执行互斥锁；抢锁冲突直接返回 HTTP 409 且绝不覆写并发 `run_id` 历史。
+  - `file_orphan_reconciliation:execute`：`POST /files/orphans/reconcile`（`dry_run=False`）与 CLI `scripts/ops/reconcile_orphan_artifacts.py --execute` 共享的孤儿对账执行锁；`dry_run=True` 保持只读无锁。测试：`tests/test_document_job_async_resilience_batch3a.py`。

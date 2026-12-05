@@ -14,6 +14,9 @@ from app.domains.resources.models import utc_now
 
 
 FILE_RETENTION_CLEANUP_LOCK_NAME = "file_retention_cleanup"
+FILE_RETENTION_CLEANUP_EXECUTE_LOCK_NAME = "file_retention_cleanup:execute"
+FILE_ORPHAN_RECONCILIATION_EXECUTE_LOCK_NAME = "file_orphan_reconciliation:execute"
+FILE_CLEANUP_EXECUTION_LOCK_TTL_SECONDS = 300
 FileRetentionCleanupLockStatus = Literal["active", "released"]
 FileRetentionCleanupLockEffectiveStatus = Literal["available", "active", "expired", "released"]
 
@@ -350,6 +353,7 @@ class FileRetentionCleanupLockService:
         owner_id: str,
         fencing_token: int,
         now: datetime | None = None,
+        allow_expired: bool = False,
     ) -> FileRetentionCleanupLockRecord:
         """释放当前 owner 的租约；旧 owner/token 不能释放新锁。"""
 
@@ -361,6 +365,7 @@ class FileRetentionCleanupLockService:
                 owner_id=owner_id,
                 fencing_token=fencing_token,
                 now=released_at,
+                allow_expired=allow_expired,
                 raise_on_conflict=True,
             )
             assert released is not None
@@ -371,6 +376,7 @@ class FileRetentionCleanupLockService:
             owner_id=owner_id,
             fencing_token=fencing_token,
             now=released_at,
+            allow_expired=allow_expired,
             raise_on_conflict=True,
         )
         assert released is not None

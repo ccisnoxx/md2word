@@ -216,9 +216,33 @@ class DocumentJobPublication:
                 raise
             raise NewGenerationRequestUnavailable(key, reason_code="new_generation_storage_unavailable") from None
         if not replayed and self.task_queue is not None:
+            from app.domains.document_jobs.execution import (
+                build_document_job_task_id,
+                enqueue_with_task_id,
+            )
+            next_task_id = build_document_job_task_id(current.id, generation=acceptance.accepted_generation)
+            try:
+                recorded = self.job_repository.update_document_job_if_current(
+                    current.id,
+                    allowed_statuses={current.status},
+                    allowed_stages={current.stage},
+                    expected_retry_count=acceptance.accepted_generation,
+                    keep_stage_lease=True,
+                    dispatched_task_id=next_task_id,
+                )
+                if recorded is not None:
+                    current = recorded
+            except Exception as record_err:
+                SYSTEM_LOGGER.warning(
+                    "新代记录 dispatched_task_id 失败，继续按唯一 task_id 投递 job_id=%s generation=%s trace_id=%s exception_type=%s",
+                    current.id,
+                    acceptance.accepted_generation,
+                    trace_id,
+                    type(record_err).__name__,
+                )
             # 失败归属固定在已接纳的原阶段；eager 已推进或完成时 CAS 不得覆盖它。
             try:
-                self.task_queue.enqueue(current.id, trace_id=trace_id)
+                enqueue_with_task_id(self.task_queue, current.id, trace_id=trace_id, task_id=next_task_id)
             except Exception as error:
                 SYSTEM_LOGGER.error("新代投递结果未知 job_id=%s generation=%s generation_request_id=%s trace_id=%s exception_type=%s",
                     current.id, acceptance.accepted_generation, key, trace_id, type(error).__name__)

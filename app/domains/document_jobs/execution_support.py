@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # app/domains/document_jobs/execution_support.py: 执行期任务状态推进、事件记录与无状态辅助函数的唯一 owner。
 
+import inspect
 import logging
 from typing import Any
 from uuid import uuid4
@@ -34,6 +35,44 @@ from app.domains.translation.integrity import TranslationIntegrityError, Transla
 from app.services.document_ir.models import DocumentIR
 from app.services.document_ir.table_reference_assets import decode_table_references
 from app.services.renderer.render_event_summary import build_renderer_event_summary
+
+
+def build_document_job_task_id(job_id: str, *, generation: int = 0) -> str:
+    """生成按任务代次与单次投递唯一的 Celery task_id，避免取消 revoke 误杀后续重试或回放。"""
+
+    return f"document-job-{job_id}-g{max(0, int(generation))}-{uuid4().hex[:8]}"
+
+
+def build_translation_batch_task_id(batch_id: str, *, attempt_count: int = 0) -> str:
+    """生成按翻译批次尝试次与单次投递唯一的 Celery task_id。"""
+
+    return f"document-translation-batch-{batch_id}-a{max(0, int(attempt_count))}-{uuid4().hex[:8]}"
+
+
+def enqueue_with_task_id(
+    queue: Any,
+    entity_id: str,
+    *,
+    trace_id: str | None,
+    run_inline: bool | None = None,
+    task_id: str | None = None,
+) -> str | None:
+    """向队列投递任务并按签名兼容不支持 task_id/run_inline 的既有测试桩。"""
+
+    kwargs: dict[str, Any] = {"trace_id": trace_id}
+    try:
+        params = inspect.signature(queue.enqueue).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if run_inline is not None and (accepts_var_kw or "run_inline" in params):
+            kwargs["run_inline"] = run_inline
+        if task_id is not None and (accepts_var_kw or "task_id" in params):
+            kwargs["task_id"] = task_id
+    except (TypeError, ValueError):
+        if run_inline is not None:
+            kwargs["run_inline"] = run_inline
+        if task_id is not None:
+            kwargs["task_id"] = task_id
+    return queue.enqueue(entity_id, **kwargs)
 
 
 def document_ir_layout_metadata(document_ir: DocumentIR) -> dict[str, Any]:
@@ -351,7 +390,13 @@ class DocumentJobLifecycle:
             return None
         return self.mark_timed_out(job, trace_id=trace_id)
 
-    def mark_timed_out(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
+    def mark_timed_out(
+        self,
+        job: DocumentJobRecord,
+        *,
+        trace_id: str | None,
+        expected_stage_lease_token: str | None = None,
+    ) -> DocumentJobRecord:
         return self.mark_failed(
             job,
             failed_stage=failure_policy.failed_stage_for_current_stage(job.stage),
@@ -359,6 +404,7 @@ class DocumentJobLifecycle:
             allow_prepared_result=True,
             error_message=f"P0 文档任务超过 {self.settings.p0_document_job_timeout_seconds} 秒超时限制。",
             trace_id=trace_id,
+            expected_stage_lease_token=expected_stage_lease_token,
         )
 
     def fail_stage_attempt(
@@ -376,7 +422,11 @@ class DocumentJobLifecycle:
                 "[trace_id=%s job_id=%s generation=%s stage=%s status=failure_observed error_code=document_job_timeout]",
                 trace_id, job.id, job.retry_count, job.stage,
             )
-            return self.mark_timed_out(job, trace_id=trace_id)
+            return self.mark_timed_out(
+                job,
+                trace_id=trace_id,
+                expected_stage_lease_token=expected_stage_lease_token,
+            )
         failed_stage, error_code, error_message = failure_policy.stage_attempt_failure(error, job.stage)
         # CAS 落败也保留原调用的安全诊断；外端异常正文和异常链不进入普通日志。
         self.logger.error(

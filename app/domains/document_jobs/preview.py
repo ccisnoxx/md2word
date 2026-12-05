@@ -11,6 +11,8 @@ import time
 from datetime import timedelta
 from uuid import UUID, uuid4
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.models import DocumentJobEventRecord, DocumentJobRecord
 from app.domains.document_jobs.preview_evidence import (
@@ -195,6 +197,8 @@ class DocumentJobPreviewService:
                 validate_result(output, policy)
             except PreviewFailure as exc:
                 error = exc
+            except SoftTimeLimitExceeded:
+                raise
             except Exception:
                 error = PreviewFailure("preview_unexpected_error")
                 self.logger.error("[job_id=%s stage=%s error_code=preview_unexpected_error] 预览 Provider 发生未分类异常。", job.id, job.stage)
@@ -234,6 +238,8 @@ class DocumentJobPreviewService:
                 try:
                     manifest["page_mapping"] = build_page_mapping(binding=binding, plan=plan,
                         block_evidence=trace, block_anchor_evidence=anchors)
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception:
                     # 只有纯 mapper 隔离未预期错误；上面的原件读取/认证与下面登记仍显式失败。
                     manifest["page_mapping"] = unavailable_mapping(binding, "unexpected_error")
@@ -245,6 +251,8 @@ class DocumentJobPreviewService:
                         manifest["page_quality_run"] = build_page_quality_run(binding=quality_binding,
                             policy=page_policy, observation=observed, mapping=manifest.get("page_mapping"),
                             created_at=run.started_at.isoformat(), reason_code=observation_reason)
+                    except SoftTimeLimitExceeded:
+                        raise
                     except Exception:
                         # 规则异常只降级页面 coverage；原件认证及存储错误仍在此边界外显式失败。
                         manifest["page_quality_run"] = build_page_quality_run(binding=quality_binding,
@@ -301,6 +309,8 @@ class DocumentJobPreviewService:
             if time.monotonic() - started > remaining:
                 return None, "observer_timeout"
             return batch, None
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             self.logger.error("[job_id=%s reason_code=page_quality_invalid_observation] 页面 observer 返回失败。", job_id)
             return None, "invalid_observation"

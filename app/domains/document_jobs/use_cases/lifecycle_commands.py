@@ -526,10 +526,10 @@ class DocumentJobLifecycleCommands:
         actions: list[DocumentJobCancellationPropagationAction] = []
         pending_sources: list[DocumentJobCancellationExternalSource] = []
 
-        # 1. 尝试软撤回尚未消费的队列任务（不粗暴 terminate Worker 进程）。
+        # 1. 尝试软撤回尚未消费的队列任务（不粗暴 terminate Worker 进程）；历史记录无 dispatched_task_id 时回退旧静态 ID。
         revoke_fn = getattr(self.task_queue, "revoke", None)
         if callable(revoke_fn):
-            queue_task_id = f"document-job-{job.id}"
+            queue_task_id = canceled.dispatched_task_id or job.dispatched_task_id or f"document-job-{job.id}"
             revoked = bool(revoke_fn(queue_task_id))
             actions.append(
                 DocumentJobCancellationPropagationAction(
@@ -565,7 +565,8 @@ class DocumentJobLifecycleCommands:
                         updated_at=now,
                     )
                     if callable(batch_revoke_fn):
-                        batch_revoke_fn(f"document-translation-batch-{batch.id}")
+                        batch_task_id = batch.dispatched_task_id or f"document-translation-batch-{batch.id}"
+                        batch_revoke_fn(batch_task_id)
                     actions.append(
                         DocumentJobCancellationPropagationAction(
                             target_type="translation_batch",

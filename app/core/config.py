@@ -172,6 +172,8 @@ class Settings(BaseSettings):
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
     translation_provider_batch_max_attempts: int = 2
+    # 翻译批次停留在 queued 且超过该阈值（秒）未进入 running 时自动回收回 pending；0 表示关闭。
+    translation_batch_queued_stale_seconds: int = Field(default=120, ge=0, le=86_400)
     jobs_access_mode: Literal["open", "token", "admin"] = "open"
     jobs_access_token: str = ""
     jobs_ops_access_mode: Literal["jobs", "admin"] = "admin"
@@ -275,6 +277,13 @@ class Settings(BaseSettings):
     startup_recovery_cooldown_seconds: int = Field(default=30, ge=0, le=600)
     # API 停机等待后台启动恢复线程协作退出的最大宽限期（秒）。
     startup_recovery_shutdown_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    # 集群锁保护的低频周期扫尾开关与参数；仅在 celery 模式且未禁用启动恢复时启后台线程。
+    periodic_recovery_sweep_enabled: bool = True
+    periodic_recovery_sweep_interval_seconds: int = Field(default=60, ge=0, le=3600)
+    periodic_recovery_sweep_lock_ttl_seconds: int = Field(default=120, ge=30, le=3600)
+    periodic_recovery_sweep_cooldown_seconds: int = Field(default=45, ge=0, le=3600)
+    periodic_recovery_sweep_queued_grace_seconds: int = Field(default=60, ge=10, le=86_400)
+    periodic_recovery_sweep_max_jobs_per_run: int = Field(default=100, ge=1, le=2000)
     # 主任务单阶段执行租约时长（秒），阻止多 Worker 并发执行上传/下载/IR 转换/渲染。
     document_job_stage_lease_seconds: int = Field(default=90, ge=15, le=900)
     # 阶段执行租约后台心跳续租间隔（秒）；0 表示关闭后台心跳线程（便于确定性单测）。
@@ -716,6 +725,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "DOCUMENT_JOB_STAGE_LEASE_RENEW_INTERVAL_SECONDS 必须小于 DOCUMENT_JOB_STAGE_LEASE_SECONDS。"
             )
+        if 0 < self.translation_batch_queued_stale_seconds < 30:
+            raise ValueError("TRANSLATION_BATCH_QUEUED_STALE_SECONDS 必须为 0（关闭）或不小于 30 秒。")
+        if 0 < self.periodic_recovery_sweep_interval_seconds < 15:
+            raise ValueError("PERIODIC_RECOVERY_SWEEP_INTERVAL_SECONDS 必须为 0（关闭）或不小于 15 秒。")
         return self
 
     def image_resource_budget(self):

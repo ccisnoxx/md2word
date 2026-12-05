@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.core.config import Settings
 from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.execution_support import DocumentJobLifecycle, document_ir_layout_metadata
@@ -643,6 +645,8 @@ class WordRenderExecution:
                 job = lease_guard.job
                 attempt = job
                 lease_token = lease_guard.lease_token
+                if lease_guard.should_abort():
+                    return self.job_repository.get_document_job(job.id) or job
                 if job.prepared_result is not None:
                     finish_prepared_after_lease = job
                 else:
@@ -702,6 +706,22 @@ class WordRenderExecution:
                                 finish_selected_after_lease = result_job
                             else:
                                 return result_job
+                    except SoftTimeLimitExceeded:
+                        timed_out = self.lifecycle.mark_timed_out(
+                            attempt,
+                            trace_id=trace_id,
+                            expected_stage_lease_token=lease_token,
+                        )
+                        if timed_out.status == "failed":
+                            lease_guard.mark_released()
+                        if (
+                            timed_out.status == "running"
+                            and timed_out.retry_count == attempt.retry_count
+                            and timed_out.prepared_result is not None
+                        ):
+                            finish_prepared_after_lease = timed_out
+                        else:
+                            return timed_out
                     except Exception as exc:
                         failed_stage, error_code, unexpected_log_stage = failure_policy.render_failure(
                             exc, attempt.stage, validating_legacy=validating_legacy,
@@ -812,6 +832,8 @@ class WordRenderExecution:
     ) -> tuple[DocumentJobRecord, str]:
         attempt = job
         lease_token = lease_guard.lease_token
+        if lease_guard.should_abort():
+            return self.job_repository.get_document_job(job.id) or job, "done"
         try:
             # 在 recovery_from 回退前优先核验既有未物化候选，命中则跳过重渲染且不发虚假回退事件。
             preloaded_inputs = None
@@ -819,6 +841,8 @@ class WordRenderExecution:
             if raw_candidates:
                 try:
                     preloaded_inputs = self._load_render_inputs(job)
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception:
                     # 输入读取/资源异常交由后续标准回退路径按原阶段合同分类失败。
                     preloaded_inputs = None
@@ -858,8 +882,8 @@ class WordRenderExecution:
                             expected_identity_key=expected_identity_key,
                         )
                         if reused_candidate is not None:
-                            if lease_guard.lease_lost.is_set():
-                                return attempt, "finish_selected"
+                            if lease_guard.should_abort():
+                                return attempt, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
                             uploading = job
                             if job.stage != "uploading":
                                 uploading = self.job_repository.update_document_job_if_current(
@@ -1039,8 +1063,8 @@ class WordRenderExecution:
                     image_budget=image_budget,
                 )
                 if preflight.has_degradations and not preflight.budget_exceeded:
-                    if lease_guard.lease_lost.is_set():
-                        return rendering, "finish_selected"
+                    if lease_guard.should_abort():
+                        return rendering, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
                     all_preflight_ids = [*preflight.table_block_ids, *preflight.image_block_ids]
                     preflight_context = {
                         "operation_kind": "table_plan" if preflight.table_block_ids else "block",
@@ -1078,11 +1102,13 @@ class WordRenderExecution:
             object_degradation_rounds = 0
             page_degradation_rounds = 0
             while True:
-                if lease_guard.lease_lost.is_set():
-                    return rendering, "finish_selected"
+                if lease_guard.should_abort():
+                    return rendering, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
                 try:
                     render_result = render(rendering, document_ir)
                     break
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception as exc:
                     if time.perf_counter() > degradation_deadline:
                         raise
@@ -1123,8 +1149,8 @@ class WordRenderExecution:
                 or replace(render_result.resource_inputs, logo=None) != verified_inputs
             ):
                 raise JobResourceSnapshotError("渲染未使用本次认证的任务资源。", category="conflict")
-            if lease_guard.lease_lost.is_set():
-                return rendering, "finish_selected"
+            if lease_guard.should_abort():
+                return rendering, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
             layout_plan = build_layout_plan(document_ir, layout_strategy=layout_strategy)
             word_content = render_result.content
             render_duration_ms = int((time.perf_counter() - render_started_at) * 1000)
@@ -1180,6 +1206,8 @@ class WordRenderExecution:
                     expected_generation_policy=image_evidence.IMAGE_GENERATION_POLICY,
                 )
                 ensure_renderer_integrity(renderer_metadata)
+            except SoftTimeLimitExceeded:
+                raise
             except Exception as exc:
                 failed = self.lifecycle.mark_failed(
                     checking,
@@ -1197,8 +1225,8 @@ class WordRenderExecution:
                     return failed, "prepared"
                 return failed, "done"
             quality_duration_ms = int((time.perf_counter() - quality_started_at) * 1000)
-            if lease_guard.lease_lost.is_set():
-                return checking, "finish_selected"
+            if lease_guard.should_abort():
+                return checking, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
             uploading = self.job_repository.update_document_job_if_current(
                 checking.id,
                 allowed_statuses={"running"},
@@ -1234,8 +1262,8 @@ class WordRenderExecution:
             if uploading is None:
                 return checking, "finish_selected"
             attempt = uploading
-            if lease_guard.lease_lost.is_set():
-                return uploading, "finish_selected"
+            if lease_guard.should_abort():
+                return uploading, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
             renderer_metadata, preparation = save_report(uploading, ir_file, ir_bytes, renderer_metadata, self.file_service)
             publication_provenance = capture_render_publication_provenance(
                 uploading, ir_file, render_result,
@@ -1298,6 +1326,17 @@ class WordRenderExecution:
                 return uploading, "finish_selected"
             lease_guard.mark_released()
             return prepared, "prepared"
+        except SoftTimeLimitExceeded:
+            timed_out = self.lifecycle.mark_timed_out(
+                attempt,
+                trace_id=trace_id,
+                expected_stage_lease_token=lease_token,
+            )
+            if timed_out.status == "failed":
+                lease_guard.mark_released()
+            if timed_out.status == "running" and timed_out.retry_count == attempt.retry_count and timed_out.prepared_result is not None:
+                return timed_out, "prepared"
+            return timed_out, "done"
         except Exception as exc:
             failed_stage, error_code, unexpected_log_stage = failure_policy.render_failure(
                 exc, attempt.stage, validating_legacy=False,
