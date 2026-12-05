@@ -56,7 +56,9 @@ verification_scope: >-
 
 普通代码更新只动 `hostdzire`。只有域名、证书、WireGuard 或前置转发异常时才排查 `dmit`。
 
-> **当前生产实际运行方式（2026-11-06 核实）**：生产 api/worker 并非由仓库 `docker/prod/docker-compose.yml` 启动，而是由一个冻结的基础 compose 叠加多层 override 运行，MySQL/Redis 来自另一份历史 compose。直接在新 release 内执行下文 `build`/`up -d --no-build` 会丢失 override 中的环境变量与模板绑定挂载，并连带重建 MySQL/Redis。在统一编排之前，普通上线按下节[分层 override 上线](#分层-override-上线当前生产方式)执行；下文“快速上线命令骨架”中的 release 导出、wheel 核对与镜像构建步骤仍适用，`up` 步骤以下节为准。
+> **编排收敛说明（2026-12-05 核实）**：自 PR #97（`657d66fc`）上线起，`hostdzire` 已退役此前 12 层历史 `compose.override.yaml` 与 `/root/md2word/docker-compose.p0.yml` 分叉启动方式，收敛为新 release 目录下的 `docker/prod/docker-compose.yml` 叠加单份 `hostdzire.override.yml`（显式 `external: true` 绑定存量 `md2word-p0_md2word-{var,redis,mysql}` 卷与 `md2word-p0_default` 网络、保留 MySQL 低内存参数及 `a1088a3` 历史模板只读绑定）。下节“分层 override 上线”保留作历史回滚参考。
+
+> **2026-11-06 历史记录**：彼时生产 api/worker 并非由仓库 `docker/prod/docker-compose.yml` 启动，而是由一个冻结的基础 compose 叠加多层 override 运行，MySQL/Redis 来自另一份历史 compose。直接在新 release 内执行下文 `build`/`up -d --no-build` 会丢失 override 中的环境变量与模板绑定挂载，并连带重建 MySQL/Redis。
 
 ## 分层 override 上线（当前生产方式）
 
@@ -270,6 +272,32 @@ MinerU 公开回调当前按下面约定配置：
 即使翻译可用，默认任务模式仍保持 `direct`，避免普通 PDF 转 Word 请求默认消耗翻译额度。
 
 ## 上线记录
+
+### 2026-12-05 第四批安全与稳定性加固上线与端到端验收（PR #97，Batch 4A + Batch 4B）
+
+代码：PR #97，合并提交 `657d66fc`（含 Batch 4A 4 笔、Batch 4B 6 笔与 2 笔任务归档提交）。本次完成 `hostdzire` 5 容器统一编排收敛、MySQL 8.4.9 在线升级至 `2026.12.05-v1`、Redis 密码与非 root 隔离、独立 `pdf-sandbox` 上线、Nginx 安全头/精确 CORS 切换、前端发布以及公网浏览器端到端验收。
+
+| 项目 | 变更 | 回滚点 |
+|---|---|---|
+| 后端 Release 与镜像 | `/root/md2word-releases/657d66fc-batch4-20261205T045537Z`，共享镜像 `md2word-p0:657d66fc-batch4-20261205T045537Z`（按 `requirements/locks/cp311-linux-amd64.txt` 离线强哈希校验，含 `openai==3.40.0 + httpx2==2.16.0`）；收敛为 `docker/prod/docker-compose.yml` + `hostdzire.override.yml`（绑定存量外部卷与网络、保留 MySQL 低内存参数及 `a1088a3` 历史模板只读绑定） | 旧镜像 `md2word-p0:8034ead5-table-values-closed-20261115`；容器与 12 层清单快照 `/root/md2word-backups/pre-batch4-20261205T045537Z/containers-snapshot.txt`；旧编排 `/root/md2word-backups/pre-batch4-20261205T045537Z/docker-compose.p0.yml` |
+| 运行配置（`.env`） | 启用 `APP_ENV=prod`、`APP_CORS_ORIGINS=https://md2word.962850.xyz`、`APP_ENABLE_API_DOCS=false`、`PRODUCTION_STRICT_CONFIG_GUARD=true`、`JOBS_MYSQL_AUTO_SCHEMA_INIT=false`、`PDF_SANDBOX_BACKEND=remote` + `PDF_SANDBOX_REQUIRE_TOKEN=true`、Redis 强密码与防驱逐（`128mb noeviction`）、反代可信来源（本机回环 + `md2word-p0_default` 网桥网关）及 5.8 GiB 宿主机保守内存配额（`api 512m` / `worker 1280m, concurrency=1` / `pdf-sandbox 1g, concurrency=1, Poppler 512m` / `mysql 512m` / `redis 192m`） | `/root/md2word-backups/pre-batch4-20261205T045537Z/old-api.env`（`600`）与 `auth_internal_users.json` |
+| MySQL 8.4.9 迁移 | 停写旧 `worker`/`api` 后静默备份，显式运行 `scripts/ops/migrate_mysql_schema.py` 升级至 `2026.12.05-v1`；122 条 `document_jobs` 与 1983 条 `document_files` 零空值回填，建立 5 个新索引（`idx_document_jobs_archived_status`、`idx_document_jobs_mineru_data_id`、`idx_document_jobs_mineru_batch_id`、`idx_document_files_job_id`、`idx_document_files_norm_object_key`） | 停写静默快照 `/root/md2word-backups/pre-batch4-20261205T045537Z/mysql-md2word-quiesced.sql.gz`（7.3 MiB）与阶段 0 全库快照 `mysql-md2word.sql.gz` |
+| Redis 与 `pdf-sandbox` | `redis` 以 `user: "999:1000"` + `cap_drop: [ALL]` + `--requirepass` + `REDISCLI_AUTH` 探活启动（存量卷原属主即为 `999:1000`）；新增独立无密 `pdf-sandbox`（仅连 `pdf-sandbox-internal` 内部网络，零 `.env`/零卷/零端口暴露）；全 5 服务统一启用 `json-file` 日志轮转（`20m × 5`） | Redis 卷备份 `/root/md2word-backups/pre-batch4-20261205T045537Z/redis-data.tar.gz`（2.3 MiB）与 `var-config.tar.gz`（180 KiB） |
+| Nginx 与前端 | 站点配置同步仓库 `deploy/nginx/md2word-api.962850.xyz.conf`（宿主机 `nginx/1.29.8` 原生支持 `add_header_inherit`，移除 `cors-open.conf`，补齐 SPA CSP 与分路径 `client_max_body_size`），`nginx -t` 通过后重载；前端软链 `current` → `/var/www/md2word-frontend/releases/frontend-657d66fc-batch4-20261205T045537Z` | Nginx 备份 `/root/nginx-backups/md2word-api.962850.xyz.conf.20261205T045537Z`；旧前端 `/var/www/md2word-frontend/releases/frontend-6d25b99-links-login-ttl` |
+
+验证结果（全部通过）：
+- **Linux `httpx2` 翻译出站与 SSRF 冒烟**：离线 `pip check` 零冲突，`_resolve_openai_http_module` 实测解析为 `httpx2 2.16.0`；5 类 SSRF/混淆 IPv4/非 HTTPS 探针全部阻断；真实上游 `deepseek-v4-flash` 短文本翻译冒烟返回有效中文译文。
+- **容器健康与安全隔离**：5 个容器全部 `healthy`（实占内存合计 ~661 MiB，宿主机可用内存 2.5 GiB）；`redis` 匿名 `PING` 返回 `NOAUTH`；`pdf-sandbox` 无 token `/health/ready` 返回 `401`；`worker` 无 `auth_internal_users.json` 挂载，经带密码 Redis 执行 `celery inspect ping` 返回 `pong`。
+- **服务端安全基线与公网 HTTPS 入口**：`/api/v1/health/ready` 返回 `status=ok`、`jobs_dir="var/jobs"`（零宿主机路径泄露）、`pdf_sandbox_ready=true`、`translation_available=true`、`readiness_blockers=[]`；`/docs`/`/redoc`/`/openapi.json` 均返回 `404`；业务只读路由匿名 `403` / `/health/metrics` 匿名 `401`，管理员凭证均返回 `200`（`/health/metrics` 走索引返回 `audit_events: 884`）；`422` 响应剔除 `input` 且零敏感值回显；公网 `/` 具备完整 CSP/HSTS/XFO/XCTO/Referrer-Policy，`/api/` 非法 `Origin` 不回显 `Access-Control-Allow-Origin` 且无重复安全头，合法 `Origin` 精准回显。
+- **公网浏览器端到端人工复核**：
+  1. **页面与 CSP**：登录前 `/login` 及登录后双标签页访问 `/cockpit`、`/jobs`、`/settings/templates`、`/jobs/new`、任务详情页均正常渲染，Console **零 CSP 报错**与脚本错误。
+  2. **双标签页登出同步与 CSRF**：多标签页态下提交写请求 CSRF 校验通过（`201`）；Tab A 点击退出（`POST /api/v1/auth/logout` `200`）后，Tab B 自动同步登出并跳转 `/login?redirect=/cockpit`，无残留态或异常 `403`。
+  3. **真实 PDF 全链路与下载安全头**：上传单页测试 PDF `OPA228_P1.pdf` 创建任务 **`docjob_986f3fc639ce`**（保留未删），经远端 `pdf-sandbox`（`POST /v1/pdf/page-count` `200`）、MinerU 回调（`processed=1`）与 Word 渲染完成 `succeeded`（MySQL 核查 `document_jobs` 新索引列与 `document_files` 10 条产物索引列全部正确写入）；详情与发布预检面板（`GET /publications` `200`）正常；下载成品 `OPA228_P1.docx`（`218,104` 字节，`zipfile.testzip()` 校验完整）返回 `200` 且响应头含 `Cache-Control: private, no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Strict-Transport-Security`。
+
+未验证与后续待跟进项：
+- 线上保留测试任务 `docjob_986f3fc639ce`（状态 `succeeded`），未执行在线删除或真实 S3 物理删除对账；
+- 生产 `.env` 中 `AUTH_JWT_REQUIRE_ISS_AUD` 维持 `false` 平滑兼容过渡期，待一个完整令牌周期后可切换为 `true`；
+- 后续上线以 `/root/md2word-releases/657d66fc-batch4-20261205T045537Z` 的 `.env`、`deploy/auth_internal_users.json` 与 `hostdzire.override.yml` 为新基线，不再沿用旧 12 层 `compose-files.txt`；若切换默认模板至新版仓库字节前，须先按模板发布流程在 MySQL 登记新版本后再解除 `a1088a3` 历史模板只读绑定。
 
 ### 2026-11-09 前端链接修复与登录有效期 7 天（PR #36）
 
