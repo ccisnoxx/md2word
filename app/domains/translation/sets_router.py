@@ -5,7 +5,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.dependencies import get_runtime, get_trace_id, require_admin_actor
+from app.api.dependencies import (
+    get_runtime,
+    get_trace_id,
+    require_admin_actor,
+    require_authenticated_or_admin_access,
+)
 from app.api.errors import bad_request_http_exception, not_found_http_exception
 from app.core.runtime import AppRuntime
 from app.domains.audit.models import ActorContext
@@ -103,6 +108,7 @@ def _draft_snapshot_conflict_http_exception(exc: TranslationTermSetDraftSnapshot
 @router.get("", response_model=TranslationTermSetListResponse)
 def list_translation_term_sets(
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> TranslationTermSetListResponse:
     return _require_translation_term_set_version_service(runtime).list_sets()
 
@@ -111,6 +117,7 @@ def list_translation_term_sets(
 def get_translation_term_set(
     set_id: str,
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> TranslationTermSetDetailResponse:
     try:
         return _require_translation_term_set_version_service(runtime).get_set_detail(set_id)
@@ -124,6 +131,7 @@ def get_translation_term_set(
 def get_translation_term_set_draft(
     set_id: str,
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> TranslationTermSetDraftResponse:
     try:
         return _require_translation_term_set_version_service(runtime).get_draft_response(set_id)

@@ -864,11 +864,20 @@ class HealthService:
             )
         return StartupRecoverySnapshot(mode=mode, status="not_started")
 
+    def _sanitized_jobs_dir_label(self) -> str:
+        """对外健康检查不暴露宿主机绝对路径，仅返回受控相对标签。"""
+
+        raw_data_dir = (self.settings.data_dir or "").strip()
+        candidate = Path(raw_data_dir) if raw_data_dir else Path("var")
+        if candidate.is_absolute() or ".." in candidate.parts:
+            return "<configured>"
+        return (candidate / "jobs").as_posix()
+
     def build_ready_response(self) -> HealthReadyResponse:
         return HealthReadyResponse(
             status="ok",
             app_name=self.settings.app_name,
             deployment=self._build_deployment_info(),
-            jobs_dir=str(self.settings.jobs_dir),
+            jobs_dir=self._sanitized_jobs_dir_label(),
             dependency_checks=self.build_dependency_checks(),
         )
