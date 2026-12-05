@@ -71,9 +71,16 @@ def build_document_job_response(
     job: DocumentJobRecord,
     *,
     available_actions: dict[str, DocumentJobAvailableActionResponse] | None = None,
+    check_publication_evidence: bool = True,
+    check_legacy_template_binding: bool | None = None,
 ) -> DocumentJobResponse:
     if available_actions is None:
-        job, available_actions = runtime.document_job_use_cases.read_model.build_job_read_view(job, user=user)
+        job, available_actions = runtime.document_job_use_cases.read_model.build_job_read_view(
+            job,
+            user=user,
+            check_publication_evidence=check_publication_evidence,
+            check_legacy_template_binding=check_legacy_template_binding,
+        )
     counters = derive_generation_counters(job)
     return DocumentJobResponse(
         **{

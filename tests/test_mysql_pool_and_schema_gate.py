@@ -116,6 +116,9 @@ class _LockControllingCursor:
     def fetchone(self):
         return self._last_row
 
+    def fetchall(self):
+        return []
+
 
 class _LockControllingConnection:
     def __init__(self, cursor: _LockControllingCursor) -> None:

@@ -28,3 +28,8 @@ class SqliteAuditEventRepository:
                 "SELECT payload FROM audit_events ORDER BY created_at, id"
             ).fetchall()
         return [AuditEvent.model_validate_json(row["payload"]) for row in rows]
+
+    def count_audit_events(self) -> int:
+        with self.backend.connect() as connection:
+            row = connection.execute("SELECT COUNT(*) AS count FROM audit_events").fetchone()
+        return int(row["count"]) if row is not None else 0

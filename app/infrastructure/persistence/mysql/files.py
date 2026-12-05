@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # app/infrastructure/persistence/mysql/files.py: MySQL backend的正式文档文件仓储。
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 import json
@@ -13,7 +13,8 @@ from app.domains.files.repository import DocumentFileReaderProtocol
 from app.domains.document_jobs.list_query import document_file_review_storage_from_raw
 from app.infrastructure.persistence.mysql.backend import MysqlPersistenceBackend
 from app.domains.files.result_registration import (
-    expired_file, materialized_file, patched_file, ensure_file_mutation_allowed,
+    document_file_index_columns, expired_file, materialized_file, normalize_document_file_object_key,
+    patched_file, ensure_file_mutation_allowed,
     reserved_file_deletion, reclaimed_file_deletion, finished_file_deletion,
     ensure_new_file_identity, ensure_result_descriptor_matches,
 )
@@ -46,12 +47,28 @@ class MysqlDocumentFileRepository:
     def _write_file(self, connection: Any, record: DocumentFileRecord, *, create: bool = False) -> None:
         payload = self.backend.dump_payload(record)
         projection = document_file_review_storage_from_raw(payload)
+        index_cols = document_file_index_columns(record)
         if create:
-            query = "INSERT INTO document_files (file_id, payload, created_at, updated_at, review_query_json, review_descriptor_key, review_receipt_key) VALUES (%s, %s, %s, %s, %s, %s, %s)"
-            params = (record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(), *projection)
+            query = (
+                "INSERT INTO document_files (file_id, payload, created_at, updated_at, "
+                "job_id, file_type, normalized_object_key, "
+                "review_query_json, review_descriptor_key, review_receipt_key) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            )
+            params = (
+                record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(),
+                *index_cols, *projection,
+            )
         else:
-            query = "UPDATE document_files SET payload = %s, created_at = %s, updated_at = %s, review_query_json = %s, review_descriptor_key = %s, review_receipt_key = %s WHERE file_id = %s"
-            params = (payload, record.created_at.isoformat(), record.updated_at.isoformat(), *projection, record.id)
+            query = (
+                "UPDATE document_files SET payload = %s, created_at = %s, updated_at = %s, "
+                "job_id = %s, file_type = %s, normalized_object_key = %s, "
+                "review_query_json = %s, review_descriptor_key = %s, review_receipt_key = %s WHERE file_id = %s"
+            )
+            params = (
+                payload, record.created_at.isoformat(), record.updated_at.isoformat(),
+                *index_cols, *projection, record.id,
+            )
         with connection.cursor() as cursor:
             cursor.execute(query, params)
 
@@ -93,6 +110,68 @@ class MysqlDocumentFileRepository:
         with self.backend.connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT payload FROM document_files ORDER BY created_at, file_id")
+                rows = cursor.fetchall()
+        return [DocumentFileRecord.model_validate_json(row["payload"]) for row in rows]
+
+    def list_document_files_for_job(
+        self,
+        job_id: str,
+        *,
+        include_file_ids: Sequence[str] = (),
+        file_types: Sequence[str] | None = None,
+    ) -> list[DocumentFileRecord]:
+        """按 job_id 索引与附加 file_id 主键精准读取任务关联文件，替代全表扫描。"""
+
+        records_by_id: dict[str, DocumentFileRecord] = {}
+        allowed_types = tuple(dict.fromkeys(file_types)) if file_types is not None else None
+        extra_ids = tuple(dict.fromkeys(fid for fid in include_file_ids if fid))
+        with self.backend.connect() as connection:
+            with connection.cursor() as cursor:
+                if allowed_types is not None:
+                    if not allowed_types:
+                        return []
+                    placeholders = ", ".join(["%s"] * len(allowed_types))
+                    cursor.execute(
+                        f"SELECT payload FROM document_files WHERE job_id = %s AND file_type IN ({placeholders}) "
+                        "ORDER BY created_at, file_id",
+                        (job_id, *allowed_types),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT payload FROM document_files WHERE job_id = %s ORDER BY created_at, file_id",
+                        (job_id,),
+                    )
+                for row in cursor.fetchall():
+                    record = DocumentFileRecord.model_validate_json(row["payload"])
+                    records_by_id[record.id] = record
+                missing_extra = [fid for fid in extra_ids if fid not in records_by_id]
+                for file_id in missing_extra:
+                    cursor.execute("SELECT payload FROM document_files WHERE file_id = %s", (file_id,))
+                    row = cursor.fetchone()
+                    if row is None:
+                        continue
+                    record = DocumentFileRecord.model_validate_json(row["payload"])
+                    if allowed_types is None or record.file_type in allowed_types:
+                        records_by_id[record.id] = record
+        return sorted(records_by_id.values(), key=lambda item: (item.created_at, item.id))
+
+    def list_document_files_by_normalized_object_keys(
+        self,
+        normalized_keys: Sequence[str],
+    ) -> list[DocumentFileRecord]:
+        """按规范化 object_key 索引查重，替代发布预检中的全表扫描。"""
+
+        deduped = tuple(dict.fromkeys(normalize_document_file_object_key(key) for key in normalized_keys if key))
+        if not deduped:
+            return []
+        placeholders = ", ".join(["%s"] * len(deduped))
+        with self.backend.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT payload FROM document_files WHERE normalized_object_key IN ({placeholders}) "
+                    "ORDER BY created_at, file_id",
+                    deduped,
+                )
                 rows = cursor.fetchall()
         return [DocumentFileRecord.model_validate_json(row["payload"]) for row in rows]
 

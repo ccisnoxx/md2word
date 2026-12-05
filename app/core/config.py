@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     deployment_id: str = ""
     log_format: Literal["text", "json"] = "text"
     app_cors_origins: str = "http://127.0.0.1:3000,http://localhost:3000"
+    # 生产环境默认关闭 Swagger/OpenAPI 文档端点，None 表示自动跟随 not production_like。
+    app_enable_api_docs: bool | None = None
+    # 非文件上传路由的全局请求体上限（默认 2 MiB）；MinerU 回调单独限制（默认 1 MiB）。
+    app_max_request_body_bytes: int = Field(default=2 * 1024 * 1024, ge=65_536, le=67_108_864)
+    mineru_callback_max_body_bytes: int = Field(default=1 * 1024 * 1024, ge=16_384, le=16_777_216)
     data_dir: str = "var"
     # file 保持本地开发默认值；database 表示 sqlite，mysql 需显式配置。
     jobs_repository_backend: Literal["file", "database", "mysql"] = "file"
@@ -160,6 +165,10 @@ class Settings(BaseSettings):
     document_jobs_celery_worker_concurrency: int = Field(default=2, ge=1, le=32)
     document_jobs_celery_worker_max_tasks_per_child: int = Field(default=50, ge=0, le=10_000)
     document_jobs_celery_worker_max_memory_per_child_kb: int = Field(default=1_048_576, ge=0, le=16_777_216)
+    document_jobs_celery_socket_timeout_seconds: float = Field(default=10.0, gt=0, le=300.0)
+    document_jobs_celery_socket_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60.0)
+    document_jobs_celery_health_check_interval_seconds: int = Field(default=30, ge=0, le=300)
+    health_write_probe_cache_ttl_seconds: float = Field(default=5.0, ge=0.0, le=60.0)
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
     translation_provider_batch_max_attempts: int = 2
@@ -226,6 +235,7 @@ class Settings(BaseSettings):
     mineru_upload_host_allowlist: str = "mineru.net,cdn-mineru.openxlab.org.cn,aliyuncs.com"
     mineru_upload_trust_env: bool = False
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
+    mineru_result_download_total_timeout_seconds: float = Field(default=600.0, gt=0, le=3600.0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
     # 生产/公开部署严格启动护栏开关：默认 false 保持既有就绪测试兼容，.env.example 默认 true 供生产启用。
     production_strict_config_guard: bool = False
@@ -235,6 +245,10 @@ class Settings(BaseSettings):
     translation_provider_backend: Literal["disabled", "openai_compatible"] = "disabled"
     translation_provider_timeout_seconds: float = 120.0
     translation_provider_max_output_tokens: int = 12000
+    # 仅由只读运维环境变量显式放行内网/私有模型主机（逗号分隔主机名或 IP），Web UI 不可绕过 SSRF 护栏。
+    translation_provider_allowed_private_hosts: str = ""
+    # 限制单次翻译 Provider 响应体字节上限（默认 8 MiB），防止恶意/异常上游撑爆 Worker 内存。
+    translation_provider_max_response_bytes: int = Field(default=8_388_608, ge=65_536, le=67_108_864)
     # 表格翻译上下文三态策略：默认 best_effort（单表异常/超预算仅跳过该表上下文，不拖垮整份文档）。
     translation_table_context_mode: Literal["off", "best_effort", "strict"] = "best_effort"
     # 兼容旧布尔环境变量：仅当未显式设置 translation_table_context_mode 时生效（true -> best_effort, false -> off）。
@@ -382,8 +396,34 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
-        values = [item.strip() for item in self.app_cors_origins.split(",")]
-        return [item for item in values if item]
+        origins: list[str] = []
+        for raw_item in self.app_cors_origins.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            parsed = urlsplit(item)
+            normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            if normalized not in origins:
+                origins.append(normalized)
+        return origins
+
+    @property
+    def effective_api_docs_enabled(self) -> bool:
+        """生产或公开部署默认关闭 /docs、/redoc 与 /openapi.json，本地 dev/test 默认开启。"""
+        if self.app_enable_api_docs is not None:
+            return self.app_enable_api_docs
+        return not self.production_like
+
+    @property
+    def parsed_translation_provider_allowed_private_hosts(self) -> tuple[str, ...]:
+        """解析运维显式放行的私有翻译模型主机白名单（去重小写）。"""
+
+        hosts: list[str] = []
+        for raw_item in self.translation_provider_allowed_private_hosts.split(","):
+            normalized = raw_item.strip().lower().strip("[]").rstrip(".")
+            if normalized and normalized not in hosts:
+                hosts.append(normalized)
+        return tuple(hosts)
 
     @property
     def bundled_template_seed(self) -> BundledTemplateSeed | None:
@@ -575,6 +615,37 @@ class Settings(BaseSettings):
         if self.auth_refresh_token_expire_minutes < self.auth_cookie_access_token_expire_minutes:
             raise ValueError("AUTH_REFRESH_TOKEN_EXPIRE_MINUTES 不能小于 AUTH_COOKIE_ACCESS_TOKEN_EXPIRE_MINUTES。")
         return self
+
+    @field_validator("app_cors_origins")
+    @classmethod
+    def _validate_app_cors_origins(cls, value: str) -> str:
+        for raw_item in value.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            if "*" in item:
+                raise ValueError(
+                    "APP_CORS_ORIGINS 不允许包含通配符 *（服务已启用 allow_credentials=True）。"
+                )
+            if any(ch.isspace() for ch in item):
+                raise ValueError(f"APP_CORS_ORIGINS 包含空白字符：{item!r}。")
+            parsed = urlsplit(item)
+            try:
+                _ = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"APP_CORS_ORIGINS 包含非法端口：{item!r}。") from exc
+            if (
+                parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path != ""
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(f"APP_CORS_ORIGINS 包含非法 Origin（不可含路径、尾斜杠或查询参数）：{item!r}。")
+        return value
 
     @field_validator("auth_jwt_issuer", "auth_jwt_audience")
     @classmethod

@@ -961,7 +961,7 @@ def publish_template_resource_version(
     service = runtime.resource_version_service
     if service is None:
         raise AssertionError("resource_version_service is required for this test")
-    template_path = runtime.settings.data_path / "test_resources" / "templates" / template_id / f"v{version}.docx"
+    template_path = runtime.settings.templates_storage_dir / template_id / f"v{version}.docx"
     template_path.parent.mkdir(parents=True, exist_ok=True)
     template_path.write_bytes(content)
     layout_path = runtime.settings.layout_config_path
@@ -1995,7 +1995,8 @@ class FastAPIJobsBackendTests(TestCase):
                         "mode": "direct_pdf_to_word",
                     },
                 )
-                response = client.get("/api/v1/health/metrics")
+                admin_headers = build_auth_header(client, username="admin", password="admin-pass")
+                response = client.get("/api/v1/health/metrics", headers=admin_headers)
 
         self.assertEqual(create_response.status_code, 201)
         self.assertEqual(response.status_code, 200)
@@ -2261,11 +2262,11 @@ class FastAPIJobsBackendTests(TestCase):
 
     def test_health_metrics_reports_default_resource_versions_in_mysql_mode(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            runtime = build_mysql_test_runtime(Path(temp_dir))
+            runtime = build_mysql_test_runtime(Path(temp_dir), admin_token="secret-admin")
             publish_default_job_resources(runtime, include_translation=True)
             app = create_app(runtime)
             with TestClient(app) as client:
-                response = client.get("/api/v1/health/metrics")
+                response = client.get("/api/v1/health/metrics", headers={"X-Admin-Token": "secret-admin"})
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -9032,7 +9033,8 @@ class FastAPIJobsBackendTests(TestCase):
                     f"/api/v1/document-jobs/{job_id}/callback-messages/summary",
                     headers=headers,
                 )
-                metrics_response = client.get("/api/v1/health/metrics")
+                admin_headers = build_auth_header(client, username="admin", password="admin-pass")
+                metrics_response = client.get("/api/v1/health/metrics", headers=admin_headers)
 
                 queued_counts = runtime.document_job_callback_message_store.count_callback_messages_by_status()
                 replayable_messages = runtime.document_job_callback_message_store.list_replayable_callback_messages(job_id)
@@ -10982,9 +10984,10 @@ class FastAPIJobsBackendTests(TestCase):
 
     def test_templates_read_api_returns_default_template_and_bound_configs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            app = create_app(build_test_runtime(Path(temp_dir)))
+            app = create_app(build_test_runtime(Path(temp_dir), admin_token="secret-admin"))
+            admin_headers = {"X-Admin-Token": "secret-admin"}
             with TestClient(app) as client:
-                list_response = client.get("/api/v1/templates")
+                list_response = client.get("/api/v1/templates", headers=admin_headers)
                 self.assertEqual(list_response.status_code, 200)
                 items = list_response.json()["items"]
                 self.assertEqual(len(items), 1)
@@ -10994,7 +10997,7 @@ class FastAPIJobsBackendTests(TestCase):
                 self.assertTrue(items[0]["layout_config"]["exists"])
                 self.assertTrue(items[0]["subscript_config"]["exists"])
 
-                detail_response = client.get("/api/v1/templates/default")
+                detail_response = client.get("/api/v1/templates/default", headers=admin_headers)
                 self.assertEqual(detail_response.status_code, 200)
                 detail = detail_response.json()
                 self.assertEqual(detail["id"], "default")
@@ -11087,9 +11090,12 @@ class FastAPIJobsBackendTests(TestCase):
 
     def test_template_download_returns_docx(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            app = create_app(build_test_runtime(Path(temp_dir)))
+            app = create_app(build_test_runtime(Path(temp_dir), admin_token="secret-admin"))
             with TestClient(app) as client:
-                response = client.get("/api/v1/templates/default/download")
+                response = client.get(
+                    "/api/v1/templates/default/download",
+                    headers={"X-Admin-Token": "secret-admin"},
+                )
 
         self.assertEqual(response.status_code, 200)
         self.assertIn(
@@ -11202,7 +11208,10 @@ class FastAPIJobsBackendTests(TestCase):
                 self.assertEqual(replace_response.status_code, 200)
                 self.assertEqual(replace_response.json()["version"], 2)
 
-                download_response = client.get("/api/v1/templates/managed/download")
+                download_response = client.get(
+                    "/api/v1/templates/managed/download",
+                    headers={"X-Admin-Token": "secret-admin"},
+                )
                 versions_response = client.get(
                     "/api/v1/templates/managed/versions",
                     headers={"X-Admin-Token": "secret-admin"},
@@ -11211,7 +11220,10 @@ class FastAPIJobsBackendTests(TestCase):
                     "/api/v1/templates/managed",
                     headers={"X-Admin-Token": "secret-admin"},
                 )
-                missing_response = client.get("/api/v1/templates/managed")
+                missing_response = client.get(
+                    "/api/v1/templates/managed",
+                    headers={"X-Admin-Token": "secret-admin"},
+                )
 
         self.assertEqual(download_response.status_code, 200)
         self.assertEqual(download_response.content, v2_content)
@@ -11361,7 +11373,10 @@ class FastAPIJobsBackendTests(TestCase):
                     json={"set_default_reason": "switch production to compact density"},
                     headers={"X-Admin-Token": "secret-admin"},
                 )
-                download_response = client.get("/api/v1/templates/managed/download")
+                download_response = client.get(
+                    "/api/v1/templates/managed/download",
+                    headers={"X-Admin-Token": "secret-admin"},
+                )
                 disable_v1_response = client.post(
                     "/api/v1/templates/managed/versions/1/disable",
                     headers={"X-Admin-Token": "secret-admin"},
@@ -11435,7 +11450,8 @@ class FastAPIJobsBackendTests(TestCase):
             repository = runtime.resource_version_service.repository
             upload = root / "candidate.docx"
             upload.write_bytes(template_docx_content("候选模板"))
-            layout = root / "candidate.yaml"
+            layout = runtime.settings.templates_storage_dir / "candidate.yaml"
+            layout.parent.mkdir(parents=True, exist_ok=True)
             layout.write_text("schema_version: template-config/v1\nnormal:\n  font_name: 宋体\n", encoding="utf-8")
             with TestClient(create_app(runtime)) as client:
                 draft = service.create_template_version(
@@ -12304,7 +12320,10 @@ class FastAPIJobsBackendTests(TestCase):
             original_runtime_yaml = runtime.settings.term_rules_runtime_yaml_file.read_text(encoding="utf-8")
             app = create_app(runtime)
             with TestClient(app) as client:
-                category_id = client.get("/api/v1/term-rule-categories").json()["items"][0]["id"]
+                category_id = client.get(
+                    "/api/v1/term-rule-categories",
+                    headers={"X-Admin-Token": "secret-admin"},
+                ).json()["items"][0]["id"]
                 list_before_response = client.get(
                     "/api/v1/term-rule-sets/electronics-default/draft/rules?q=VOLD",
                     headers={"X-Admin-Token": "secret-admin"},
@@ -12408,7 +12427,10 @@ class FastAPIJobsBackendTests(TestCase):
             )
             app = create_app(runtime)
             with TestClient(app) as client:
-                category_id = client.get("/api/v1/term-rule-categories").json()["items"][0]["id"]
+                category_id = client.get(
+                    "/api/v1/term-rule-categories",
+                    headers={"X-Admin-Token": "secret-admin"},
+                ).json()["items"][0]["id"]
                 draft_before_response = client.get(
                     "/api/v1/term-rule-sets/electronics-default/draft",
                     headers={"X-Admin-Token": "secret-admin"},
@@ -12659,7 +12681,10 @@ class FastAPIJobsBackendTests(TestCase):
                     "/api/v1/term-rule-sets/electronics-default",
                     headers={"X-Admin-Token": "secret-admin"},
                 ).json()["default_version"]
-                category_id = client.get("/api/v1/term-rule-categories").json()["items"][0]["id"]
+                category_id = client.get(
+                    "/api/v1/term-rule-categories",
+                    headers={"X-Admin-Token": "secret-admin"},
+                ).json()["items"][0]["id"]
                 draft_rules = client.get(
                     "/api/v1/term-rule-sets/electronics-default/draft/rules?page_size=20",
                     headers={"X-Admin-Token": "secret-admin"},
@@ -14107,10 +14132,11 @@ class FastAPIJobsBackendTests(TestCase):
             with TestClient(app) as client:
                 headers = build_auth_header(client)
                 admin_headers = build_auth_header(client, username="admin", password="admin-pass")
-                categories_response = client.get("/api/v1/term-rule-categories")
+                categories_response = client.get("/api/v1/term-rule-categories", headers=headers)
                 self.assertEqual(categories_response.status_code, 200)
                 self.assertGreater(len(categories_response.json()["items"]), 0)
 
+                client.cookies.clear()
                 anonymous_rules_response = client.get("/api/v1/term-rules")
                 self.assertEqual(anonymous_rules_response.status_code, 401)
 
@@ -14605,10 +14631,13 @@ class FastAPIJobsBackendTests(TestCase):
 
     def test_translation_term_set_management_api_returns_503_without_mysql_service(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            runtime = build_test_runtime(Path(temp_dir))
+            runtime = build_test_runtime(Path(temp_dir), admin_token="secret-admin")
             app = create_app(runtime)
             with TestClient(app) as client:
-                response = client.get("/api/v1/translation-term-sets")
+                response = client.get(
+                    "/api/v1/translation-term-sets",
+                    headers={"X-Admin-Token": "secret-admin"},
+                )
 
         self.assertEqual(response.status_code, 503)
 

@@ -197,10 +197,15 @@ class MinerUExecution:
             )
 
     def find_job_for_mineru_callback(self, payload: dict[str, Any]) -> DocumentJobRecord | None:
-        """按 MinerU callback 里的 data_id/batch_id 匹配 document_job。"""
+        """按 MinerU callback 里的 data_id/batch_id 走索引查找 document_job，避免验签前扫全表。"""
 
         data_id = str(payload.get("data_id") or "").strip()
         batch_id = str(payload.get("batch_id") or "").strip()
+        if not data_id and not batch_id:
+            return None
+        finder = getattr(self.job_repository, "find_document_job_by_mineru_reference", None)
+        if callable(finder):
+            return finder(data_id=data_id or None, batch_id=batch_id or None)
         jobs = self.job_repository.list_document_jobs()
         if data_id:
             for job in jobs:
@@ -774,4 +779,5 @@ class MinerUExecution:
             model_version=self.settings.mineru_model_version,
             user_token=config.uid or "",
             max_result_bytes=self.settings.mineru_result_max_bytes,
+            download_total_timeout_seconds=self.settings.mineru_result_download_total_timeout_seconds,
         )

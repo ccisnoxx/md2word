@@ -429,7 +429,7 @@ class TemplateSeedHistoryTests(TestCase):
         bundled_path = self.root / BUNDLED_TEMPLATE_MANIFEST
         bundled_path.write_bytes(self.settings.templates_manifest_file.read_bytes())
         self.settings.templates_manifest_path = str(bundled_path)
-        old_path = self._docx("history/old-catalog-seed.docx", "旧默认")
+        old_path = self._docx("resources/templates/history/old-catalog-seed.docx", "旧默认")
         self._register(1, self._payload(1, old_path))
         self.repository.set_default_resource_version("template", "default", "1")
         self.reader.catalog_repository = catalog = Mock(

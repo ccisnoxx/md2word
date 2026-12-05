@@ -29,7 +29,12 @@ def get_health_ready(runtime: AppRuntime = Depends(get_runtime)) -> HealthReadyR
 
 
 @router.get("/metrics", response_model=HealthMetricsResponse)
-def get_health_metrics(runtime: AppRuntime = Depends(get_runtime)) -> HealthMetricsResponse:
+def get_health_metrics(
+    runtime: AppRuntime = Depends(get_runtime),
+    _actor=Depends(require_admin_user_or_token_actor),
+) -> HealthMetricsResponse:
+    """返回 Admin-only 只读运行指标汇总，禁止匿名全表扫描。"""
+
     return runtime.health_service.build_metrics_response()
 
 

@@ -18,7 +18,7 @@ from typing import AsyncIterator
 from fastapi import Depends, FastAPI, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from PIL import Image
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.errors import ApplicationError
@@ -67,6 +67,7 @@ class PdfSandboxServerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=None, extra="ignore")
 
     pdf_sandbox_token: str = ""
+    pdf_sandbox_require_token: bool = False
     pdf_sandbox_max_request_bytes: int = Field(default=134_217_728, ge=1_048_576, le=268_435_456)
     pdf_sandbox_max_concurrency: int = Field(default=4, ge=1, le=32)
     pdf_sandbox_max_timeout_seconds: float = Field(default=180.0, ge=2.0, le=300.0)
@@ -102,6 +103,12 @@ class PdfSandboxServerSettings(BaseSettings):
                 f"POPPLER_LINUX_MAX_MEMORY_BYTES 必须为 0 或至少 {MIN_POPPLER_LINUX_MAX_MEMORY_BYTES} bytes。"
             )
         return value
+
+    @model_validator(mode="after")
+    def _validate_required_token(self) -> PdfSandboxServerSettings:
+        if self.pdf_sandbox_require_token and not self.pdf_sandbox_token:
+            raise ValueError("PDF_SANDBOX_REQUIRE_TOKEN=true 时必须配置非空 PDF_SANDBOX_TOKEN。")
+        return self
 
 
 class _SandboxHttpError(Exception):

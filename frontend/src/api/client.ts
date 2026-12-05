@@ -9,14 +9,42 @@ type UnauthorizedHandler = (error: ApiClientError) => void;
 
 type AuthAwareRequestConfig = InternalAxiosRequestConfig & {
   _authRefreshed?: boolean;
+  _csrfRetried?: boolean;
   _skipAuthRefresh?: boolean;
 };
 
 const UNSAFE_HTTP_METHODS = new Set(["post", "put", "patch", "delete"]);
 const SKIP_REFRESH_PATHS = ["/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout"];
+const CROSS_TAB_REFRESH_LOCK_NAME = "md2word-auth-refresh";
 
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 let pendingRefresh: Promise<void> | null = null;
+
+function readRequestHeader(config: InternalAxiosRequestConfig, name: string): string | null {
+  const headers = AxiosHeaders.from(config.headers);
+  const value = headers.get(name);
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** 支持 Web Locks API 时在同源多标签页间串行化会话刷新；若浏览器环境拒绝锁申请则安全降级直连执行。 */
+async function runWithCrossTabRefreshLock<T>(task: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    let entered = false;
+    try {
+      return await navigator.locks.request(CROSS_TAB_REFRESH_LOCK_NAME, () => {
+        entered = true;
+        return task();
+      });
+    } catch (error) {
+      if (entered) {
+        throw error;
+      }
+      // 非安全上下文、沙盒 iframe 或受限隐私模式下 navigator.locks.request 可能抛出 SecurityError/NotSupportedError。
+      return task();
+    }
+  }
+  return task();
+}
 
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
@@ -43,24 +71,46 @@ export const apiClient = axios.create({
   },
 });
 
-/** 单飞并合会话刷新：同一时刻多个并发 401 请求只触发一次 /api/v1/auth/refresh。 */
+/** 单飞并合会话刷新：同一时刻多个并发 401（含跨标签页）串行刷新，并在 CSRF 轮换竞态时自动重读 Cookie 重试一次。 */
 export function triggerSingleFlightRefresh(): Promise<void> {
   if (!pendingRefresh) {
-    pendingRefresh = apiClient
-      .post("/api/v1/auth/refresh", undefined, {
-        _skipAuthRefresh: true,
-      } as AxiosRequestConfig)
-      .then(() => undefined)
-      .catch((refreshError) => {
+    const csrfBeforeLock = getCsrfTokenFromCookie();
+
+    const executeRefresh = async (retryOnCsrfRotation: boolean): Promise<void> => {
+      const csrfSent = getCsrfTokenFromCookie();
+      try {
+        await apiClient.post("/api/v1/auth/refresh", undefined, {
+          _skipAuthRefresh: true,
+        } as AxiosRequestConfig);
+      } catch (refreshError) {
         const refreshClientError = normalizeApiError(refreshError);
+        if (
+          retryOnCsrfRotation &&
+          refreshClientError.status === 403 &&
+          refreshClientError.code === "csrf_failed"
+        ) {
+          const latestCsrf = getCsrfTokenFromCookie();
+          if (latestCsrf && latestCsrf !== csrfSent) {
+            return executeRefresh(false);
+          }
+        }
         if (refreshClientError.status === 401 || refreshClientError.status === 403) {
           unauthorizedHandler?.(refreshClientError);
         }
         return Promise.reject(refreshClientError);
-      })
-      .finally(() => {
-        pendingRefresh = null;
-      });
+      }
+    };
+
+    pendingRefresh = runWithCrossTabRefreshLock(async () => {
+      const csrfInLock = getCsrfTokenFromCookie();
+      // 等锁期间若同源另一标签页已完成刷新并轮换了 CSRF Cookie，直接复用新会话，不再重复刷新。
+      if (csrfBeforeLock && csrfInLock && csrfInLock !== csrfBeforeLock) {
+        return undefined;
+      }
+      return executeRefresh(true);
+    }).finally(() => {
+      pendingRefresh = null;
+    });
   }
   return pendingRefresh;
 }
@@ -97,6 +147,22 @@ apiClient.interceptors.response.use(
         return await apiClient.request(originalConfig);
       } catch (refreshError) {
         return Promise.reject(normalizeApiError(refreshError));
+      }
+    }
+
+    if (
+      clientError.status === 403 &&
+      clientError.code === "csrf_failed" &&
+      originalConfig &&
+      !originalConfig._csrfRetried &&
+      !originalConfig._skipAuthRefresh &&
+      !isSkipRefreshUrl(originalConfig.url)
+    ) {
+      const sentCsrf = readRequestHeader(originalConfig, "X-CSRF-Token");
+      const latestCsrf = getCsrfTokenFromCookie();
+      if (latestCsrf && latestCsrf !== sentCsrf) {
+        originalConfig._csrfRetried = true;
+        return apiClient.request(originalConfig);
       }
     }
 

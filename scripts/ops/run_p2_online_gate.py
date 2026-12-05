@@ -119,7 +119,7 @@ def run_p2_online_gate(
     session = build_authenticated_session(config)
     live_check = fetch_json_check(config, requests.Session(), config.base_url, "/api/v1/health/live", "live")
     ready_check = fetch_json_check(config, requests.Session(), config.base_url, "/api/v1/health/ready", "ready")
-    metrics_check = fetch_json_check(config, requests.Session(), config.base_url, "/api/v1/health/metrics", "metrics")
+    metrics_check = fetch_json_check(config, session, config.base_url, "/api/v1/health/metrics", "metrics")
     ops_alerts_check = fetch_json_check(config, session, config.base_url, "/api/v1/health/ops-alerts", "ops_alerts")
     public_checks = build_public_checks(config)
     release_check = build_release_check(config, release_check_unittest_targets) if config.run_release_check else skipped_check("release_check")

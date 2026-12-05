@@ -70,9 +70,21 @@ def download_document_job_result(
 ):
     download = runtime.document_job_use_cases.downloads.resolve_token_download(job_id, token=token)
     if download.redirect_url is not None:
-        return RedirectResponse(download.redirect_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+        return RedirectResponse(
+            download.redirect_url,
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
     return FileResponse(
         download.local_path,
         media_type=download.file.mime_type,
         filename=download.file.original_filename,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
     )

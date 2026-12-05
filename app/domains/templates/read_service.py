@@ -1814,11 +1814,28 @@ class TemplateReadService:
         finally:
             temp_path.unlink(missing_ok=True)
 
+    def _allowed_manifest_roots(self) -> tuple[Path, ...]:
+        """仅允许模板专用受控根目录，严格隔离仓库根 .env/deploy 与数据根下的密钥/业务库文件。"""
+
+        candidates = (
+            self.settings.root_dir / "resources" / "templates",
+            self.settings.root_dir / "resources" / "template_configs",
+            self.settings.templates_storage_dir,
+            self.settings.templates_manifest_file.parent,
+        )
+        roots: list[Path] = []
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        return tuple(roots)
+
     def _resolve_manifest_path(self, raw_path: str) -> Path:
         path = Path(raw_path)
-        if path.is_absolute():
-            return path
-        return (self.settings.root_dir / path).resolve()
+        resolved = path.resolve() if path.is_absolute() else (self.settings.root_dir / path).resolve()
+        if not any(resolved.is_relative_to(root) for root in self._allowed_manifest_roots()):
+            raise RuntimeError("模板资源路径超出允许目录边界。")
+        return resolved
 
     def _to_repo_relative_path(self, path: Path) -> str:
         try:

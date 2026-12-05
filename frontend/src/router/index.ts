@@ -7,7 +7,9 @@ import AppLayout from "@/layouts/AppLayout.vue";
 import { getDefaultProtectedRoute, type AppAccessContext } from "@/navigation/appShell";
 import { pinia } from "@/stores";
 import { useAuthStore } from "@/stores/auth";
+import { subscribeAuthSessionSync } from "@/utils/authSessionSync";
 import { getCsrfTokenFromCookie } from "@/utils/authStorage";
+import { isSafeSameOriginReloadTarget, sanitizeInternalRedirect } from "@/utils/redirect";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -178,8 +180,13 @@ function reloadForStaleChunk(to: RouteLocationNormalized): boolean {
   if (now - lastReloadAt < CHUNK_RELOAD_WINDOW_MS) {
     return false;
   }
+  const targetHref = router.resolve(to.fullPath).href;
+  const currentOrigin = typeof window.location?.origin === "string" ? window.location.origin : undefined;
+  if (!isSafeSameOriginReloadTarget(targetHref, currentOrigin)) {
+    return false;
+  }
   window.sessionStorage.setItem(CHUNK_RELOAD_AT_KEY, String(now));
-  window.location.assign(router.resolve(to.fullPath).href);
+  window.location.assign(targetHref);
   return true;
 }
 
@@ -208,7 +215,8 @@ function loginRedirect(
   to: RouteLocationNormalized,
   authReason?: string,
 ): { path: string; query: Record<string, string> } {
-  const query: Record<string, string> = to.fullPath === "/login" ? {} : { redirect: to.fullPath };
+  const safeRedirect = sanitizeInternalRedirect(to.fullPath);
+  const query: Record<string, string> = safeRedirect ? { redirect: safeRedirect } : {};
   if (authReason) {
     query.auth = authReason;
   }
@@ -250,6 +258,25 @@ function routePermissions(to: RouteLocationNormalized): string[] {
 }
 
 let bootstrappingAuth = false;
+let bootstrapPromise: Promise<unknown> | null = null;
+
+async function ensureSessionBootstrapped(auth: ReturnType<typeof useAuthStore>): Promise<unknown> {
+  if (!bootstrapPromise) {
+    bootstrappingAuth = true;
+    bootstrapPromise = auth
+      .loadCurrentUser()
+      .then(() => null)
+      .catch((caught) => {
+        auth.clearSession();
+        return caught;
+      })
+      .finally(() => {
+        bootstrappingAuth = false;
+        bootstrapPromise = null;
+      });
+  }
+  return bootstrapPromise;
+}
 
 router.beforeEach(async (to) => {
   const auth = useAuthStore(pinia);
@@ -261,14 +288,7 @@ router.beforeEach(async (to) => {
     }
     // 仅在存在同源会话提示（CSRF Cookie）且尚未初始化时探测后端会话，避免未登录访问登录页产生无效 401。
     if (!auth.bootstrapped && Boolean(getCsrfTokenFromCookie())) {
-      bootstrappingAuth = true;
-      try {
-        await auth.loadCurrentUser();
-      } catch {
-        auth.clearSession();
-      } finally {
-        bootstrappingAuth = false;
-      }
+      await ensureSessionBootstrapped(auth);
       if (auth.isAuthenticated) {
         return getDefaultProtectedRoute(authAccess(auth));
       }
@@ -278,15 +298,7 @@ router.beforeEach(async (to) => {
 
   let bootstrapFailure: unknown = null;
   if (!isPublic && !auth.bootstrapped) {
-    bootstrappingAuth = true;
-    try {
-      await auth.loadCurrentUser();
-    } catch (caught) {
-      auth.clearSession();
-      bootstrapFailure = caught;
-    } finally {
-      bootstrappingAuth = false;
-    }
+    bootstrapFailure = await ensureSessionBootstrapped(auth);
   }
 
   if (!isPublic && !auth.isAuthenticated) {
@@ -322,6 +334,61 @@ setUnauthorizedHandler((error) => {
   // 首次路由守卫拉取 /auth/me 期间由 beforeEach 统一返回带原始目标地址的跳转，避免此处抢跳丢失深链接。
   if (!bootstrappingAuth && router.currentRoute.value.path !== "/login") {
     void router.push(loginRedirect(router.currentRoute.value, authFailureReason(error)));
+  }
+});
+
+// 监听同源其他标签页的登出与切号广播，及时清理过期 UI 状态或刷新当前身份。
+subscribeAuthSessionSync((event) => {
+  const auth = useAuthStore(pinia);
+  if (event.type === "logout") {
+    auth.clearSession();
+    if (router.currentRoute.value.path !== "/login") {
+      void router.push(loginRedirect(router.currentRoute.value));
+    }
+    return;
+  }
+  if (event.type === "login") {
+    const onLoginPage = router.currentRoute.value.path === "/login";
+    const accountSwitched = Boolean(auth.user && event.userId && auth.user.id !== event.userId);
+    if (onLoginPage || accountSwitched) {
+      void auth
+        .loadCurrentUser()
+        .then(() => {
+          const current = router.currentRoute.value;
+          if (!auth.isAuthenticated) {
+            if (current.path !== "/login") {
+              void router.push(loginRedirect(current));
+            }
+            return;
+          }
+          if (current.path === "/login") {
+            void router.push(getDefaultProtectedRoute(authAccess(auth)));
+            return;
+          }
+          // 切号后立即复核当前页面角色与权限，避免低权限新身份继续停留在管理员专属页。
+          const allowedRoles = routeRoles(current);
+          if (allowedRoles.length > 0 && !allowedRoles.includes(auth.user?.role ?? "")) {
+            void router.push({
+              path: "/forbidden",
+              query: { from: current.fullPath, required: allowedRoles.join(",") },
+            });
+            return;
+          }
+          const requiredPermissions = routePermissions(current);
+          if (requiredPermissions.length > 0 && !requiredPermissions.every((permission) => auth.hasPermission(permission))) {
+            void router.push({
+              path: "/forbidden",
+              query: { from: current.fullPath, required: requiredPermissions.join(",") },
+            });
+          }
+        })
+        .catch(() => {
+          auth.clearSession();
+          if (router.currentRoute.value.path !== "/login") {
+            void router.push(loginRedirect(router.currentRoute.value));
+          }
+        });
+    }
   }
 });
 

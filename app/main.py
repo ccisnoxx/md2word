@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.errors import register_api_error_handlers
-from app.api.middleware import install_trace_logging_middleware
+from app.api.middleware import RequestBodyLimitMiddleware, install_trace_logging_middleware
 from app.api.v1.router import router as api_v1_router
 from app.composition.document_pipeline import build_document_pipeline
 from app.composition.health import build_observability_services
@@ -52,6 +52,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         )
     # 持久化适配器在此构造（测试按 app.main.build_persistence_adapters 替换后端）。
     adapters = build_persistence_adapters(resolved_settings, initialize=initialize)
+    pipeline: Any | None = None
     try:
         platform = build_platform_services(resolved_settings, adapters)
         pipeline = build_document_pipeline(
@@ -62,6 +63,12 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
             run_startup_bootstrap(resolved_settings, platform, pipeline, terminology)
         observability = build_observability_services(resolved_settings, adapters, platform, pipeline)
     except BaseException:
+        if pipeline is not None:
+            for queue in (pipeline.document_job_task_queue, pipeline.translation_batch_task_queue):
+                close_fn = getattr(queue, "close", None)
+                if callable(close_fn):
+                    with suppress(Exception):
+                        close_fn()
         adapters.close()
         raise
     if initialize:
@@ -125,6 +132,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         alert_delivery_provider=observability.alert_delivery_provider,
         secret_resolver=observability.secret_resolver,
         login_rate_limiter=platform.login_rate_limiter,
+        translation_batch_task_queue=pipeline.translation_batch_task_queue,
     )
 
 
@@ -167,22 +175,41 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
                 with suppress(asyncio.CancelledError):
                     await recovery_task
             if owns_runtime:
-                app.state.runtime.persistence_adapters.close()
+                app.state.runtime.close()
 
-    app = FastAPI(title=app_runtime.settings.app_name, lifespan=lifespan)
+    docs_enabled = app_runtime.settings.effective_api_docs_enabled
+    app = FastAPI(
+        title=app_runtime.settings.app_name,
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
     app.state.runtime = app_runtime
     register_api_error_handlers(app)
+
+    # 注册顺序由内向外：纯 ASGI 请求体限额 -> 纯 ASGI trace/安全头 -> CORS（确保 413/401/500 均记访问日志且合法跨域可带 CORS 头）。
+    app.add_middleware(RequestBodyLimitMiddleware, settings=app_runtime.settings)
+    install_trace_logging_middleware(app)
 
     if app_runtime.settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=app_runtime.settings.cors_origins,
             allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-CSRF-Token",
+                "X-Trace-Id",
+                "X-Admin-Token",
+                "X-Jobs-Token",
+                "X-Actor-Id",
+                "X-Requested-With",
+            ],
+            expose_headers=["X-Trace-Id", "Content-Disposition"],
         )
-
-    install_trace_logging_middleware(app)
 
     app.include_router(api_v1_router)
     return app

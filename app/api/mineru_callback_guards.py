@@ -149,11 +149,26 @@ def verify_mineru_callback_checksum_for_job(payload: dict, job, runtime: AppRunt
         raise HTTPException(status_code=400, detail="回调 payload content 缺失，无法校验 checksum")
     if checksum is None:
         raise HTTPException(status_code=400, detail="回调 payload checksum 缺失")
-    uid = payload.get("uid")
-    if uid is None and isinstance(payload.get("data"), dict):
-        uid = payload["data"].get("uid")
-    if uid is None:
-        uid = configured_uid
+    payload_uid = payload.get("uid")
+    if payload_uid is None and isinstance(payload.get("data"), dict):
+        payload_uid = payload["data"].get("uid")
+    if payload_uid is not None:
+        if not isinstance(payload_uid, str) or not payload_uid.strip():
+            raise HTTPException(status_code=403, detail="MinerU callback UID 无效")
+        normalized_payload_uid = payload_uid.strip()
+        try:
+            payload_uid_bytes = normalized_payload_uid.encode("utf-8")
+        except UnicodeEncodeError:
+            raise HTTPException(status_code=400, detail="回调 payload UID 包含非法字符") from None
+        if configured_uid and configured_uid.strip():
+            if not secrets.compare_digest(
+                payload_uid_bytes,
+                configured_uid.strip().encode("utf-8"),
+            ):
+                raise HTTPException(status_code=403, detail="MinerU callback UID 与配置不匹配")
+        uid = normalized_payload_uid
+    else:
+        uid = configured_uid.strip() if isinstance(configured_uid, str) else configured_uid
     if not isinstance(uid, str) or not uid.strip():
         raise HTTPException(status_code=503, detail="MINERU_UID 未配置，无法校验 MinerU callback checksum")
     seed = job.read_mineru_callback_seed() if hasattr(job, "read_mineru_callback_seed") else getattr(job, "mineru_callback_seed", None)

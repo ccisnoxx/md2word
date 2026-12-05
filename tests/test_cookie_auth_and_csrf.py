@@ -87,6 +87,11 @@ class CookieAuthAndCsrfTests(unittest.TestCase):
             admin_token="A" * 32,
             auth_jwt_secret_key="S" * 40,
             auth_login_trusted_proxies="127.0.0.1",
+            app_cors_origins="https://md2word.example.com",
+            document_jobs_celery_broker_url="redis://:RedisProdSecret1234@redis:6379/0",
+            pdf_sandbox_backend="remote",
+            pdf_sandbox_url="http://pdf-sandbox:8090",
+            pdf_sandbox_token="SandboxSecretToken123456",
             auth_cookie_enabled=True,
             auth_cookie_secure=False,
         )

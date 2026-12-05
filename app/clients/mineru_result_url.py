@@ -142,6 +142,91 @@ def validate_mineru_result_url(
     )
 
 
+def _is_obfuscated_ipv4_literal(host: str) -> bool:
+    """识别十进制/十六进制/八进制或短格式 IPv4（如 2130706433、0x7f000001、127.1），防止保存期预检漏放。"""
+
+    if _is_ip_literal(host):
+        return False
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return False
+
+
+def is_disallowed_ip(ip_text: str) -> bool:
+    """判断给定 IP 文本是否属于私网、回环、链路本地、多播、保留或未指定等禁止访问地址。"""
+
+    return _is_disallowed_ip(ip_text)
+
+
+def validate_outbound_https_url(
+    raw_url: str,
+    *,
+    label: str,
+    allowed_private_hosts: Sequence[str] = (),
+    ip_resolver: HostIpResolver | None = None,
+    allow_http_for_allowed_private_hosts: bool = False,
+) -> str:
+    """通用出站 URL SSRF 校验：默认强制 HTTPS、禁 userinfo 与私网/保留 IP，支持显式运维私有主机白名单。"""
+
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{label} 格式无效")
+    cleaned = raw_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{label} 不能包含空白或控制字符")
+    try:
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        explicit_port = parsed.port
+    except ValueError:
+        raise ValueError(f"{label} 格式无效") from None
+    if not host:
+        raise ValueError(f"{label} 缺少 host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{label} 不能包含用户名或密码")
+    if parsed.fragment:
+        raise ValueError(f"{label} 不能包含 fragment")
+    netloc = parsed.netloc or ""
+    if "\\" in netloc or netloc.endswith(":"):
+        raise ValueError(f"{label} host 或端口格式无效")
+
+    normalized_private_allowlist = {
+        str(item).strip().lower().strip("[]").rstrip(".")
+        for item in allowed_private_hosts
+        if str(item).strip()
+    }
+    is_allowlisted_private = host in normalized_private_allowlist
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        effective_port = explicit_port if explicit_port is not None else 443
+    elif scheme == "http" and allow_http_for_allowed_private_hosts and is_allowlisted_private:
+        effective_port = explicit_port if explicit_port is not None else 80
+    else:
+        raise ValueError(f"{label} 必须使用 https 协议")
+
+    if not is_allowlisted_private:
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            raise ValueError(f"{label} 不允许指向本地或内网域名")
+        if _is_obfuscated_ipv4_literal(host):
+            raise ValueError(f"{label} 不允许使用非规范 IP 字面量")
+        if _is_ip_literal(host):
+            if _is_disallowed_ip(host):
+                raise ValueError(f"{label} 不允许指向私网、回环或保留 IP 地址")
+        else:
+            if len(host) > 253 or not _VALID_HOSTNAME_PATTERN.fullmatch(host):
+                raise ValueError(f"{label} host 格式无效")
+        if ip_resolver is not None:
+            resolved_ips = ip_resolver(host, effective_port)
+            if not resolved_ips or any(_is_disallowed_ip(ip_text) for ip_text in resolved_ips):
+                raise ValueError(f"{label} 解析到禁止访问的私网或保留地址")
+    else:
+        if not _is_ip_literal(host) and (len(host) > 253 or not _VALID_HOSTNAME_PATTERN.fullmatch(host)):
+            raise ValueError(f"{label} host 格式无效")
+
+    return cleaned
+
+
 def validate_mineru_upload_url(
     upload_url: str,
     allowed_hosts: Sequence[str],

@@ -303,7 +303,14 @@ def get_document_job(
 ) -> DocumentJobResponse:
     use_cases = runtime.document_job_use_cases
     job = use_cases.access.get_job(job_id, user=user)
-    response = build_document_job_response(runtime, user, job)
+    # 详情轮询采用发布轻检查（保留轻量模板旧绑定判定，跳过重实物/预览重读）；完整预检由 /publications 与 POST /publish 承担。
+    response = build_document_job_response(
+        runtime,
+        user,
+        job,
+        check_publication_evidence=False,
+        check_legacy_template_binding=True,
+    )
     if job.status == "failed":
         # 仅详情读取事件；列表不做逐行事件查询。
         response.failure_diagnostic = project_failure_diagnostic(job, use_cases.queries.list_events(job_id, user=user))

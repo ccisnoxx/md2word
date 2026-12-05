@@ -373,8 +373,11 @@ class OpenAPIExportTests(TestCase):
             },
         }
 
+        seen_auth_headers: dict[str, str | None] = {}
+
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
+                seen_auth_headers[self.path] = self.headers.get("Authorization")
                 payload = responses.get(self.path)
                 if payload is None:
                     self.send_response(404)
@@ -420,6 +423,8 @@ class OpenAPIExportTests(TestCase):
         self.assertTrue(report["checks"]["release_check"]["ok"])
         self.assertTrue(report["checks"]["public"]["ok"])
         self.assertTrue(report_exists)
+        self.assertEqual(seen_auth_headers.get("/api/v1/health/metrics"), "Bearer test-token")
+        self.assertEqual(seen_auth_headers.get("/api/v1/health/ops-alerts"), "Bearer test-token")
 
     def test_p2_online_gate_summary_tolerates_ops_alert_error_payload(self):
         summary = build_summary(

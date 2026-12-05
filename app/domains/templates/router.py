@@ -9,7 +9,12 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse
 
-from app.api.dependencies import get_runtime, get_trace_id, require_admin_actor
+from app.api.dependencies import (
+    get_runtime,
+    get_trace_id,
+    require_admin_actor,
+    require_authenticated_or_admin_access,
+)
 from app.api.errors import bad_request_http_exception, not_found_http_exception
 from app.domains.audit.models import ActorContext
 from app.core.errors import ApiError
@@ -97,6 +102,7 @@ def _template_write_bad_request(exc: ValueError) -> HTTPException | ApiError:
 def list_templates(
     request: Request,
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> TemplateListResponse:
     items = runtime.template_read_service.list_templates(url_for=request.url_for)
     return TemplateListResponse(items=items)
@@ -344,6 +350,7 @@ def get_template_detail(
     template_id: str,
     request: Request,
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> TemplateDetailResponse:
     template = runtime.template_read_service.get_template_detail(template_id, url_for=request.url_for)
     if template is None:
@@ -358,6 +365,7 @@ def get_template_detail(
 def download_template(
     template_id: str,
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> FileResponse:
     try:
         path = runtime.template_read_service.get_active_template_path(template_id)
@@ -369,6 +377,11 @@ def download_template(
         path,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         filename=path.name,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 

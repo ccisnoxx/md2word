@@ -27,6 +27,11 @@ IMAGE_REFERENCE_ELEMENTS = frozenset({qn("a:blip"), "{urn:schemas-microsoft-com:
 IMAGE_REFERENCE_ATTRIBUTES = frozenset({qn("r:id"), qn("r:embed"), qn("r:link"), LEGACY_RELATIONSHIP_ID})
 ZIP_READ_ERRORS = (BadZipFile, EOFError, OSError, RuntimeError, zlib.error)
 RASTER_FORMATS = {CT.PNG: "PNG", CT.JPEG: "JPEG", CT.GIF: "GIF", CT.TIFF: "TIFF", CT.BMP: "BMP"}
+MAX_DOCX_ENTRIES = 4096
+MAX_DOCX_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_RASTER_MEDIA_PIXELS = 89_478_485
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
 
 
 class DocxPackageError(ValueError):
@@ -122,11 +127,14 @@ def _verify_raster_media(content: bytes, content_type: str) -> bool:
         return True
     try:
         with warnings.catch_warnings():
-            # verify 不解码像素，尺寸警告本身不表示文件结构损坏。
-            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            # 将像素炸弹告警升级为拒绝，防止超大尺寸畸形图片耗尽解码内存。
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(content), formats=[image_format]) as image:
+                width, height = image.size
+                if width <= 0 or height <= 0 or width * height > MAX_RASTER_MEDIA_PIXELS:
+                    return False
                 image.verify()
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         return False
     return True
 
@@ -138,7 +146,10 @@ def _is_on(element: etree._Element | None) -> bool:
 class _DocxReader:
     def __init__(self, archive: ZipFile) -> None:
         self.archive = archive
-        files = [item.filename for item in archive.infolist() if not item.is_dir()]
+        infos = archive.infolist()
+        if len(infos) > MAX_DOCX_ENTRIES:
+            raise DocxPackageError("docx_package_invalid", "docx")
+        files = [item.filename for item in infos if not item.is_dir()]
         self.names = frozenset(files)
         if len(self.names) != len(files):
             raise DocxPackageError("docx_package_invalid", "docx")
@@ -151,6 +162,7 @@ class _DocxReader:
         self._parsed_parts: set[str] = set()
         self._defaults: dict[str, str] = {}
         self._overrides: dict[str, str] = {}
+        self._total_read_bytes = 0
 
     def inspect(self, *, verify_all_parts: bool) -> DocxPackageInspection:
         self._load_content_types()
@@ -201,9 +213,31 @@ class _DocxReader:
         return root
 
     def _read(self, name: str) -> bytes:
-        data = self.archive.read(name)
+        # 逐块计量实际解压字节而非轻信 ZIP 头声明的 file_size，阻断解压炸弹。
+        member = self.archive.getinfo(name)
+        if member.flag_bits & 1:
+            raise DocxPackageError("docx_package_invalid", "docx")
+        chunks = bytearray()
+        member_bytes = 0
+        with self.archive.open(member) as part:
+            while True:
+                remaining = min(
+                    MAX_DOCX_MEMBER_BYTES - member_bytes,
+                    MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES - self._total_read_bytes,
+                )
+                chunk = part.read(min(_ZIP_READ_CHUNK_BYTES, max(0, remaining) + 1))
+                if not chunk:
+                    break
+                member_bytes += len(chunk)
+                self._total_read_bytes += len(chunk)
+                if (
+                    member_bytes > MAX_DOCX_MEMBER_BYTES
+                    or self._total_read_bytes > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES
+                ):
+                    raise DocxPackageError("docx_package_invalid", "docx")
+                chunks.extend(chunk)
         self._read_parts.add(name)
-        return data
+        return bytes(chunks)
 
     def _load_content_types(self) -> None:
         try:
@@ -392,6 +426,23 @@ class _DocxReader:
             elif name.endswith((".xml", ".vml", ".rels")) or content_type.endswith(("+xml", "/xml")):
                 self.xml(name, "docx.parts")
             elif name not in self._read_parts:
+                if member.flag_bits & 1:
+                    raise DocxPackageError("docx_package_invalid", "docx")
+                member_bytes = 0
                 with self.archive.open(member) as part:
-                    while part.read(1024 * 1024):
-                        pass
+                    while True:
+                        remaining = min(
+                            MAX_DOCX_MEMBER_BYTES - member_bytes,
+                            MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES - self._total_read_bytes,
+                        )
+                        chunk = part.read(min(_ZIP_READ_CHUNK_BYTES, max(0, remaining) + 1))
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        self._total_read_bytes += len(chunk)
+                        if (
+                            member_bytes > MAX_DOCX_MEMBER_BYTES
+                            or self._total_read_bytes > MAX_DOCX_TOTAL_UNCOMPRESSED_BYTES
+                        ):
+                            raise DocxPackageError("docx_package_invalid", "docx")
+                self._read_parts.add(name)

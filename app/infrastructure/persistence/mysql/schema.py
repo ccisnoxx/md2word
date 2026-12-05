@@ -5,10 +5,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import json
 from typing import Any
 
+from app.domains.files.result_registration import (
+    MAX_INDEXED_OBJECT_KEY_LENGTH,
+    normalize_document_file_object_key,
+)
 
-MYSQL_SCHEMA_VERSION = "2026.12.04-v1"
+
+MYSQL_SCHEMA_VERSION = "2026.12.05-v1"
 MYSQL_SCHEMA_MIGRATION_LOCK_NAME = "md2word_schema_migration"
 MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS = 30
 
@@ -371,10 +377,15 @@ MYSQL_SCHEMA_STATEMENTS: tuple[str, ...] = (
         payload LONGTEXT NOT NULL,
         created_at VARCHAR(40) NOT NULL,
         updated_at VARCHAR(40) NOT NULL,
+        job_id VARCHAR(128) NULL,
+        file_type VARCHAR(64) NOT NULL DEFAULT '',
+        normalized_object_key VARCHAR(768) NULL,
         review_query_json LONGTEXT NULL,
         review_descriptor_key LONGTEXT NULL,
         review_receipt_key LONGTEXT NULL,
-        KEY idx_document_files_created_at (created_at, file_id)
+        KEY idx_document_files_created_at (created_at, file_id),
+        KEY idx_document_files_job_id (job_id, file_type, file_id),
+        KEY idx_document_files_norm_object_key (normalized_object_key)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
     """
@@ -414,6 +425,10 @@ MYSQL_SCHEMA_STATEMENTS: tuple[str, ...] = (
         payload LONGTEXT NOT NULL,
         created_at VARCHAR(40) NOT NULL,
         updated_at VARCHAR(40) NOT NULL,
+        status VARCHAR(32) NOT NULL DEFAULT '',
+        archived TINYINT(1) NOT NULL DEFAULT 0,
+        mineru_data_id VARCHAR(128) NULL,
+        mineru_batch_id VARCHAR(128) NULL,
         quality_status VARCHAR(32) NOT NULL DEFAULT 'pending',
         review_status VARCHAR(32) NOT NULL DEFAULT 'unreviewed',
         delivery_status VARCHAR(32) NOT NULL DEFAULT 'internal_draft',
@@ -422,7 +437,10 @@ MYSQL_SCHEMA_STATEMENTS: tuple[str, ...] = (
         list_descriptor_key LONGTEXT NULL,
         list_receipt_key LONGTEXT NULL,
         list_table_snapshot_key LONGTEXT NULL,
-        KEY idx_document_jobs_created_at (created_at, job_id)
+        KEY idx_document_jobs_created_at (created_at, job_id),
+        KEY idx_document_jobs_archived_status (archived, status),
+        KEY idx_document_jobs_mineru_data_id (mineru_data_id),
+        KEY idx_document_jobs_mineru_batch_id (mineru_batch_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
     """
@@ -527,13 +545,28 @@ MYSQL_SCHEMA_POST_COLUMN_MAINTENANCE_STATEMENTS: tuple[str, ...] = (
     SET scope_key = COALESCE(scope_id, '')
     WHERE scope_key = ''
     """,
+    """
+    UPDATE document_jobs
+    SET status = COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')), 'null'), 'pending'),
+        archived = CASE WHEN JSON_EXTRACT(payload, '$.archived_at') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.archived_at')) = 'NULL' THEN 0 ELSE 1 END,
+        mineru_data_id = CASE WHEN JSON_EXTRACT(payload, '$.mineru_data_id') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.mineru_data_id')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.mineru_data_id')) END,
+        mineru_batch_id = CASE WHEN JSON_EXTRACT(payload, '$.mineru_batch_id') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.mineru_batch_id')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.mineru_batch_id')) END
+    WHERE status = ''
+    """,
 )
 
 MYSQL_SCHEMA_COLUMN_MAINTENANCE: tuple[tuple[str, str, str], ...] = (
+    ("document_jobs", "status", "status VARCHAR(32) NOT NULL DEFAULT ''"),
+    ("document_jobs", "archived", "archived TINYINT(1) NOT NULL DEFAULT 0"),
+    ("document_jobs", "mineru_data_id", "mineru_data_id VARCHAR(128) NULL"),
+    ("document_jobs", "mineru_batch_id", "mineru_batch_id VARCHAR(128) NULL"),
     ("document_jobs", "list_query_json", "list_query_json LONGTEXT NULL"),
     ("document_jobs", "list_descriptor_key", "list_descriptor_key LONGTEXT NULL"),
     ("document_jobs", "list_receipt_key", "list_receipt_key LONGTEXT NULL"),
     ("document_jobs", "list_table_snapshot_key", "list_table_snapshot_key LONGTEXT NULL"),
+    ("document_files", "job_id", "job_id VARCHAR(128) NULL"),
+    ("document_files", "file_type", "file_type VARCHAR(64) NOT NULL DEFAULT ''"),
+    ("document_files", "normalized_object_key", "normalized_object_key VARCHAR(768) NULL"),
     ("document_files", "review_query_json", "review_query_json LONGTEXT NULL"),
     ("document_files", "review_descriptor_key", "review_descriptor_key LONGTEXT NULL"),
     ("document_files", "review_receipt_key", "review_receipt_key LONGTEXT NULL"),
@@ -567,6 +600,31 @@ MYSQL_SCHEMA_INDEX_MAINTENANCE: tuple[tuple[str, str, str], ...] = (
         "idx_term_rules_scoped_source",
         "ALTER TABLE term_rules ADD KEY idx_term_rules_scoped_source "
         "(term_rule_set_id, version, scope_type, scope_key, normalized_term)",
+    ),
+    (
+        "document_jobs",
+        "idx_document_jobs_archived_status",
+        "ALTER TABLE document_jobs ADD KEY idx_document_jobs_archived_status (archived, status)",
+    ),
+    (
+        "document_jobs",
+        "idx_document_jobs_mineru_data_id",
+        "ALTER TABLE document_jobs ADD KEY idx_document_jobs_mineru_data_id (mineru_data_id)",
+    ),
+    (
+        "document_jobs",
+        "idx_document_jobs_mineru_batch_id",
+        "ALTER TABLE document_jobs ADD KEY idx_document_jobs_mineru_batch_id (mineru_batch_id)",
+    ),
+    (
+        "document_files",
+        "idx_document_files_job_id",
+        "ALTER TABLE document_files ADD KEY idx_document_files_job_id (job_id, file_type, file_id)",
+    ),
+    (
+        "document_files",
+        "idx_document_files_norm_object_key",
+        "ALTER TABLE document_files ADD KEY idx_document_files_norm_object_key (normalized_object_key)",
     ),
 )
 
@@ -603,6 +661,7 @@ def initialize_schema(
                 _ensure_column(cursor, table_name, column_name, column_definition)
             for statement in MYSQL_SCHEMA_POST_COLUMN_MAINTENANCE_STATEMENTS:
                 cursor.execute(statement)
+            _backfill_mysql_document_files_index_columns(cursor)
             for table_name, index_name in MYSQL_SCHEMA_INDEX_DROP_MAINTENANCE:
                 _drop_index_if_exists(cursor, table_name, index_name)
             for table_name, index_name, statement in MYSQL_SCHEMA_INDEX_MAINTENANCE:
@@ -697,6 +756,43 @@ def _extract_version(row: Any) -> str | None:
     if isinstance(row, (tuple, list)) and row and row[0] is not None:
         return str(row[0])
     return None
+
+
+def _backfill_mysql_document_files_index_columns(cursor: Any) -> None:
+    """在迁移锁内以 Python POSIX normpath 语义回填 document_files 索引列，保证与 SQLite 及发布查重 100% 一致。"""
+
+    fetchall = getattr(cursor, "fetchall", None)
+    if not callable(fetchall):
+        return
+    cursor.execute("SELECT file_id, payload FROM document_files WHERE file_type = ''")
+    stale_rows = fetchall() or ()
+    for row in stale_rows:
+        if isinstance(row, dict):
+            file_id = row.get("file_id")
+            raw_payload = row.get("payload")
+        else:
+            file_id, raw_payload = row[0], row[1]
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        object_key = str(payload.get("object_key") or "")
+        normalized_key = normalize_document_file_object_key(object_key)
+        if len(normalized_key) > MAX_INDEXED_OBJECT_KEY_LENGTH:
+            raise ValueError(
+                f"document_files({file_id}) 规范化 object_key 长度超过索引上限 {MAX_INDEXED_OBJECT_KEY_LENGTH} 字符。"
+            )
+        cursor.execute(
+            "UPDATE document_files SET job_id = %s, file_type = %s, normalized_object_key = %s WHERE file_id = %s",
+            (
+                payload.get("job_id"),
+                str(payload.get("file_type") or ""),
+                normalized_key,
+                file_id,
+            ),
+        )
 
 
 def _ensure_column(cursor: Any, table_name: str, column_name: str, column_definition: str) -> None:

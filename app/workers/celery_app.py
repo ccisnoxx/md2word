@@ -23,12 +23,20 @@ def create_celery_app(settings: Settings | None = None):
     )
     celery_app.conf.update(
         accept_content=("json",),
+        broker_connection_retry_on_startup=True,
         broker_transport_options={
             # 覆盖单任务最长执行时限两倍（至少 1 小时），避免重任务尚未完成即触发 Redis 重复可见。
             "visibility_timeout": max(3600, resolved_settings.p0_document_job_timeout_seconds * 2),
+            "socket_timeout": resolved_settings.document_jobs_celery_socket_timeout_seconds,
+            "socket_connect_timeout": resolved_settings.document_jobs_celery_socket_connect_timeout_seconds,
+            "retry_on_timeout": True,
+            "health_check_interval": resolved_settings.document_jobs_celery_health_check_interval_seconds,
         },
         enable_utc=True,
         result_serializer="json",
+        task_acks_late=True,
+        task_ignore_result=(result_backend is None),
+        task_reject_on_worker_lost=True,
         task_soft_time_limit=resolved_settings.p0_document_job_timeout_seconds,
         task_time_limit=resolved_settings.p0_document_job_timeout_seconds + 60,
         task_default_queue=resolved_settings.document_jobs_celery_queue,

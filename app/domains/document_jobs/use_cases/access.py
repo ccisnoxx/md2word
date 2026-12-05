@@ -112,9 +112,18 @@ class DocumentJobAccess:
         return file
 
     def list_files_for_job(self, job: DocumentJobRecord) -> list[DocumentFileRecord]:
+        job_files_loader = getattr(self.file_repository, "list_document_files_for_job", None)
+        if callable(job_files_loader):
+            raw_files = job_files_loader(
+                job.id,
+                include_file_ids=(job.source_file_id,),
+                file_types=tuple(DOCUMENT_JOB_DOWNLOAD_FILE_TYPES),
+            )
+        else:
+            raw_files = self.file_repository.list_document_files()
         candidates = [
             file
-            for file in self.file_repository.list_document_files()
+            for file in raw_files
             if file.tenant_id == job.tenant_id
             and file.company_id == job.company_id
             and file.file_type in DOCUMENT_JOB_DOWNLOAD_FILE_TYPES

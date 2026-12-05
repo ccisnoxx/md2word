@@ -26,3 +26,6 @@ class FileAuditEventRepository:
         # 成功事件内嵌于提交点；历史 JSONL 的同 ID 副本仅保留一次。
         unique = {event.audit_id: event for event in events}
         return sorted(unique.values(), key=lambda event: (event.created_at, event.audit_id))
+
+    def count_audit_events(self) -> int:
+        return len(self.list_audit_events())

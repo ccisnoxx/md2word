@@ -105,11 +105,45 @@ class RealAlertDeliveryProvider(Protocol):
         """执行一次 provider 调用并返回脱敏结果。"""
 
 
+from app.clients.mineru_result_url import (
+    HostIpResolver,
+    MinerUDnsResolutionError,
+    resolve_host_ips,
+    validate_outbound_https_url,
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止 Webhook 请求自动跟随重定向，防止 3xx 跳转到内网地址。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Webhook 不允许重定向", headers, fp)
+
+
 class SlackWebhookAlertDeliveryProvider:
     """使用 Slack Incoming Webhook 执行真实发送；仅在所有 gate 通过后被调用。"""
 
+    def __init__(self, *, host_ip_resolver: HostIpResolver | None = None) -> None:
+        self.host_ip_resolver: HostIpResolver = host_ip_resolver or resolve_host_ips
+
     def send(self, attempt: RealAlertDeliveryAttempt) -> RealAlertDeliveryProviderResult:
         """向 Slack webhook POST 最小 payload，并丢弃响应正文。"""
+
+        try:
+            validated_url = validate_outbound_https_url(
+                attempt.webhook_url,
+                label="Slack Webhook URL",
+                ip_resolver=self.host_ip_resolver,
+            )
+        except (ValueError, MinerUDnsResolutionError):
+            return RealAlertDeliveryProviderResult(
+                outcome="failed",
+                provider_request_id=None,
+                error_code="invalid_webhook_url",
+                retryable=False,
+                provider_calls_executed=False,
+                external_delivery_executed=False,
+            )
 
         payload = {
             "text": f"[md2word ops] {attempt.alert_code}",
@@ -131,13 +165,14 @@ class SlackWebhookAlertDeliveryProvider:
             ],
         }
         request = urllib.request.Request(
-            attempt.webhook_url,
+            validated_url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(request, timeout=attempt.timeout_seconds) as response:
+            with opener.open(request, timeout=attempt.timeout_seconds) as response:
                 response.close()
             return RealAlertDeliveryProviderResult(
                 outcome="sent",
@@ -152,6 +187,7 @@ class SlackWebhookAlertDeliveryProvider:
         except socket.timeout:
             return self._timed_out_result()
         except urllib.error.HTTPError as exc:
+            exc.close()
             return RealAlertDeliveryProviderResult(
                 outcome="failed",
                 provider_request_id=None,

@@ -10,11 +10,29 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError
 
+from app.clients.mineru_result_url import validate_outbound_https_url
 from app.core.config import Settings
 from app.domains.resources.models import utc_now
+
+
+class AiProviderConfigValidationError(ValueError):
+    """AI Provider 运行时配置校验失败（SSRF 或端点变更凭据保护），由路由映射为 4xx。"""
+
+
+def _endpoint_identity(raw_url: str | None) -> tuple[str, str, int] | None:
+    """提取规范化的 (scheme, host, port)，用于识别 base_url 端点切换以防旧密钥被重定向窃取。"""
+
+    if not raw_url or not raw_url.strip():
+        return None
+    parsed = urlparse(raw_url.strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
 
 
 AiProviderBackend = Literal["disabled", "openai_compatible"]
@@ -27,6 +45,8 @@ class AiProviderConfigRecord(BaseModel):
     backend: AiProviderBackend | None = None
     base_url: str | None = None
     api_key: str | None = None
+    # 显式区分“已通过 UI 主动清空密钥（禁止回退环境变量 OPENAI_API_KEY）”与“未覆盖”。
+    api_key_cleared: bool = False
     model: str | None = None
     timeout_seconds: float | None = Field(default=None, gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
@@ -98,28 +118,63 @@ class AiProviderConfigService:
         """Persist sanitized runtime overrides; omitted api_key keeps the previous runtime secret."""
 
         existing = self.get_record()
+        normalized_base_url = self._normalize_optional(base_url)
+        if normalized_base_url is not None:
+            try:
+                normalized_base_url = validate_outbound_https_url(
+                    normalized_base_url,
+                    label="AI Provider base_url",
+                    allowed_private_hosts=self.settings.parsed_translation_provider_allowed_private_hosts,
+                    ip_resolver=None,
+                    allow_http_for_allowed_private_hosts=True,
+                )
+            except ValueError as exc:
+                raise AiProviderConfigValidationError(str(exc)) from None
+
+        previous_effective = self._effective_from_record(existing)
         normalized_api_key = self._normalize_optional(api_key) if api_key_supplied else None
         if clear_api_key:
             next_api_key = None
+            next_api_key_cleared = True
         elif api_key_supplied:
-            next_api_key = normalized_api_key
+            if normalized_api_key is not None:
+                next_api_key = normalized_api_key
+                next_api_key_cleared = False
+            else:
+                # 显式传 api_key="" 或 api_key=None 视为未提供有效新密钥，保留既有状态以便端点变更拦截生效。
+                next_api_key = existing.api_key if existing is not None else None
+                next_api_key_cleared = existing.api_key_cleared if existing is not None else False
         elif existing is not None:
             next_api_key = existing.api_key
+            next_api_key_cleared = existing.api_key_cleared
         else:
             next_api_key = None
+            next_api_key_cleared = False
 
         record = AiProviderConfigRecord(
             backend=backend,
-            base_url=self._normalize_optional(base_url),
+            base_url=normalized_base_url,
             api_key=next_api_key,
+            api_key_cleared=next_api_key_cleared,
             model=self._normalize_optional(model),
             timeout_seconds=timeout_seconds,
             max_output_tokens=max_output_tokens,
             updated_at=utc_now().isoformat(),
             updated_by=updated_by,
         )
+        candidate_effective = self._effective_from_record(record)
+        # 变更目标端点时，除非显式提供了新的非空 api_key 或有效密钥已彻底清空，否则禁止将旧密钥（含环境变量回退）带往新端点。
+        endpoint_changed = (
+            _endpoint_identity(previous_effective.base_url)
+            != _endpoint_identity(candidate_effective.base_url)
+        )
+        supplied_new_secret = (not clear_api_key) and api_key_supplied and (normalized_api_key is not None)
+        if endpoint_changed and not supplied_new_secret and candidate_effective.api_key:
+            raise AiProviderConfigValidationError(
+                "变更 AI Provider 的 base_url 端点时，必须重新填写 api_key 或显式清除密钥，禁止沿用旧密钥。"
+            )
         self._write_record(record)
-        return self._effective_from_record(record)
+        return candidate_effective
 
     def _effective_from_record(self, record: AiProviderConfigRecord | None) -> EffectiveAiProviderConfig:
         source: AiProviderConfigSource = "runtime_config" if record is not None else "settings"
@@ -129,11 +184,12 @@ class AiProviderConfigService:
             if record is not None and record.base_url is not None
             else self._normalize_optional(self.settings.openai_base_url)
         )
-        api_key = (
-            self._normalize_optional(record.api_key)
-            if record is not None and record.api_key is not None
-            else self._normalize_optional(self.settings.openai_api_key)
-        )
+        if record is not None and record.api_key_cleared:
+            api_key = None
+        elif record is not None and record.api_key is not None:
+            api_key = self._normalize_optional(record.api_key)
+        else:
+            api_key = self._normalize_optional(self.settings.openai_api_key)
         model = (
             self._normalize_optional(record.model)
             if record is not None and record.model is not None

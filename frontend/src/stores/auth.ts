@@ -5,6 +5,7 @@ import { defineStore } from "pinia";
 
 import { authApi } from "@/api/auth";
 import type { AuthLoginRequest, AuthTokenResponse, CurrentUserResponse } from "@/api/types";
+import { broadcastAuthSessionEvent } from "@/utils/authSessionSync";
 import { purgeLegacyStoredToken } from "@/utils/authStorage";
 
 const OPERATOR_PERMISSIONS = [
@@ -87,6 +88,7 @@ export const useAuthStore = defineStore("auth", () => {
     user.value = userFromTokenResponse(response);
     bootstrapped.value = true;
     purgeLegacyStoredToken();
+    broadcastAuthSessionEvent({ type: "login", userId: user.value?.id ?? null });
   }
 
   async function loadCurrentUser(): Promise<CurrentUserResponse | null> {
@@ -132,6 +134,7 @@ export const useAuthStore = defineStore("auth", () => {
       // 后端会话已失效或网络中断时仍继续清理本地状态。
     } finally {
       clearSession();
+      broadcastAuthSessionEvent({ type: "logout" });
     }
   }
 

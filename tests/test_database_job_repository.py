@@ -281,14 +281,29 @@ class _FakeMysqlCursor:
                         self.database.table_indexes[table] = set(_CURRENT_TERM_RULE_INDEXES)
                     if table == "document_jobs" and table not in self.database.table_columns:
                         self.database.table_columns[table] = {
-                            "job_id", "payload", "created_at", "updated_at", "quality_status",
+                            "job_id", "payload", "created_at", "updated_at",
+                            "status", "archived", "mineru_data_id", "mineru_batch_id",
+                            "quality_status",
                             "review_status", "delivery_status", "quality_summary_json", "list_query_json",
                             "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key",
                         }
+                        self.database.table_indexes[table] = {
+                            "idx_document_jobs_created_at",
+                            "idx_document_jobs_archived_status",
+                            "idx_document_jobs_mineru_data_id",
+                            "idx_document_jobs_mineru_batch_id",
+                        }
                     if table == "document_files" and table not in self.database.table_columns:
                         self.database.table_columns[table] = {
-                            "file_id", "payload", "created_at", "updated_at", "review_query_json",
+                            "file_id", "payload", "created_at", "updated_at",
+                            "job_id", "file_type", "normalized_object_key",
+                            "review_query_json",
                             "review_descriptor_key", "review_receipt_key",
+                        }
+                        self.database.table_indexes[table] = {
+                            "idx_document_files_created_at",
+                            "idx_document_files_job_id",
+                            "idx_document_files_norm_object_key",
                         }
             self._rows = []
             return
@@ -314,6 +329,38 @@ class _FakeMysqlCursor:
             if " if not exists " in f" {normalized} ":
                 raise AssertionError("MySQL fake 不支持 ADD COLUMN IF NOT EXISTS。")
             self.database.table_columns.setdefault(normalized.split()[2], set()).add(normalized.split()[5])
+            self._rows = []
+            return
+        if normalized.startswith(("alter table document_jobs add key", "alter table document_files add key")):
+            parts = normalized.split()
+            self.database.table_indexes.setdefault(parts[2], set()).add(parts[5])
+            self._rows = []
+            return
+        if normalized.startswith("update document_jobs set status ="):
+            for row in self.database.document_jobs.values():
+                if not row.get("status"):
+                    parsed = json.loads(row["payload"])
+                    row["status"] = str(parsed.get("status") or "pending")
+                    row["archived"] = int(parsed.get("archived_at") is not None)
+                    row["mineru_data_id"] = parsed.get("mineru_data_id")
+                    row["mineru_batch_id"] = parsed.get("mineru_batch_id")
+            self._rows = []
+            return
+        if normalized == "select file_id, payload from document_files where file_type = ''":
+            self._rows = [
+                {"file_id": row["file_id"], "payload": row["payload"]}
+                for row in self.database.document_files.values()
+                if not row.get("file_type")
+            ]
+            return
+        if normalized.startswith("update document_files set job_id = %s, file_type = %s, normalized_object_key = %s where file_id = %s"):
+            job_id, file_type, normalized_key, file_id = params
+            if file_id in self.database.document_files:
+                self.database.document_files[file_id].update(
+                    job_id=job_id,
+                    file_type=file_type,
+                    normalized_object_key=normalized_key,
+                )
             self._rows = []
             return
         if normalized.startswith("update term_rules set normalized_term"):
@@ -380,6 +427,9 @@ class _FakeMysqlCursor:
                 {"payload": row["payload"]}
                 for row in sorted(self.database.audit_events, key=lambda item: (item["created_at"], item["id"]))
             ]
+            return
+        if normalized == "select count(*) as count from audit_events":
+            self._rows = [{"count": len(self.database.audit_events)}]
             return
         if normalized.startswith("insert into acceptance_runs"):
             run_id, tier, run_status, decision, payload, started_at, finished_at, updated_at = params
@@ -507,18 +557,37 @@ class _FakeMysqlCursor:
                         payload, *state_values, record_id = params
                     self.database.document_jobs[record_id].update(
                         payload=payload,
-                        **dict(zip(("quality_status", "review_status", "delivery_status", "quality_summary_json", "list_query_json",
-                                    "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"), state_values, strict=True)),
+                        **dict(zip(
+                            ("status", "archived", "mineru_data_id", "mineru_batch_id",
+                             "quality_status", "review_status", "delivery_status", "quality_summary_json",
+                             "list_query_json", "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"),
+                            state_values,
+                            strict=True,
+                        )),
                     )
                 else:
-                    payload, created_at, updated_at, projection, descriptor_key, receipt_key, record_id = params
-                    getattr(self.database, table)[record_id].update(payload=payload, created_at=created_at,
-                                                                  updated_at=updated_at, review_query_json=projection,
-                                                                  review_descriptor_key=descriptor_key, review_receipt_key=receipt_key)
+                    (
+                        payload, created_at, updated_at, job_id, file_type, normalized_object_key,
+                        projection, descriptor_key, receipt_key, record_id,
+                    ) = params
+                    getattr(self.database, table)[record_id].update(
+                        payload=payload,
+                        created_at=created_at,
+                        updated_at=updated_at,
+                        job_id=job_id,
+                        file_type=file_type,
+                        normalized_object_key=normalized_object_key,
+                        review_query_json=projection,
+                        review_descriptor_key=descriptor_key,
+                        review_receipt_key=receipt_key,
+                    )
                 self._rows = []
                 return
         if normalized.startswith("insert into document_files"):
-            file_id, payload, created_at, updated_at, projection, descriptor_key, receipt_key = params
+            (
+                file_id, payload, created_at, updated_at, job_id, file_type, normalized_object_key,
+                projection, descriptor_key, receipt_key,
+            ) = params
             if file_id in self.database.document_files and "on duplicate key" not in normalized:
                 raise ValueError("主键冲突。")
             self.database.document_files[file_id] = {
@@ -526,6 +595,9 @@ class _FakeMysqlCursor:
                 "payload": payload,
                 "created_at": created_at,
                 "updated_at": updated_at,
+                "job_id": job_id,
+                "file_type": file_type,
+                "normalized_object_key": normalized_object_key,
                 "review_query_json": projection,
                 "review_descriptor_key": descriptor_key,
                 "review_receipt_key": receipt_key,
@@ -556,6 +628,32 @@ class _FakeMysqlCursor:
         if normalized.startswith("select payload from document_files where file_id"):
             row = self.database.document_files.get(params[0])
             self._rows = [{"payload": row["payload"]}] if row is not None else []
+            return
+        if normalized.startswith("select payload from document_files where job_id = %s"):
+            target_job_id = params[0]
+            allowed_types = set(params[1:]) if "file_type in" in normalized else None
+            rows = [
+                row
+                for row in self.database.document_files.values()
+                if row.get("job_id") == target_job_id
+                and (allowed_types is None or row.get("file_type") in allowed_types)
+            ]
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in sorted(rows, key=lambda item: (item["created_at"], item["file_id"]))
+            ]
+            return
+        if normalized.startswith("select payload from document_files where normalized_object_key in"):
+            keys = set(params)
+            rows = [
+                row
+                for row in self.database.document_files.values()
+                if row.get("normalized_object_key") in keys
+            ]
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in sorted(rows, key=lambda item: (item["created_at"], item["file_id"]))
+            ]
             return
         if normalized.startswith("select payload from document_files order by"):
             self._rows = [
@@ -640,10 +738,60 @@ class _FakeMysqlCursor:
                 "payload": payload,
                 "created_at": created_at,
                 "updated_at": updated_at,
-                **dict(zip(("quality_status", "review_status", "delivery_status", "quality_summary_json", "list_query_json",
-                            "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"), state_values, strict=True)),
+                **dict(zip(
+                    ("status", "archived", "mineru_data_id", "mineru_batch_id",
+                     "quality_status", "review_status", "delivery_status", "quality_summary_json",
+                     "list_query_json", "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"),
+                    state_values,
+                    strict=True,
+                )),
             }
             self._rows = []
+            return
+        if normalized.startswith("select payload, created_at, job_id from document_jobs where mineru_data_id = %s"):
+            rows = [
+                row for row in self.database.document_jobs.values() if row.get("mineru_data_id") == params[0]
+            ]
+            rows.sort(key=lambda item: (item["created_at"], item["job_id"]))
+            self._rows = [
+                {"payload": row["payload"], "created_at": row["created_at"], "job_id": row["job_id"]}
+                for row in rows[:1]
+            ]
+            return
+        if normalized.startswith("select payload, created_at, job_id from document_jobs where job_id = %s"):
+            row = self.database.document_jobs.get(params[0])
+            self._rows = (
+                [{"payload": row["payload"], "created_at": row["created_at"], "job_id": row["job_id"]}]
+                if row is not None
+                else []
+            )
+            return
+        if normalized.startswith("select payload from document_jobs where mineru_batch_id = %s"):
+            rows = [
+                row for row in self.database.document_jobs.values() if row.get("mineru_batch_id") == params[0]
+            ]
+            rows.sort(key=lambda item: (item["created_at"], item["job_id"]))
+            self._rows = [{"payload": row["payload"]} for row in rows[:1]]
+            return
+        if normalized.startswith("select status, count(*) as count from document_jobs where archived = 0"):
+            counts: dict[str, int] = {}
+            for row in self.database.document_jobs.values():
+                if int(row.get("archived") or 0) == 0:
+                    st = str(row.get("status") or "")
+                    counts[st] = counts.get(st, 0) + 1
+            self._rows = [{"status": st, "count": cnt} for st, cnt in sorted(counts.items())]
+            return
+        if normalized.startswith("select payload from document_jobs where (archived = 0 and status in"):
+            rows = [
+                row
+                for row in self.database.document_jobs.values()
+                if (int(row.get("archived") or 0) == 0 and row.get("status") in {"pending", "queued", "running"})
+                or row.get("status") == "canceled"
+            ]
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in sorted(rows, key=lambda item: (item["created_at"], item["job_id"]))
+            ]
             return
         if normalized.startswith("select payload from document_jobs where job_id"):
             row = self.database.document_jobs.get(params[0])

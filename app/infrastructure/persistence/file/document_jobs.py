@@ -118,6 +118,44 @@ class FileDocumentJobRepository:
         validate_publication_history(job, decode_file_publications(payload))
         return job
 
+    def find_document_job_by_mineru_reference(
+        self,
+        *,
+        data_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> DocumentJobRecord | None:
+        """按 MinerU data_id/job_id 或 batch_id 查找目标任务。"""
+
+        normalized_data_id = (data_id or "").strip()
+        normalized_batch_id = (batch_id or "").strip()
+        if not normalized_data_id and not normalized_batch_id:
+            return None
+        jobs = self.list_document_jobs()
+        if normalized_data_id:
+            for job in jobs:
+                if job.mineru_data_id == normalized_data_id or job.id == normalized_data_id:
+                    return job
+        if normalized_batch_id:
+            for job in jobs:
+                if job.mineru_batch_id == normalized_batch_id:
+                    return job
+        return None
+
+    def count_unarchived_document_jobs_by_status(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for job in self.list_document_jobs():
+            if job.archived_at is None:
+                counts[job.status] = counts.get(job.status, 0) + 1
+        return dict(sorted(counts.items()))
+
+    def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
+        return [
+            job
+            for job in self.list_document_jobs()
+            if (job.archived_at is None and job.status in {"pending", "queued", "running"})
+            or job.status == "canceled"
+        ]
+
     def list_document_jobs(self) -> list[DocumentJobRecord]:
         records: list[DocumentJobRecord] = []
         for path in sorted(self.backend.document_jobs_dir.glob("*/job.json")):

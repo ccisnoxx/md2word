@@ -138,11 +138,13 @@ class DocumentJobReadModel:
         observed_result: DocumentFileRecord | None | object = UNREAD_RESULT,
         as_of: datetime | None = None,
         check_publication_evidence: bool = True,
+        check_legacy_template_binding: bool | None = None,
         observed_result_view: tuple[DocumentJobRecord, DocumentJobAvailableActionResponse] | None = None,
     ) -> tuple[DocumentJobRecord, dict[str, DocumentJobAvailableActionResponse]]:
-        """保留公共二元组合同；列表可仅判断发布状态，其他调用默认核验证据。"""
+        """保留公共二元组合同；列表/详情可跳过重实物证据核验，其他调用默认完整核验。"""
         view, actions, _ = self.build_job_read_observation(job, user=user, observed_result=observed_result,
             as_of=as_of, check_publication_evidence=check_publication_evidence,
+            check_legacy_template_binding=check_legacy_template_binding,
             observed_result_view=observed_result_view)
         return view, actions
 
@@ -151,6 +153,7 @@ class DocumentJobReadModel:
         observed_result: DocumentFileRecord | None | object = UNREAD_RESULT,
         as_of: datetime | None = None,
         check_publication_evidence: bool = True,
+        check_legacy_template_binding: bool | None = None,
         observed_result_view: tuple[DocumentJobRecord, DocumentJobAvailableActionResponse] | None = None,
     ):
         """同次来源及显式证据核验策略同时产出状态、动作及前置检查。"""
@@ -159,8 +162,11 @@ class DocumentJobReadModel:
         # 异常列表复用本次分类的主件观察，避免分页后换件或到期使条目与统计分离。
         job, download = (observed_result_view if observed_result_view is not None else
             self.build_result_read_view(job, observed_result=observed_result, as_of=as_of))
+        should_check_legacy = (
+            check_publication_evidence if check_legacy_template_binding is None else check_legacy_template_binding
+        )
         legacy_internal_only = (
-            check_publication_evidence and download.enabled and job.delivery_status != "published"
+            should_check_legacy and download.enabled and job.delivery_status != "published"
             and self.legacy_template_binding(job)
         )
         publish, checks = self.build_publish_action(job, user=user, download=download,

@@ -67,7 +67,11 @@
           <span>发布记录：<strong class="mono">{{ publication.lastFinalDeliveryDownload.value.publication_id }}</strong></span>
           <span>体积：{{ formatBytes(publication.lastFinalDeliveryDownload.value.size_bytes) }}</span>
           <span>有效期至 {{ formatDateTime(publication.lastFinalDeliveryDownload.value.expires_at) }}</span>
-          <a :href="publication.lastFinalDeliveryDownload.value.download_url" target="_blank" rel="noopener">
+          <a
+            :href="safeDownloadHref(publication.lastFinalDeliveryDownload.value.download_url)"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             打开最终交付件下载链接
           </a>
           <el-button
@@ -272,6 +276,7 @@ import { Download, Refresh } from "@element-plus/icons-vue";
 
 import type { DocumentJobResponse } from "@/api/types";
 import ApiErrorAlert from "@/components/ApiErrorAlert.vue";
+import { safeDownloadHref } from "@/utils/download";
 import { publicationPreflightTitle, shortHash } from "@/features/document-review/documentReviewFormat";
 import {
   documentJobActionDisabledReasons,

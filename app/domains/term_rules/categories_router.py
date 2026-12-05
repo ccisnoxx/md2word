@@ -5,8 +5,11 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, status
 
-from app.api.dependencies import get_runtime
-from app.api.dependencies import require_admin_access
+from app.api.dependencies import (
+    get_runtime,
+    require_admin_access,
+    require_authenticated_or_admin_access,
+)
 from app.api.errors import bad_request_http_exception, not_found_http_exception
 from app.core.runtime import AppRuntime
 from app.domains.term_rules.schemas import (
@@ -69,6 +72,7 @@ def _serialize_category(runtime: AppRuntime, category_id: str) -> TermRuleCatego
 @router.get("", response_model=TermRuleCategoryListResponse)
 def list_term_rule_categories(
     runtime: AppRuntime = Depends(get_runtime),
+    _access=Depends(require_authenticated_or_admin_access),
 ) -> TermRuleCategoryListResponse:
     """列出可提交 proposal 的分类；版本化模式优先返回 default draft 分类。"""
 

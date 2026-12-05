@@ -6,9 +6,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from app.api.dependencies import get_runtime, get_trace_id, require_admin_user
+from app.core.errors import ApplicationError
 from app.core.runtime import AppRuntime
 from app.domains.audit.models import ActorContext
-from app.domains.translation.provider_config import EffectiveAiProviderConfig
+from app.domains.translation.provider_config import (
+    AiProviderConfigValidationError,
+    EffectiveAiProviderConfig,
+)
 from app.domains.translation.provider_config_schemas import (
     AiProviderConfigResponse,
     AiProviderConfigUpdateRequest,
@@ -34,17 +38,20 @@ def update_ai_provider_config(
     user: AuthenticatedUser = Depends(require_admin_user),
     trace_id: str = Depends(get_trace_id),
 ) -> AiProviderConfigResponse:
-    effective = runtime.ai_provider_config_service.update_config(
-        backend=payload.backend,
-        base_url=payload.base_url,
-        model=payload.model,
-        timeout_seconds=payload.timeout_seconds,
-        max_output_tokens=payload.max_output_tokens,
-        api_key=payload.api_key,
-        clear_api_key=payload.clear_api_key,
-        api_key_supplied="api_key" in payload.model_fields_set,
-        updated_by=user.id,
-    )
+    try:
+        effective = runtime.ai_provider_config_service.update_config(
+            backend=payload.backend,
+            base_url=payload.base_url,
+            model=payload.model,
+            timeout_seconds=payload.timeout_seconds,
+            max_output_tokens=payload.max_output_tokens,
+            api_key=payload.api_key,
+            clear_api_key=payload.clear_api_key,
+            api_key_supplied="api_key" in payload.model_fields_set,
+            updated_by=user.id,
+        )
+    except AiProviderConfigValidationError as exc:
+        raise ApplicationError("validation_error", str(exc)) from None
     runtime.audit_service.record(
         actor=ActorContext(actor_id=user.id, actor_role=user.role, source="jwt"),
         action="ai_provider_config.update",
