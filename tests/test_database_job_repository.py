@@ -385,24 +385,98 @@ class _FakeMysqlCursor:
             self.database.table_indexes.setdefault(parts[2], set()).add(parts[5])
             self._rows = []
             return
-        if normalized.startswith("update document_jobs set status ="):
-            for row in self.database.document_jobs.values():
-                if not row.get("status"):
-                    parsed = json.loads(row["payload"])
-                    row["status"] = str(parsed.get("status") or "pending")
-                    row["archived"] = int(parsed.get("archived_at") is not None)
-                    row["mineru_data_id"] = parsed.get("mineru_data_id")
-                    row["mineru_batch_id"] = parsed.get("mineru_batch_id")
+        if normalized == "select count(*) as pending_count from document_jobs where archived in (0, 1) and status = ''":
+            pending = sum(1 for row in self.database.document_jobs.values() if row.get("status", "") == "")
+            self._rows = [{"pending_count": pending}]
+            return
+        if normalized == "select count(*) as pending_count from document_files where file_type = ''":
+            pending = sum(1 for row in self.database.document_files.values() if row.get("file_type", "") == "")
+            self._rows = [{"pending_count": pending}]
+            return
+        if normalized in {
+            "select job_id, payload from document_jobs where archived in (0, 1) and status = '' order by job_id limit %s",
+            "select job_id, payload from document_jobs where archived in (0, 1) and status = '' and job_id > %s order by job_id limit %s",
+        }:
+            if " and job_id > %s " in normalized:
+                after_job_id, limit = params
+            else:
+                after_job_id, limit = None, params[0]
+            candidates = [
+                {"job_id": row["job_id"], "payload": row["payload"]}
+                for job_id, row in sorted(self.database.document_jobs.items())
+                if row.get("status", "") == "" and (after_job_id is None or job_id > after_job_id)
+            ]
+            self._rows = candidates[: int(limit)]
+            return
+        if normalized == (
+            "update document_jobs set status = %s, archived = %s, mineru_data_id = %s, mineru_batch_id = %s "
+            "where job_id = %s and status = ''"
+        ):
+            status, archived, mineru_data_id, mineru_batch_id, job_id = params
+            row = self.database.document_jobs.get(job_id)
+            if row is not None and row.get("status", "") == "":
+                row.update(
+                    status=status,
+                    archived=archived,
+                    mineru_data_id=mineru_data_id,
+                    mineru_batch_id=mineru_batch_id,
+                )
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
             self._rows = []
             return
-        if normalized == "select file_id, payload from document_files where file_type = ''":
-            self._rows = [
-                {"file_id": row["file_id"], "payload": row["payload"]}
-                for row in self.database.document_files.values()
-                if not row.get("file_type")
+        if normalized in {
+            "select file_id from document_files where file_type = '' limit 1",
+            "select file_id from document_files where file_type = '' and file_id > %s limit 1",
+        }:
+            after_file_id = params[0] if params else None
+            matches = [
+                {"file_id": row["file_id"]}
+                for file_id, row in sorted(self.database.document_files.items())
+                if row.get("file_type", "") == "" and (after_file_id is None or file_id > after_file_id)
             ]
+            self._rows = matches[:1]
             return
-        if normalized.startswith("update document_files set job_id = %s, file_type = %s, normalized_object_key = %s where file_id = %s"):
+        if normalized in {
+            "select file_id, payload from document_files where file_type = ''",
+            "select file_id, payload from document_files where file_type = '' order by file_id limit %s",
+            "select file_id, payload from document_files where file_type = '' and file_id > %s order by file_id limit %s",
+        }:
+            if " and file_id > %s " in normalized:
+                after_file_id, limit = params
+            elif " limit %s" in normalized:
+                after_file_id, limit = None, params[0]
+            else:
+                after_file_id, limit = None, None
+            candidates = [
+                {"file_id": row["file_id"], "payload": row["payload"]}
+                for file_id, row in sorted(self.database.document_files.items())
+                if row.get("file_type", "") == "" and (after_file_id is None or file_id > after_file_id)
+            ]
+            self._rows = candidates[: int(limit)] if limit is not None else candidates
+            return
+        if normalized == (
+            "update document_files set job_id = %s, file_type = %s, normalized_object_key = %s "
+            "where file_id = %s and file_type = ''"
+        ):
+            job_id, file_type, normalized_key, file_id = params
+            row = self.database.document_files.get(file_id)
+            if row is not None and row.get("file_type", "") == "":
+                row.update(
+                    job_id=job_id,
+                    file_type=file_type,
+                    normalized_object_key=normalized_key,
+                )
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+            self._rows = []
+            return
+        if normalized == (
+            "update document_files set job_id = %s, file_type = %s, normalized_object_key = %s "
+            "where file_id = %s"
+        ):
             job_id, file_type, normalized_key, file_id = params
             if file_id in self.database.document_files:
                 self.database.document_files[file_id].update(
@@ -410,6 +484,9 @@ class _FakeMysqlCursor:
                     file_type=file_type,
                     normalized_object_key=normalized_key,
                 )
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
             self._rows = []
             return
         if normalized.startswith("update term_rules set normalized_term"):

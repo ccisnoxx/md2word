@@ -411,10 +411,13 @@ class DocumentJobDeliveryStateTests(TestCase):
                 row = connection.execute("SELECT * FROM document_jobs").fetchone()
                 self.assertEqual(set(row.keys()), {"job_id", "payload", "created_at", "updated_at", "quality_status",
                                                   "review_status", "delivery_status", "quality_summary_json", "list_query_json",
-                                                  "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"})
+                                                  "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key",
+                                                  "status", "archived", "mineru_data_id", "mineru_batch_id"})
                 self.assertEqual(json.loads(row["payload"]), payload)
                 self.assertEqual((row["quality_status"], row["review_status"], row["delivery_status"]),
                                  ("pending", "unreviewed", "internal_draft"))
+                self.assertEqual((row["status"], row["archived"], row["mineru_data_id"], row["mineru_batch_id"]),
+                                 ("pending", 0, None, None))
                 self.assertIsNone(row["quality_summary_json"])
                 self.assertEqual((row["created_at"], row["updated_at"]), ("created-raw", "updated-raw"))
 

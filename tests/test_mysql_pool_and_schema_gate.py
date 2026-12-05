@@ -21,6 +21,8 @@ from app.infrastructure.persistence.mysql.backend import (
 from app.infrastructure.persistence.mysql.schema import (
     MYSQL_SCHEMA_MIGRATION_LOCK_NAME,
     MYSQL_SCHEMA_VERSION,
+    MysqlIndexBackfillError,
+    backfill_mysql_index_columns,
     initialize_schema,
     mysql_schema_migration_lock_name,
     verify_schema_version,
@@ -632,6 +634,467 @@ class MysqlSchemaGateTests(unittest.TestCase):
             )
         self.assertEqual(rc_os, 1)
         self.assertIn("连接或 TLS 初始化异常", err_buf_os.getvalue())
+
+    def test_schema_only_and_batched_backfill_cursor_resume_and_verify_gate(self) -> None:
+        fake_db = _FakeMysqlDatabase()
+        settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jobs_repository_backend="mysql",
+            jobs_mysql_auto_schema_init=False,
+            jobs_mysql_password="top-secret-db-password",
+        )
+
+        # 1. --schema-only 仅执行 DDL，不提前登记版本，且对 document_jobs/document_files 零 DML。
+        out_schema = io.StringIO()
+        with redirect_stdout(out_schema):
+            rc_schema = migrate_mysql_schema.main(
+                ["--schema-only", "--json"],
+                settings=settings,
+                connect_factory=fake_db.connect,
+            )
+        self.assertEqual(rc_schema, 0)
+        schema_payload = json.loads(out_schema.getvalue())
+        self.assertEqual(schema_payload["mode"], "schema_only")
+        self.assertFalse(schema_payload["version_registered"])
+        self.assertNotIn(MYSQL_SCHEMA_VERSION, fake_db.schema_migrations)
+        self.assertFalse(
+            any(
+                sql.startswith(("update document_jobs ", "insert into document_jobs ", "update document_files ", "insert into document_files "))
+                for sql in fake_db.executed_sql
+            )
+        )
+        # 版本未登记时 --check-only 必须拒绝放行。
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                migrate_mysql_schema.main(["--check-only"], settings=settings, connect_factory=fake_db.connect),
+                1,
+            )
+
+        # 2. 注入存量未回填行（含真实空主键 "" 验证空游标不漏行、已归档任务与含 // 路径的文件）。
+        fake_db.document_jobs[""] = {
+            "job_id": "",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "", "status": "queued"}),
+        }
+        fake_db.document_jobs["job-01"] = {
+            "job_id": "job-01",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "job-01", "status": "succeeded", "mineru_data_id": "md-1"}),
+        }
+        fake_db.document_jobs["job-02"] = {
+            "job_id": "job-02",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({
+                "id": "job-02",
+                "status": "",
+                "archived_at": "2026-12-01T00:00:00Z",
+                "mineru_batch_id": "mb-2",
+            }),
+        }
+        fake_db.document_files["file-01"] = {
+            "file_id": "file-01",
+            "job_id": None,
+            "file_type": "",
+            "normalized_object_key": None,
+            "payload": json.dumps({
+                "id": "file-01",
+                "job_id": "job-01",
+                "file_type": "generated_word",
+                "object_key": "document-jobs/t1/job-01/generated_word//file-01/out.docx",
+            }),
+        }
+
+        # 3. --backfill-only --batch-size 2 --max-batches 1：先消费 "" 与 "job-01"，无 GET_LOCK 且短路不扫 document_files。
+        sql_before_backfill = len(fake_db.executed_sql)
+        out_partial = io.StringIO()
+        with redirect_stdout(out_partial):
+            rc_partial = migrate_mysql_schema.main(
+                ["--backfill-only", "--batch-size", "2", "--max-batches", "1", "--json"],
+                settings=settings,
+                connect_factory=fake_db.connect,
+            )
+        self.assertEqual(rc_partial, 1)
+        partial_payload = json.loads(out_partial.getvalue())
+        self.assertEqual(partial_payload["status"], "partial")
+        self.assertEqual(partial_payload["mode"], "partial")
+        self.assertFalse(partial_payload["version_registered"])
+        self.assertTrue(partial_payload["backfill"]["has_more"])
+        self.assertEqual(partial_payload["backfill"]["last_job_id"], "job-01")
+        self.assertNotIn(MYSQL_SCHEMA_VERSION, fake_db.schema_migrations)
+        self.assertEqual(fake_db.document_jobs[""]["status"], "queued")
+        self.assertEqual(fake_db.document_jobs["job-01"]["status"], "succeeded")
+        self.assertEqual(fake_db.document_jobs["job-01"]["mineru_data_id"], "md-1")
+        self.assertEqual(fake_db.document_jobs["job-02"]["status"], "")
+        backfill_sql = fake_db.executed_sql[sql_before_backfill:]
+        self.assertFalse(any(sql.startswith("select get_lock(") for sql in backfill_sql))
+        self.assertFalse(any("from document_files" in sql for sql in backfill_sql))
+
+        # 4. 误传 --after-job-id 跳过前序未回填行（job-02）时，实查未归零必须拒绝登记版本。
+        out_skipped = io.StringIO()
+        with redirect_stdout(out_skipped):
+            rc_skipped = migrate_mysql_schema.main(
+                ["--backfill-only", "--after-job-id", "job-99", "--batch-size", "10", "--json"],
+                settings=settings,
+                connect_factory=fake_db.connect,
+            )
+        self.assertEqual(rc_skipped, 1)
+        skipped_payload = json.loads(out_skipped.getvalue())
+        self.assertEqual(skipped_payload["status"], "error")
+        self.assertFalse(skipped_payload["version_registered"])
+        self.assertEqual(skipped_payload["pending_backfill"], {"document_jobs": 1, "document_files": 0})
+        self.assertNotIn(MYSQL_SCHEMA_VERSION, fake_db.schema_migrations)
+        # file-01 已被正确规范化并回填。
+        self.assertEqual(
+            fake_db.document_files["file-01"]["normalized_object_key"],
+            "document-jobs/t1/job-01/generated_word/file-01/out.docx",
+        )
+
+        # 5. 从上一成功游标 job-01 续跑完成剩余回填，两表归零后自动登记版本。
+        out_done = io.StringIO()
+        with redirect_stdout(out_done):
+            rc_done = migrate_mysql_schema.main(
+                ["--backfill-only", "--after-job-id", "job-01", "--batch-size", "1", "--json"],
+                settings=settings,
+                connect_factory=fake_db.connect,
+            )
+        self.assertEqual(rc_done, 0)
+        done_payload = json.loads(out_done.getvalue())
+        self.assertEqual(done_payload["status"], "ok")
+        self.assertEqual(done_payload["mode"], "backfilled")
+        self.assertTrue(done_payload["version_registered"])
+        self.assertEqual(done_payload["pending_backfill"], {"document_jobs": 0, "document_files": 0})
+        self.assertEqual(fake_db.document_jobs["job-02"]["status"], "pending")
+        self.assertEqual(fake_db.document_jobs["job-02"]["archived"], 1)
+        self.assertEqual(fake_db.document_jobs["job-02"]["mineru_batch_id"], "mb-2")
+        self.assertIn(MYSQL_SCHEMA_VERSION, fake_db.schema_migrations)
+
+        # 6. --verify-backfill 与 --check-only --verify-backfill 严格只读且通过；若再出现残留行则返回 1。
+        sql_before_verify = len(fake_db.executed_sql)
+        out_verify = io.StringIO()
+        with redirect_stdout(out_verify):
+            rc_verify = migrate_mysql_schema.main(
+                ["--verify-backfill", "--json"],
+                settings=settings,
+                connect_factory=fake_db.connect,
+            )
+        self.assertEqual(rc_verify, 0)
+        verify_payload = json.loads(out_verify.getvalue())
+        self.assertEqual(verify_payload["mode"], "verify_backfill")
+        self.assertEqual(verify_payload["pending_backfill"], {"document_jobs": 0, "document_files": 0})
+        self.assertFalse(
+            any(sql.startswith(("create ", "alter ", "insert ", "update ")) for sql in fake_db.executed_sql[sql_before_verify:])
+        )
+
+        fake_db.document_jobs["job-03"] = {
+            "job_id": "job-03",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "job-03", "status": "running"}),
+        }
+        out_verify_fail = io.StringIO()
+        with redirect_stdout(out_verify_fail):
+            rc_verify_fail = migrate_mysql_schema.main(
+                ["--check-only", "--verify-backfill", "--json"],
+                settings=settings,
+                connect_factory=fake_db.connect,
+            )
+        self.assertEqual(rc_verify_fail, 1)
+        fail_payload = json.loads(out_verify_fail.getvalue())
+        self.assertEqual(fail_payload["status"], "error")
+        self.assertEqual(fail_payload["pending_backfill"]["document_jobs"], 1)
+        self.assertNotIn("top-secret-db-password", out_verify_fail.getvalue())
+
+    def test_backfill_cas_guard_bad_rows_and_cli_argument_validation(self) -> None:
+        settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jobs_repository_backend="mysql",
+            jobs_mysql_auto_schema_init=False,
+        )
+
+        # 1. CAS 守卫：并发写者在 SELECT 后抢先更新状态，回填 UPDATE 命中 0 行绝不覆盖新状态。
+        cas_db = _FakeMysqlDatabase()
+        cas_db.document_jobs["job-cas"] = {
+            "job_id": "job-cas",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "job-cas", "status": "pending"}),
+        }
+
+        class _ConcurrentWriteConnection:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def cursor(self):
+                inner_cursor = self._inner.cursor()
+
+                class _ConcurrentCursor:
+                    def __enter__(self_c):
+                        return self_c
+
+                    def __exit__(self_c, *exc):
+                        return None
+
+                    def execute(self_c, sql, params=()):
+                        inner_cursor.execute(sql, params)
+                        self_c.rowcount = inner_cursor.rowcount
+
+                    def fetchall(self_c):
+                        rows = inner_cursor.fetchall()
+                        if rows and rows[0].get("job_id") == "job-cas":
+                            # 模拟并发写者在回填扫描后、更新前写入了最新终态。
+                            cas_db.document_jobs["job-cas"]["status"] = "succeeded"
+                        return rows
+
+                    def fetchone(self_c):
+                        return inner_cursor.fetchone()
+
+                return _ConcurrentCursor()
+
+            def commit(self) -> None:
+                self._inner.commit()
+
+            def rollback(self) -> None:
+                self._inner.rollback()
+
+            def close(self) -> None:
+                self._inner.close()
+
+        cas_backend = MysqlPersistenceBackend(
+            MysqlPersistenceConfig("127.0.0.1", 3306, "md2word", "pw", "db_cas", pool_size=0),
+            connect_factory=lambda: _ConcurrentWriteConnection(cas_db.connect()),
+            initialize=False,
+        )
+        summary = backfill_mysql_index_columns(cas_backend.connect, batch_size=10)
+        self.assertEqual(summary["updated_rows"], 0)
+        self.assertEqual(summary["skipped_concurrent_rows"], 1)
+        self.assertEqual(cas_db.document_jobs["job-cas"]["status"], "succeeded")
+
+        # 2. PAD SPACE 空白哨兵 / 非法 archived_at / 损坏 JSON / 空 file_type / 超长 object_key 必须 fail-fast 并输出脱敏游标。
+        bad_cases = [
+            ("document_jobs", "job-b", '{"secret":"不能外泄的业务内容",', "invalid_json"),
+            ("document_jobs", "job-b", json.dumps({"id": "job-b", "status": "   "}), "invalid_status"),
+            ("document_jobs", "job-b", json.dumps({"id": "job-b", "status": "pending", "archived_at": ""}), "invalid_archived_at"),
+            ("document_files", "file-b", json.dumps({"id": "file-b", "file_type": "   ", "object_key": "a/b.pdf"}), "invalid_file_type"),
+            ("document_files", "file-b", json.dumps({"id": "file-b", "file_type": "source_pdf", "object_key": "a/" * 400 + "x.pdf"}), "object_key_too_long"),
+        ]
+        for table, bad_id, bad_payload, expected_reason in bad_cases:
+            with self.subTest(table=table, reason=expected_reason):
+                err_db = _FakeMysqlDatabase()
+                migrate_mysql_schema.main(["--schema-only"], settings=settings, connect_factory=err_db.connect)
+                err_db.document_jobs["job-a"] = {
+                    "job_id": "job-a",
+                    "status": "",
+                    "archived": 0,
+                    "mineru_data_id": None,
+                    "mineru_batch_id": None,
+                    "payload": json.dumps({"id": "job-a", "status": "running"}),
+                }
+                if table == "document_jobs":
+                    err_db.document_jobs[bad_id] = {
+                        "job_id": bad_id,
+                        "status": "",
+                        "archived": 0,
+                        "mineru_data_id": None,
+                        "mineru_batch_id": None,
+                        "payload": bad_payload,
+                    }
+                else:
+                    err_db.document_files[bad_id] = {
+                        "file_id": bad_id,
+                        "job_id": None,
+                        "file_type": "",
+                        "normalized_object_key": None,
+                        "payload": bad_payload,
+                    }
+                out_err = io.StringIO()
+                with redirect_stdout(out_err):
+                    rc = migrate_mysql_schema.main(
+                        ["--backfill-only", "--batch-size", "1", "--json"],
+                        settings=settings,
+                        connect_factory=err_db.connect,
+                    )
+                self.assertEqual(rc, 1)
+                err_json = json.loads(out_err.getvalue())
+                self.assertEqual(err_json["status"], "error")
+                self.assertFalse(err_json["version_registered"])
+                self.assertEqual(err_json["error"]["table"], table)
+                self.assertEqual(err_json["error"]["failed_id"], bad_id)
+                self.assertEqual(err_json["error"]["reason"], expected_reason)
+                self.assertEqual(err_json["error"]["last_job_id"], "job-a")
+                self.assertNotIn("不能外泄的业务内容", out_err.getvalue())
+                self.assertNotIn(MYSQL_SCHEMA_VERSION, err_db.schema_migrations)
+                # 直接调用分批回填引擎同样必须抛出结构化脱敏异常 MysqlIndexBackfillError。
+                direct_backend = MysqlPersistenceBackend(
+                    MysqlPersistenceConfig("127.0.0.1", 3306, "md2word", "pw", "db_err", pool_size=0),
+                    connect_factory=err_db.connect,
+                    initialize=False,
+                )
+                with self.assertRaises(MysqlIndexBackfillError) as caught:
+                    backfill_mysql_index_columns(direct_backend.connect, batch_size=1)
+                self.assertEqual(caught.exception.reason, expected_reason)
+                self.assertEqual(caught.exception.failed_id, bad_id)
+
+        # 3. 缺索引列时直接 --backfill-only 必须报错拦截。
+        missing_col_db = _FakeMysqlDatabase()
+        missing_col_db.table_columns["document_jobs"] = {"job_id", "payload", "created_at", "updated_at"}
+        missing_col_db.table_columns["document_files"] = {"file_id", "payload", "created_at", "updated_at"}
+        err_missing = io.StringIO()
+        with redirect_stderr(err_missing):
+            rc_missing = migrate_mysql_schema.main(
+                ["--backfill-only"],
+                settings=settings,
+                connect_factory=missing_col_db.connect,
+            )
+        self.assertEqual(rc_missing, 1)
+        self.assertIn("索引列尚未就绪", err_missing.getvalue())
+
+        # 4. 参数互斥与越界统一返回退出码 2。
+        invalid_argvs = (
+            ["--check-only", "--schema-only"],
+            ["--schema-only", "--backfill-only"],
+            ["--schema-only", "--verify-backfill"],
+            ["--backfill-only", "--verify-backfill"],
+            ["--check-only", "--after-job-id", "job-1"],
+            ["--verify-backfill", "--after-file-id", "file-1"],
+            ["--schema-only", "--max-batches", "1"],
+            ["--batch-size", "0"],
+            ["--batch-size", "2001"],
+            ["--max-batches", "0"],
+            ["--lock-timeout", "-1"],
+        )
+        for bad_argv in invalid_argvs:
+            with self.subTest(argv=bad_argv):
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(migrate_mysql_schema.main(bad_argv, settings=settings), 2)
+
+        # 5. Python API 严格拒绝 bool 与 float 参数；批内第 2 行失败触发回滚且不推进游标；文本模式错误写 stderr；跨表探针故障保留已提交游标。
+        for bad_batch_size, bad_max_batches in ((True, None), (1.5, None), (10, True), (10, 1.5)):
+            with self.subTest(batch_size=bad_batch_size, max_batches=bad_max_batches):
+                with self.assertRaises(ValueError):
+                    backfill_mysql_index_columns(
+                        cas_backend.connect,
+                        batch_size=bad_batch_size,  # type: ignore[arg-type]
+                        max_batches=bad_max_batches,  # type: ignore[arg-type]
+                    )
+
+        batch_rollback_db = _FakeMysqlDatabase()
+        migrate_mysql_schema.main(["--schema-only"], settings=settings, connect_factory=batch_rollback_db.connect)
+        batch_rollback_db.document_jobs["job-1"] = {
+            "job_id": "job-1",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "job-1", "status": "running"}),
+        }
+        batch_rollback_db.document_jobs["job-2"] = {
+            "job_id": "job-2",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "job-2", "status": "   "}),
+        }
+        rollbacks_before = batch_rollback_db.rollback_count
+        err_text_buf = io.StringIO()
+        out_text_buf = io.StringIO()
+        with redirect_stdout(out_text_buf), redirect_stderr(err_text_buf):
+            rc_text = migrate_mysql_schema.main(
+                ["--backfill-only", "--batch-size", "2"],
+                settings=settings,
+                connect_factory=batch_rollback_db.connect,
+            )
+        self.assertEqual(rc_text, 1)
+        self.assertEqual(out_text_buf.getvalue(), "")
+        self.assertGreater(batch_rollback_db.rollback_count, rollbacks_before)
+        stderr_text = err_text_buf.getvalue()
+        for token in (
+            "table=document_jobs",
+            "failed_id=job-2",
+            "reason=invalid_status",
+            "last_job_id=''",
+            "last_file_id=''",
+            "committed_batches=0",
+            "updated_rows=0",
+        ):
+            self.assertIn(token, stderr_text)
+
+        # 跨表探针故障必须封装为 MysqlIndexBackfillError 并保留 document_jobs 已提交游标。
+        probe_fail_db = _FakeMysqlDatabase()
+        probe_fail_db.document_jobs["job-ok"] = {
+            "job_id": "job-ok",
+            "status": "",
+            "archived": 0,
+            "mineru_data_id": None,
+            "mineru_batch_id": None,
+            "payload": json.dumps({"id": "job-ok", "status": "succeeded"}),
+        }
+
+        class _ProbeFailConnection:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def cursor(self):
+                inner_cursor = self._inner.cursor()
+
+                class _ProbeFailCursor:
+                    def __enter__(self_c):
+                        return self_c
+
+                    def __exit__(self_c, *exc):
+                        return None
+
+                    def execute(self_c, sql, params=()):
+                        if "from document_files where file_type = ''" in sql.lower():
+                            raise ConnectionError("模拟探针网络中断")
+                        inner_cursor.execute(sql, params)
+                        self_c.rowcount = inner_cursor.rowcount
+
+                    def fetchall(self_c):
+                        return inner_cursor.fetchall()
+
+                    def fetchone(self_c):
+                        return inner_cursor.fetchone()
+
+                return _ProbeFailCursor()
+
+            def commit(self) -> None:
+                self._inner.commit()
+
+            def rollback(self) -> None:
+                self._inner.rollback()
+
+            def close(self) -> None:
+                self._inner.close()
+
+        probe_fail_backend = MysqlPersistenceBackend(
+            MysqlPersistenceConfig("127.0.0.1", 3306, "md2word", "pw", "db_probe", pool_size=0),
+            connect_factory=lambda: _ProbeFailConnection(probe_fail_db.connect()),
+            initialize=False,
+        )
+        with self.assertRaises(MysqlIndexBackfillError) as probe_caught:
+            backfill_mysql_index_columns(probe_fail_backend.connect, batch_size=1, max_batches=1)
+        self.assertEqual(probe_caught.exception.table, "document_files")
+        self.assertIsNone(probe_caught.exception.failed_id)
+        self.assertEqual(probe_caught.exception.reason, "storage_error")
+        self.assertEqual(probe_caught.exception.last_job_id, "job-ok")
+        self.assertEqual(probe_caught.exception.committed_batches, 1)
+        self.assertEqual(probe_caught.exception.updated_rows, 1)
 
 
 if __name__ == "__main__":

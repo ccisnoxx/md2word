@@ -406,6 +406,7 @@ class MysqlPersistenceBackend:
         *,
         use_lock: bool = True,
         lock_timeout_seconds: int = MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS,
+        register_version: bool = True,
     ) -> None:
         with self.connect() as connection:
             initialize_schema(
@@ -413,6 +414,7 @@ class MysqlPersistenceBackend:
                 use_lock=use_lock,
                 lock_timeout_seconds=lock_timeout_seconds,
                 lock_name=mysql_schema_migration_lock_name(self.config.database),
+                register_version=register_version,
             )
 
     def verify_schema_version(self, *, expected_version: str = MYSQL_SCHEMA_VERSION) -> None:

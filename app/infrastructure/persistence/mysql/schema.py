@@ -6,8 +6,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any
+from typing import Any, Callable, get_args
 
+from app.domains.document_jobs.models import DocumentJobStatus
+from app.domains.files.models import DocumentFileType
 from app.domains.files.result_registration import (
     MAX_INDEXED_OBJECT_KEY_LENGTH,
     normalize_document_file_object_key,
@@ -17,6 +19,51 @@ from app.domains.files.result_registration import (
 MYSQL_SCHEMA_VERSION = "2026.12.05-v1"
 MYSQL_SCHEMA_MIGRATION_LOCK_NAME = "md2word_schema_migration"
 MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS = 30
+MYSQL_INDEX_BACKFILL_DEFAULT_BATCH_SIZE = 200
+MYSQL_INDEX_BACKFILL_MAX_BATCH_SIZE = 2000
+
+_VALID_DOCUMENT_JOB_STATUSES = frozenset(get_args(DocumentJobStatus))
+_VALID_DOCUMENT_FILE_TYPES = frozenset(get_args(DocumentFileType))
+MYSQL_REQUIRED_INDEX_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("document_jobs", ("status", "archived", "mineru_data_id", "mineru_batch_id")),
+    ("document_files", ("job_id", "file_type", "normalized_object_key")),
+)
+
+
+class MysqlIndexBackfillError(RuntimeError):
+    """显式分批回填失败时携带脱敏断点游标与失败行标识，绝不回显原始 payload。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        table: str,
+        failed_id: str | None,
+        reason: str,
+        last_job_id: str = "",
+        last_file_id: str = "",
+        committed_batches: int = 0,
+        updated_rows: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.table = table
+        self.failed_id = failed_id
+        self.reason = reason
+        self.last_job_id = last_job_id
+        self.last_file_id = last_file_id
+        self.committed_batches = committed_batches
+        self.updated_rows = updated_rows
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "table": self.table,
+            "failed_id": self.failed_id,
+            "reason": self.reason,
+            "last_job_id": self.last_job_id,
+            "last_file_id": self.last_file_id,
+            "committed_batches": self.committed_batches,
+            "updated_rows": self.updated_rows,
+        }
 
 
 def mysql_schema_migration_lock_name(database: str | None = None) -> str:
@@ -545,14 +592,6 @@ MYSQL_SCHEMA_POST_COLUMN_MAINTENANCE_STATEMENTS: tuple[str, ...] = (
     SET scope_key = COALESCE(scope_id, '')
     WHERE scope_key = ''
     """,
-    """
-    UPDATE document_jobs
-    SET status = COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')), 'null'), 'pending'),
-        archived = CASE WHEN JSON_EXTRACT(payload, '$.archived_at') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.archived_at')) = 'NULL' THEN 0 ELSE 1 END,
-        mineru_data_id = CASE WHEN JSON_EXTRACT(payload, '$.mineru_data_id') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.mineru_data_id')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.mineru_data_id')) END,
-        mineru_batch_id = CASE WHEN JSON_EXTRACT(payload, '$.mineru_batch_id') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.mineru_batch_id')) = 'NULL' THEN NULL ELSE JSON_UNQUOTE(JSON_EXTRACT(payload, '$.mineru_batch_id')) END
-    WHERE status = ''
-    """,
 )
 
 MYSQL_SCHEMA_COLUMN_MAINTENANCE: tuple[tuple[str, str, str], ...] = (
@@ -635,8 +674,9 @@ def initialize_schema(
     use_lock: bool = True,
     lock_timeout_seconds: int = MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS,
     lock_name: str | None = None,
+    register_version: bool = True,
 ) -> None:
-    """创建并维护 MySQL metadata backend 所需表结构，获取命名锁、提交版本记录后再释放锁。"""
+    """在命名锁内仅执行 MySQL 表结构维护与可选版本登记；业务表索引列回填由显式分批工具执行。"""
 
     resolved_lock_name = (lock_name or "").strip() or MYSQL_SCHEMA_MIGRATION_LOCK_NAME
     lock_acquired = False
@@ -661,21 +701,20 @@ def initialize_schema(
                 _ensure_column(cursor, table_name, column_name, column_definition)
             for statement in MYSQL_SCHEMA_POST_COLUMN_MAINTENANCE_STATEMENTS:
                 cursor.execute(statement)
-            _backfill_mysql_document_files_index_columns(cursor)
             for table_name, index_name in MYSQL_SCHEMA_INDEX_DROP_MAINTENANCE:
                 _drop_index_if_exists(cursor, table_name, index_name)
             for table_name, index_name, statement in MYSQL_SCHEMA_INDEX_MAINTENANCE:
                 _ensure_index(cursor, table_name, index_name, statement)
-            cursor.execute(
-                """
-                INSERT INTO schema_migrations (version, applied_at)
-                VALUES (%s, %s)
-                ON DUPLICATE KEY UPDATE applied_at = applied_at
-                """,
-                (MYSQL_SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
-            )
-            # 先提交 DML（term_rules 回填与 schema_migrations 登记）再释放命名锁，
-            # 避免并发实例在锁释放与外层 commit 之间读不到已登记版本或触发行锁竞争。
+            if register_version:
+                cursor.execute(
+                    """
+                    INSERT INTO schema_migrations (version, applied_at)
+                    VALUES (%s, %s)
+                    ON DUPLICATE KEY UPDATE applied_at = applied_at
+                    """,
+                    (MYSQL_SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
+                )
+            # 先提交 DDL 伴随的 term_rules 小表维护及可选版本登记，再释放命名锁。
             if hasattr(connection, "commit"):
                 connection.commit()
         except BaseException as exc:
@@ -707,6 +746,62 @@ def initialize_schema(
                         raise RuntimeError(
                             f"释放 MySQL schema 迁移锁失败（锁名：{resolved_lock_name}）。"
                         )
+
+
+def record_schema_version(
+    connection: Any,
+    *,
+    version: str = MYSQL_SCHEMA_VERSION,
+) -> None:
+    """在结构变更与存量回填归零后，幂等登记 schema_migrations 目标版本。"""
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (%s, %s)
+            ON DUPLICATE KEY UPDATE applied_at = applied_at
+            """,
+            (version, datetime.now(timezone.utc).isoformat()),
+        )
+    if hasattr(connection, "commit"):
+        connection.commit()
+
+
+def verify_index_columns_exist(connection: Any) -> None:
+    """只读校验 document_jobs 与 document_files 所需索引列均已就绪。"""
+
+    missing: list[str] = []
+    with connection.cursor() as cursor:
+        for table_name, columns in MYSQL_REQUIRED_INDEX_COLUMNS:
+            for column_name in columns:
+                if not _column_exists(cursor, table_name, column_name):
+                    missing.append(f"{table_name}.{column_name}")
+    if missing:
+        raise RuntimeError(
+            "MySQL 索引列尚未就绪（缺失列："
+            + ", ".join(missing)
+            + "）；请先执行 scripts/ops/migrate_mysql_schema.py 或 --schema-only 补齐表结构。"
+        )
+
+
+def count_unbackfilled_mysql_index_rows(connection: Any) -> dict[str, int]:
+    """只读统计尚未完成索引列回填的 document_jobs 与 document_files 行数。"""
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) AS pending_count FROM document_jobs "
+            "WHERE archived IN (0, 1) AND status = ''"
+        )
+        jobs_pending = _count(row=cursor.fetchone(), key="pending_count")
+        cursor.execute(
+            "SELECT COUNT(*) AS pending_count FROM document_files WHERE file_type = ''"
+        )
+        files_pending = _count(row=cursor.fetchone(), key="pending_count")
+    return {
+        "document_jobs": jobs_pending,
+        "document_files": files_pending,
+    }
 
 
 def verify_schema_version(
@@ -758,8 +853,473 @@ def _extract_version(row: Any) -> str | None:
     return None
 
 
+class _RowValidationError(ValueError):
+    """内部解析异常，携带脱敏原因码以供分批回填统一封装断点信息。"""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _parse_json_object(raw_payload: Any, *, table: str, row_id: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_payload)
+    except (TypeError, ValueError) as exc:
+        raise _RowValidationError("invalid_json", f"{table}({row_id}) payload JSON 非法。") from exc
+    if not isinstance(payload, dict):
+        raise _RowValidationError("invalid_payload_type", f"{table}({row_id}) payload 必须为 JSON 对象。")
+    return payload
+
+
+def _extract_document_job_index_values(
+    job_id: str,
+    raw_payload: Any,
+) -> tuple[str, int, str | None, str | None]:
+    """解析并严检 document_jobs 索引列投影，杜绝 PAD SPACE 空白哨兵死循环与列超长截断。"""
+
+    payload = _parse_json_object(raw_payload, table="document_jobs", row_id=job_id)
+    raw_status = payload.get("status")
+    if raw_status is None or raw_status == "":
+        status = "pending"
+    elif (
+        isinstance(raw_status, str)
+        and raw_status == raw_status.strip()
+        and 0 < len(raw_status) <= 32
+        and raw_status in _VALID_DOCUMENT_JOB_STATUSES
+    ):
+        status = raw_status
+    else:
+        raise _RowValidationError("invalid_status", f"document_jobs({job_id}) status 值非法或含首尾空白。")
+
+    raw_archived_at = payload.get("archived_at")
+    if raw_archived_at is None:
+        archived = 0
+    elif isinstance(raw_archived_at, str) and raw_archived_at.strip():
+        archived = 1
+    else:
+        raise _RowValidationError("invalid_archived_at", f"document_jobs({job_id}) archived_at 值非法。")
+
+    mineru_data_id = payload.get("mineru_data_id")
+    if mineru_data_id is not None and (not isinstance(mineru_data_id, str) or len(mineru_data_id) > 128):
+        raise _RowValidationError("invalid_mineru_id", f"document_jobs({job_id}) mineru_data_id 类型或长度非法。")
+
+    mineru_batch_id = payload.get("mineru_batch_id")
+    if mineru_batch_id is not None and (not isinstance(mineru_batch_id, str) or len(mineru_batch_id) > 128):
+        raise _RowValidationError("invalid_mineru_id", f"document_jobs({job_id}) mineru_batch_id 类型或长度非法。")
+
+    return (status, archived, mineru_data_id, mineru_batch_id)
+
+
+def _extract_document_file_index_values(
+    file_id: str,
+    raw_payload: Any,
+) -> tuple[str | None, str, str]:
+    """解析并严检 document_files 索引列投影，保证 POSIX normpath 与长度上限 100% 一致。"""
+
+    payload = _parse_json_object(raw_payload, table="document_files", row_id=file_id)
+    raw_file_type = payload.get("file_type")
+    if not (
+        isinstance(raw_file_type, str)
+        and raw_file_type == raw_file_type.strip()
+        and 0 < len(raw_file_type) <= 64
+        and raw_file_type in _VALID_DOCUMENT_FILE_TYPES
+    ):
+        raise _RowValidationError("invalid_file_type", f"document_files({file_id}) file_type 缺失、含空白或非法。")
+
+    raw_job_id = payload.get("job_id")
+    if raw_job_id is not None and (not isinstance(raw_job_id, str) or len(raw_job_id) > 128):
+        raise _RowValidationError("invalid_job_id", f"document_files({file_id}) job_id 类型或长度非法。")
+
+    raw_object_key = payload.get("object_key")
+    if raw_object_key is not None and not isinstance(raw_object_key, str):
+        raise _RowValidationError("invalid_object_key", f"document_files({file_id}) object_key 类型非法。")
+
+    normalized_key = normalize_document_file_object_key(raw_object_key or "")
+    if len(normalized_key) > MAX_INDEXED_OBJECT_KEY_LENGTH:
+        raise _RowValidationError(
+            "object_key_too_long",
+            f"document_files({file_id}) 规范化 object_key 长度超过索引上限 {MAX_INDEXED_OBJECT_KEY_LENGTH} 字符。",
+        )
+    return (raw_job_id, raw_file_type, normalized_key)
+
+
+def _extract_row_pair(row: Any, *, id_key: str) -> tuple[str, Any]:
+    if isinstance(row, dict):
+        return (str(row.get(id_key) or ""), row.get("payload"))
+    return (str(row[0] or ""), row[1])
+
+
+def _validate_backfill_options(batch_size: int, max_batches: int | None) -> None:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not (1 <= batch_size <= MYSQL_INDEX_BACKFILL_MAX_BATCH_SIZE):
+        raise ValueError(
+            f"batch_size 必须为 1..{MYSQL_INDEX_BACKFILL_MAX_BATCH_SIZE} 之间的整数，当前为 {batch_size!r}。"
+        )
+    if max_batches is not None and (isinstance(max_batches, bool) or not isinstance(max_batches, int) or max_batches < 1):
+        raise ValueError(f"max_batches 必须为大于等于 1 的整数，当前为 {max_batches!r}。")
+
+
+def backfill_mysql_document_jobs_index_columns(
+    connection_factory: Callable[[], Any],
+    *,
+    batch_size: int = MYSQL_INDEX_BACKFILL_DEFAULT_BATCH_SIZE,
+    after_job_id: str = "",
+    max_batches: int | None = None,
+    last_file_id: str = "",
+    committed_batches_offset: int = 0,
+    updated_rows_offset: int = 0,
+) -> dict[str, Any]:
+    """按主键游标无锁分批回填 document_jobs 索引列，每批独立提交并带 CAS 防并发覆盖。"""
+
+    _validate_backfill_options(batch_size, max_batches)
+    cursor_id = after_job_id
+    batches = 0
+    scanned_rows = 0
+    updated_rows = 0
+    skipped_concurrent_rows = 0
+    has_more = False
+
+    while True:
+        current_id: str | None = None
+        batch_updated = 0
+        batch_skipped = 0
+        try:
+            with connection_factory() as connection:
+                with connection.cursor() as cursor:
+                    if cursor_id:
+                        cursor.execute(
+                            "SELECT job_id, payload FROM document_jobs "
+                            "WHERE archived IN (0, 1) AND status = '' AND job_id > %s "
+                            "ORDER BY job_id LIMIT %s",
+                            (cursor_id, batch_size + 1),
+                        )
+                    else:
+                        cursor.execute(
+                            "SELECT job_id, payload FROM document_jobs "
+                            "WHERE archived IN (0, 1) AND status = '' "
+                            "ORDER BY job_id LIMIT %s",
+                            (batch_size + 1,),
+                        )
+                    rows = list(cursor.fetchall() or ())
+                    if not rows:
+                        has_more = False
+                        break
+                    batch_has_more = len(rows) > batch_size
+                    page = rows[:batch_size]
+                    next_cursor = cursor_id
+                    for row in page:
+                        job_id, raw_payload = _extract_row_pair(row, id_key="job_id")
+                        current_id = job_id
+                        status, archived, mineru_data_id, mineru_batch_id = _extract_document_job_index_values(
+                            job_id, raw_payload,
+                        )
+                        cursor.execute(
+                            "UPDATE document_jobs "
+                            "SET status = %s, archived = %s, mineru_data_id = %s, mineru_batch_id = %s "
+                            "WHERE job_id = %s AND status = ''",
+                            (status, archived, mineru_data_id, mineru_batch_id, job_id),
+                        )
+                        affected = int(getattr(cursor, "rowcount", 0) or 0)
+                        if affected > 0:
+                            batch_updated += affected
+                        else:
+                            batch_skipped += 1
+                        next_cursor = job_id
+        except MysqlIndexBackfillError:
+            raise
+        except _RowValidationError as exc:
+            raise MysqlIndexBackfillError(
+                str(exc),
+                table="document_jobs",
+                failed_id=current_id,
+                reason=exc.reason,
+                last_job_id=cursor_id,
+                last_file_id=last_file_id,
+                committed_batches=committed_batches_offset + batches,
+                updated_rows=updated_rows_offset + updated_rows,
+            ) from exc
+        except Exception as exc:
+            raise MysqlIndexBackfillError(
+                f"document_jobs 回填存储异常（{type(exc).__name__}）。",
+                table="document_jobs",
+                failed_id=current_id,
+                reason="storage_error",
+                last_job_id=cursor_id,
+                last_file_id=last_file_id,
+                committed_batches=committed_batches_offset + batches,
+                updated_rows=updated_rows_offset + updated_rows,
+            ) from exc
+
+        # 仅在整批事务提交成功后推进游标与已提交计数；直接复用 batch_size+1 判定 has_more。
+        cursor_id = next_cursor
+        batches += 1
+        scanned_rows += len(page)
+        updated_rows += batch_updated
+        skipped_concurrent_rows += batch_skipped
+        has_more = batch_has_more
+        if not has_more or (max_batches is not None and batches >= max_batches):
+            break
+
+    return {
+        "table": "document_jobs",
+        "batches": batches,
+        "scanned_rows": scanned_rows,
+        "updated_rows": updated_rows,
+        "skipped_concurrent_rows": skipped_concurrent_rows,
+        "last_job_id": cursor_id,
+        "has_more": has_more,
+    }
+
+
+def _probe_unbackfilled_document_files(connection: Any, *, after_file_id: str) -> bool:
+    """使用覆盖二级索引窄探针判断 document_files 是否存在未回填行，避免空回填场景回表扫 LONGTEXT payload。"""
+
+    with connection.cursor() as cursor:
+        if after_file_id:
+            cursor.execute(
+                "SELECT file_id FROM document_files WHERE file_type = '' AND file_id > %s LIMIT 1",
+                (after_file_id,),
+            )
+        else:
+            cursor.execute("SELECT file_id FROM document_files WHERE file_type = '' LIMIT 1")
+        return bool(cursor.fetchall())
+
+
+def _probe_unbackfilled_document_files_guarded(
+    connection_factory: Callable[[], Any],
+    *,
+    after_file_id: str,
+    last_job_id: str,
+    committed_batches: int,
+    updated_rows: int,
+) -> bool:
+    """带断点游标封装的 document_files 窄索引探针，探针故障时不丢失前序已提交进度。"""
+
+    try:
+        with connection_factory() as probe_connection:
+            return _probe_unbackfilled_document_files(probe_connection, after_file_id=after_file_id)
+    except MysqlIndexBackfillError:
+        raise
+    except Exception as exc:
+        raise MysqlIndexBackfillError(
+            f"document_files 探针存储异常（{type(exc).__name__}）。",
+            table="document_files",
+            failed_id=None,
+            reason="storage_error",
+            last_job_id=last_job_id,
+            last_file_id=after_file_id,
+            committed_batches=committed_batches,
+            updated_rows=updated_rows,
+        ) from exc
+
+
+def backfill_mysql_document_files_index_columns(
+    connection_factory: Callable[[], Any],
+    *,
+    batch_size: int = MYSQL_INDEX_BACKFILL_DEFAULT_BATCH_SIZE,
+    after_file_id: str = "",
+    max_batches: int | None = None,
+    last_job_id: str = "",
+    committed_batches_offset: int = 0,
+    updated_rows_offset: int = 0,
+) -> dict[str, Any]:
+    """按主键游标无锁分批回填 document_files 索引列，先经窄索引探针判空，每批独立提交并带 CAS 守卫。"""
+
+    _validate_backfill_options(batch_size, max_batches)
+    cursor_id = after_file_id
+    batches = 0
+    scanned_rows = 0
+    updated_rows = 0
+    skipped_concurrent_rows = 0
+
+    if not _probe_unbackfilled_document_files_guarded(
+        connection_factory,
+        after_file_id=cursor_id,
+        last_job_id=last_job_id,
+        committed_batches=committed_batches_offset,
+        updated_rows=updated_rows_offset,
+    ):
+        return {
+            "table": "document_files",
+            "batches": 0,
+            "scanned_rows": 0,
+            "updated_rows": 0,
+            "skipped_concurrent_rows": 0,
+            "last_file_id": cursor_id,
+            "has_more": False,
+        }
+
+    has_more = True
+    while True:
+        current_id: str | None = None
+        batch_updated = 0
+        batch_skipped = 0
+        try:
+            with connection_factory() as connection:
+                with connection.cursor() as cursor:
+                    if cursor_id:
+                        cursor.execute(
+                            "SELECT file_id, payload FROM document_files "
+                            "WHERE file_type = '' AND file_id > %s "
+                            "ORDER BY file_id LIMIT %s",
+                            (cursor_id, batch_size + 1),
+                        )
+                    else:
+                        cursor.execute(
+                            "SELECT file_id, payload FROM document_files "
+                            "WHERE file_type = '' "
+                            "ORDER BY file_id LIMIT %s",
+                            (batch_size + 1,),
+                        )
+                    rows = list(cursor.fetchall() or ())
+                    if not rows:
+                        has_more = False
+                        break
+                    batch_has_more = len(rows) > batch_size
+                    page = rows[:batch_size]
+                    next_cursor = cursor_id
+                    for row in page:
+                        file_id, raw_payload = _extract_row_pair(row, id_key="file_id")
+                        current_id = file_id
+                        job_id, file_type, normalized_key = _extract_document_file_index_values(
+                            file_id, raw_payload,
+                        )
+                        cursor.execute(
+                            "UPDATE document_files "
+                            "SET job_id = %s, file_type = %s, normalized_object_key = %s "
+                            "WHERE file_id = %s AND file_type = ''",
+                            (job_id, file_type, normalized_key, file_id),
+                        )
+                        affected = int(getattr(cursor, "rowcount", 0) or 0)
+                        if affected > 0:
+                            batch_updated += affected
+                        else:
+                            batch_skipped += 1
+                        next_cursor = file_id
+        except MysqlIndexBackfillError:
+            raise
+        except _RowValidationError as exc:
+            raise MysqlIndexBackfillError(
+                str(exc),
+                table="document_files",
+                failed_id=current_id,
+                reason=exc.reason,
+                last_job_id=last_job_id,
+                last_file_id=cursor_id,
+                committed_batches=committed_batches_offset + batches,
+                updated_rows=updated_rows_offset + updated_rows,
+            ) from exc
+        except Exception as exc:
+            raise MysqlIndexBackfillError(
+                f"document_files 回填存储异常（{type(exc).__name__}）。",
+                table="document_files",
+                failed_id=current_id,
+                reason="storage_error",
+                last_job_id=last_job_id,
+                last_file_id=cursor_id,
+                committed_batches=committed_batches_offset + batches,
+                updated_rows=updated_rows_offset + updated_rows,
+            ) from exc
+
+        cursor_id = next_cursor
+        batches += 1
+        scanned_rows += len(page)
+        updated_rows += batch_updated
+        skipped_concurrent_rows += batch_skipped
+        has_more = batch_has_more
+        if not has_more or (max_batches is not None and batches >= max_batches):
+            break
+
+    return {
+        "table": "document_files",
+        "batches": batches,
+        "scanned_rows": scanned_rows,
+        "updated_rows": updated_rows,
+        "skipped_concurrent_rows": skipped_concurrent_rows,
+        "last_file_id": cursor_id,
+        "has_more": has_more,
+    }
+
+
+def backfill_mysql_index_columns(
+    connection_factory: Callable[[], Any],
+    *,
+    batch_size: int = MYSQL_INDEX_BACKFILL_DEFAULT_BATCH_SIZE,
+    after_job_id: str = "",
+    after_file_id: str = "",
+    max_batches: int | None = None,
+) -> dict[str, Any]:
+    """统一编排 document_jobs 与 document_files 的无锁分批游标回填并共享总批次限流预算。"""
+
+    _validate_backfill_options(batch_size, max_batches)
+    jobs_report = backfill_mysql_document_jobs_index_columns(
+        connection_factory,
+        batch_size=batch_size,
+        after_job_id=after_job_id,
+        max_batches=max_batches,
+        last_file_id=after_file_id,
+    )
+    remaining_batches: int | None = None
+    if max_batches is not None:
+        remaining_batches = max(0, max_batches - jobs_report["batches"])
+
+    if jobs_report["has_more"]:
+        # document_jobs 仍有未回填行时直接短路，避免分窗阶段每轮重复探针扫 document_files 二级索引。
+        files_report = {
+            "table": "document_files",
+            "batches": 0,
+            "scanned_rows": 0,
+            "updated_rows": 0,
+            "skipped_concurrent_rows": 0,
+            "last_file_id": after_file_id,
+            "has_more": False,
+        }
+    elif remaining_batches == 0:
+        files_has_more = _probe_unbackfilled_document_files_guarded(
+            connection_factory,
+            after_file_id=after_file_id,
+            last_job_id=jobs_report["last_job_id"],
+            committed_batches=jobs_report["batches"],
+            updated_rows=jobs_report["updated_rows"],
+        )
+        files_report = {
+            "table": "document_files",
+            "batches": 0,
+            "scanned_rows": 0,
+            "updated_rows": 0,
+            "skipped_concurrent_rows": 0,
+            "last_file_id": after_file_id,
+            "has_more": files_has_more,
+        }
+    else:
+        files_report = backfill_mysql_document_files_index_columns(
+            connection_factory,
+            batch_size=batch_size,
+            after_file_id=after_file_id,
+            max_batches=remaining_batches,
+            last_job_id=jobs_report["last_job_id"],
+            committed_batches_offset=jobs_report["batches"],
+            updated_rows_offset=jobs_report["updated_rows"],
+        )
+
+    return {
+        "batch_size": batch_size,
+        "max_batches": max_batches,
+        "committed_batches": jobs_report["batches"] + files_report["batches"],
+        "scanned_rows": jobs_report["scanned_rows"] + files_report["scanned_rows"],
+        "updated_rows": jobs_report["updated_rows"] + files_report["updated_rows"],
+        "skipped_concurrent_rows": (
+            jobs_report["skipped_concurrent_rows"] + files_report["skipped_concurrent_rows"]
+        ),
+        "last_job_id": jobs_report["last_job_id"],
+        "last_file_id": files_report["last_file_id"],
+        "has_more": bool(jobs_report["has_more"] or files_report["has_more"]),
+        "document_jobs": jobs_report,
+        "document_files": files_report,
+    }
+
+
 def _backfill_mysql_document_files_index_columns(cursor: Any) -> None:
-    """在迁移锁内以 Python POSIX normpath 语义回填 document_files 索引列，保证与 SQLite 及发布查重 100% 一致。"""
+    """单游标辅助回填入口（不再由 initialize_schema 调用），保留与既有单测及 POSIX normpath 规则一致。"""
 
     fetchall = getattr(cursor, "fetchall", None)
     if not callable(fetchall):
@@ -767,37 +1327,20 @@ def _backfill_mysql_document_files_index_columns(cursor: Any) -> None:
     cursor.execute("SELECT file_id, payload FROM document_files WHERE file_type = ''")
     stale_rows = fetchall() or ()
     for row in stale_rows:
-        if isinstance(row, dict):
-            file_id = row.get("file_id")
-            raw_payload = row.get("payload")
-        else:
-            file_id, raw_payload = row[0], row[1]
+        file_id, raw_payload = _extract_row_pair(row, id_key="file_id")
         try:
-            payload = json.loads(raw_payload)
-        except (TypeError, ValueError):
+            job_id, file_type, normalized_key = _extract_document_file_index_values(file_id, raw_payload)
+        except _RowValidationError as exc:
+            if exc.reason == "object_key_too_long":
+                raise ValueError(str(exc)) from exc
             continue
-        if not isinstance(payload, dict):
-            continue
-        object_key = str(payload.get("object_key") or "")
-        normalized_key = normalize_document_file_object_key(object_key)
-        if len(normalized_key) > MAX_INDEXED_OBJECT_KEY_LENGTH:
-            raise ValueError(
-                f"document_files({file_id}) 规范化 object_key 长度超过索引上限 {MAX_INDEXED_OBJECT_KEY_LENGTH} 字符。"
-            )
         cursor.execute(
             "UPDATE document_files SET job_id = %s, file_type = %s, normalized_object_key = %s WHERE file_id = %s",
-            (
-                payload.get("job_id"),
-                str(payload.get("file_type") or ""),
-                normalized_key,
-                file_id,
-            ),
+            (job_id, file_type, normalized_key, file_id),
         )
 
 
-def _ensure_column(cursor: Any, table_name: str, column_name: str, column_definition: str) -> None:
-    """MySQL 版本差异下用 information_schema 保持列级 schema maintenance 幂等。"""
-
+def _column_exists(cursor: Any, table_name: str, column_name: str) -> bool:
     cursor.execute(
         """
         SELECT COUNT(*) AS column_count
@@ -808,8 +1351,13 @@ def _ensure_column(cursor: Any, table_name: str, column_name: str, column_defini
         """,
         (table_name, column_name),
     )
-    row = cursor.fetchone()
-    if _column_count(row) > 0:
+    return _column_count(cursor.fetchone()) > 0
+
+
+def _ensure_column(cursor: Any, table_name: str, column_name: str, column_definition: str) -> None:
+    """MySQL 版本差异下用 information_schema 保持列级 schema maintenance 幂等。"""
+
+    if _column_exists(cursor, table_name, column_name):
         return
     cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_definition}")
 
