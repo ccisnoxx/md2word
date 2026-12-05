@@ -717,3 +717,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 84: 统一 execution.py 两处 CAS 未命中后的安全回读
+
+**Date**: 2026-12-06
+**Task**: 统一 execution.py 两处 CAS 未命中后的安全回读
+**Branch**: `main`
+
+### Summary
+
+将 app/domains/document_jobs/execution.py 中 _convert_and_save_document_ir 的翻译分支与直转分支 CAS 返回 None 后的两处 get_document_job 回读统一改为 _latest_job_after_abort()，避免 DB 断连二次异常误入 fail_stage_attempt；在 tests/test_lease_fencing_and_shutdown_hardening_batch1.py 补充两条路径的回归测试，验证 test_lease_fencing_and_shutdown_hardening_batch1.py + test_document_job_stage_lease.py（42/42 通过）及仓规校验通过，不涉及 DDL，未 push。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `b4b71138` | (see git log) |
+
+### Status
+
+[OK] **Completed**
