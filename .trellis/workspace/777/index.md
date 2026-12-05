@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 72
-- **Last Active**: 2026-12-02
+- **Total Sessions**: 73
+- **Last Active**: 2026-12-05
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~374 | Active |
+| `journal-2.md` | ~413 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 73 | 2026-12-05 | 第四批安全与稳定性加固（Batch 4A + Batch 4B）合入、hostdzire 上线与端到端验收 | `657d66fc`, `00db293c` | `main` |
 | 72 | 2026-12-02 | 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09） | `efc30c9b`, `f994d9b1` | `main` |
 | 71 | 2026-12-02 | 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态 | `daff60c3`, `493cd092` | `main` |
 | 70 | 2026-12-02 | 第三批实施：翻译超长单元安全拆分、表格上下文逐表回退与大文档复核直达 | `2ff11e9f` | `main` |

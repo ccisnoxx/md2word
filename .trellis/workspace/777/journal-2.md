@@ -372,3 +372,42 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 五批系统化稳定化治理已全部在本地 main 完成提交与归档；待按需执行仓外真实语料 --profile full 跑批、在线环境联调与 Word/WPS 逐页视觉签收后再推送
+
+
+## Session 73: 第四批安全与稳定性加固（Batch 4A + Batch 4B）合入、hostdzire 上线与端到端验收
+
+**Date**: 2026-12-05
+**Task**: 第四批安全与稳定性加固（Batch 4A + Batch 4B）合入、hostdzire 上线与端到端验收
+**Branch**: `main`
+
+### Summary
+
+完成 PR #97（Batch 4A 边缘鉴权/HTTP 安全/前端同步与 Batch 4B 队列/在线索引/流式去重/出站 SSRF/有界解压/生产编排收口）合入、任务归档、hostdzire 统一编排迁移与公网浏览器端到端验收，并归档线上发布记录。
+
+### Main Changes
+
+- 合入 PR #97（657d66fc）：Batch 4A（7 路由与 /health/metrics 鉴权、CORS/Nginx/ASGI 安全头、422 剔除 input、前端跳转校验与多标签页 CSRF 修复）与 Batch 4B（Celery 单例保活、Redis 鉴权、MySQL/SQLite 2026.12.05-v1 索引列与精准查询、预览/发布流式去重、AI Provider/MinerU/Slack SSRF 防护、OOXML/预览有界解压与模板路径白名单），并归档两项任务目录
+- 完成 hostdzire 线上迁移（Release 657d66fc-batch4-20261205T045537Z）：退役 12 层历史 override，收敛为 docker/prod/docker-compose.yml + hostdzire.override.yml（锁定存量 external 卷与 5.8 GiB 保守内存配额），显式迁移 MySQL 8.4.9 至 2026.12.05-v1，上线带密码 Redis（999:1000）与隔离 pdf-sandbox，切换新版 Nginx 与前端软链
+- 更新 docs/deploy/hostdzire-dmit-md2word.md 归档本次上线变更、回滚锚点、验证结论与后续跟进事项（00db293c）
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `657d66fc` | (see git log) |
+| `00db293c` | (see git log) |
+
+### Testing
+
+- [OK] 本地定向单测与两轮独立只读审查全量通过（V1 78 + V2a 182 + V2b 27 + V2c 14 + V2d 12 + 收口复核 53 tests、Compose 渲染断言与仓储卫生 0 命中）
+- [OK] hostdzire 生产镜像（openai==3.40.0 + httpx2==2.16.0）离线 pip check、SSRF 拦截与真实上游翻译冒烟 PASS；5 容器全绿（合计实占 ~661 MiB）、Celery ping pong、公网安全头与精确 CORS 校验 PASS
+- [OK] 公网浏览器三项人工复核全部 PASS（零 CSP 报错、双标签页登出同步与 CSRF 通过、测试单 docjob_986f3fc639ce 经远端 pdf-sandbox/MinerU 回调/索引列写入并下载完整 OPA228_P1.docx 且下载安全头齐套，保留测试单）
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 待一个完整 JWT 周期后将生产 AUTH_JWT_REQUIRE_ISS_AUD 切换为 true
+- 后续发布以 657d66fc-batch4-20261205T045537Z 的 .env 与 hostdzire.override.yml 为基线；更新默认模板前先在 MySQL 登记新版本再解除 a1088a3 只读绑定
