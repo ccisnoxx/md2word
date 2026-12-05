@@ -759,3 +759,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 86: 修复全仓测试 9 项既有失败并更新 PR #101
+
+**Date**: 2026-12-06
+**Task**: 修复全仓测试 9 项既有失败并更新 PR #101
+**Branch**: `main`
+
+### Summary
+
+修复全仓 unittest 9 项既有失败/报错（零 DDL）：1) app/domains/files/result_registration.py::normalize_expires_at_utc_us 改用 utcoffset 差值避免跨 MINYEAR/MAXYEAR 时区触发 OverflowError，并补充边界回归测试；2) app/core/errors.py 补齐 ApplicationErrorCode 缺失的 csrf_failed 并同步 test_application_errors.py 契约断言；3) tests/test_acceptance_center_api.py 与 tests/test_fastapi_jobs_backend.py 共 6 处在纯匿名/X-Admin-Token 请求前清理登录留存的 HttpOnly Cookie（保留 build_auth_header 与 test_s3_file_upload 的 CSRF 行为）；4) 同步 test_fastapi_jobs_backend.py:4240/4254 断言为代次唯一 document-job-*-g*-* 任务 ID。定向验证 22 项（跳过 2 项真 MySQL 用例）+ 16 项 Cookie/CSRF/S3 用例 + 仓规检查全部通过，并推送更新 fix/lease-fencing-batch1（PR #101）。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f0ffd626` | (see git log) |
+
+### Status
+
+[OK] **Completed**

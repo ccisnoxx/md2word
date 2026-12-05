@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 85
+- **Total Sessions**: 86
 - **Last Active**: 2026-12-06
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~761 | Active |
+| `journal-2.md` | ~782 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 86 | 2026-12-06 | 修复全仓测试 9 项既有失败并更新 PR #101 | `f0ffd626` | `main` |
 | 85 | 2026-12-06 | 统一 execution.py 快速路径两处 CAS 未命中回读 | `5ec6e6aa` | `main` |
 | 84 | 2026-12-06 | 统一 execution.py 两处 CAS 未命中后的安全回读 | `b4b71138` | `main` |
 | 83 | 2026-12-06 | 修复 resource_identity.py 渲染器指纹不稳定问题 | `4d4693bd` | `main` |
