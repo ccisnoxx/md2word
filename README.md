@@ -95,3 +95,17 @@ npm run test:smoke -- --grep "operations redesign renders verified desktop, tabl
 
 - 多 viewport 截图 smoke 已按 `60s` 预算设计；不要再把该用例压回 `30s`，否则增加 `1024px` 等额外 viewport 后容易超时。
 - 这类本地 smoke 只用于前端改动回归，不作为 P0 发布证据；P0 发布仍按线上优先验证流程在 hostdzire 收集正式证据。
+
+## 本地工作区缓存清理
+
+日常运行单测、回归矩阵或 Playwright smoke 后，可用标准库脚本一键清理本地测试临时文件与缓存：
+
+```bash
+# 预览命中项与预计释放空间（不执行删除）
+./scripts/dev/clean_workspace_cache.py --dry-run
+
+# 一键清理本地测试临时文件与缓存
+./scripts/dev/clean_workspace_cache.py
+```
+
+该脚本仅按白名单清理 `tests/tmp` 内容（保留目录与 `.gitkeep`）、`frontend/test-results`、`frontend/playwright-report`、`frontend/coverage`、根目录工具缓存（`.pytest_cache` / `.mypy_cache` / `.ruff_cache`）以及仓库内 `__pycache__`。它不执行任何修改 Git 的命令，严格跳过 `.git`、`stash`、`.venv`、`frontend/node_modules`、`frontend/dist`、`mineru_result`、`var`、`data`、符号链接以及任何受 Git 跟踪/暂存的文件。完整安全边界、退出码及与运维临时目录清理脚本的分工见 [docs/dev/repository-hygiene.md](docs/dev/repository-hygiene.md)。

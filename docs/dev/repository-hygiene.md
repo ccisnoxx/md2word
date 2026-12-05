@@ -101,10 +101,41 @@ test -x .githooks/pre-commit
 
 历史扫描已发现同一段 Bearer 凭证形态的两条记录；当前树清理与钩子不会从旧提交移除它。有效性和吊销状态尚未确认，应由凭证所有者另行确认、吊销或轮换。历史重写、强推、凭证调用和生产操作需要独立授权，本任务不执行。完整跟踪快照扫描须使用 Git 跟踪列表与对象/工作树内容，不能用受 `export-ignore` 影响的 `git archive` 冒充完整扫描。
 
+## 本地测试临时文件与缓存清理
+
+本仓库提供纯标准库脚本 `scripts/dev/clean_workspace_cache.py`，用于一键清理本地研发与测试残留，无需激活 `.venv`：
+
+```bash
+# 仅预览命中项与预计释放空间，不删除任何文件
+./scripts/dev/clean_workspace_cache.py --dry-run
+
+# 一键清理（支持通过 --root <repo-root> 指定目标 Git 仓库根目录）
+./scripts/dev/clean_workspace_cache.py
+```
+
+### 白名单清理范围
+
+| 类别 | 目标路径 | 行为 |
+|---|---|---|
+| 测试临时目录 | `tests/tmp/*` | 清空目录内容，保留 `tests/tmp/` 目录本身及 `.gitkeep` |
+| 前端测试产物 | `frontend/test-results`、`frontend/playwright-report`、`frontend/coverage` | 命中时整目录移除 |
+| 根目录工具缓存 | `.pytest_cache`、`.mypy_cache`、`.ruff_cache` | 命中时整目录移除 |
+| Python 字节码缓存 | 仓库内 `__pycache__` | 递归扫描并移除（见下方剪枝保护） |
+
+### 安全边界与退出码
+
+- **绝不修改 Git 状态**：脚本仅执行只读 Git 查询（`git rev-parse --show-toplevel` 与 `git ls-files -z`），并剥离 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE` 等外部重定向环境变量以确保读取目标仓库自身索引；不调用任何写操作 Git 命令，因此 `.git`、分支、归档标签与 `stash` 均不受影响。
+- **保护依赖与本地数据**：递归扫描 `__pycache__` 时直接剪枝 `.git`、`.venv`、`venv`、`.python_packages`、`node_modules`、`mineru_result`、`var`、`data` 以及 `frontend/dist`，不进入也不修改依赖环境与构建产物。
+- **受跟踪/暂存文件保护**：删除前基于 `git ls-files -z` 校验，任何已跟踪/已暂存文件，或内部包含受跟踪文件的目录，均会跳过并输出保护提示。
+- **符号链接与仓库根边界防护**：跳过顶层符号链接候选及经由符号链接祖先目录到达的路径，删除普通目录时绝不跟随内部符号链接删除目标；目标目录必须是有效 Git 仓库根目录，否则拒绝执行删除。
+- **退出码**：`0` 表示清理成功、无待清理项或 `--dry-run` 预览完成；`1` 表示部分条目删除失败；`2` 表示目标目录或 Git 安全校验失败（未执行任何删除）。
+- **与运维清理脚本的职责分工**：`scripts/dev/clean_workspace_cache.py` 仅面向本地开发工作区的测试产物与缓存；运行期持久化临时目录（`DATA_DIR/tmp`）中的陈旧上传 spool 与 Worker 临时目录仍由 `scripts/ops/cleanup_stale_temp_files.py` 负责（默认 dry-run，按受管前缀与宽限期清理）。
+
 ## 最小回归
 
 ```bash
 python3 -m unittest tests.test_repository_hygiene
+python3 -m unittest tests.test_clean_workspace_cache
 ```
 
-回归仅使用标准库、临时 Git 仓库和运行时伪造数据，覆盖真实 index、初始提交、部分暂存、删除、重命名、空格与换行文件名、精确例外、工具缺失和版本错误、token 不回显，以及同一 hash 例外文件新增 credential 仍被拒绝。实际 Gitleaks 未安装或版本不符时，相应测试明确跳过，不能将该结果记为实际扫描通过；其他卫生规则和 index 回归仍可运行。
+`tests.test_repository_hygiene` 仅使用标准库、临时 Git 仓库和运行时伪造数据，覆盖真实 index、初始提交、部分暂存、删除、重命名、空格与换行文件名、精确例外、工具缺失和版本错误、token 不回显，以及同一 hash 例外文件新增 credential 仍被拒绝。实际 Gitleaks 未安装或版本不符时，相应测试明确跳过，不能将该结果记为实际扫描通过；其他卫生规则和 index 回归仍可运行。`tests.test_clean_workspace_cache` 使用临时 Git 仓库验证清理白名单、`--dry-run`、保留 `stash`/依赖/`frontend/dist`/受跟踪文件/顶层及祖先符号链接/嵌套符号链接目标、忽略外部 Git 环境变量干扰、CLI 退出码 `0`/`1`/`2`，以及拒绝非仓库目录与子目录。
