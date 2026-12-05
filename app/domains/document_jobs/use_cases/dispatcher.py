@@ -45,6 +45,17 @@ class DocumentJobDispatcher:
         queued = self.job_repository.update_document_job_if_current(
             job.id, allowed_statuses={"pending"}, allowed_stages={"uploaded"},
             expected_retry_count=job.retry_count, require_no_prepared_result=True,
+            pending_events=lambda updated_job: (
+                self.events.build_event(
+                    updated_job,
+                    event_type="stage_started",
+                    stage="uploaded",
+                    level="info",
+                    message="文档任务已投递 Worker。",
+                    payload={"worker_backend": self.settings.document_jobs_worker_backend},
+                    trace_id=trace_id,
+                ),
+            ),
             status="queued",
             stage="uploaded",
             progress=max(job.progress, 5),
@@ -52,15 +63,6 @@ class DocumentJobDispatcher:
         )
         if queued is None:
             return self.job_repository.get_document_job(job.id) or job
-        self.events.record_event(
-            queued,
-            event_type="stage_started",
-            stage="uploaded",
-            level="info",
-            message="文档任务已投递 Worker。",
-            payload={"worker_backend": self.settings.document_jobs_worker_backend},
-            trace_id=trace_id,
-        )
         return queued
 
     def mark_enqueue_failed(
@@ -74,6 +76,17 @@ class DocumentJobDispatcher:
         failed = self.job_repository.update_document_job_if_current(
             job.id, allowed_statuses={job.status}, allowed_stages={job.stage},
             expected_retry_count=job.retry_count, require_no_prepared_result=True,
+            pending_events=lambda updated_job: (
+                self.events.build_event(
+                    updated_job,
+                    event_type="stage_failed",
+                    stage="uploaded",
+                    level="error",
+                    message="Worker 投递失败。",
+                    payload={"error_code": "worker_enqueue_failed"},
+                    trace_id=trace_id,
+                ),
+            ),
             status="failed",
             stage="failed",
             failed_stage="uploaded",
@@ -84,13 +97,4 @@ class DocumentJobDispatcher:
         )
         if failed is None:
             return self.job_repository.get_document_job(job.id) or job
-        self.events.record_event(
-            failed,
-            event_type="stage_failed",
-            stage="uploaded",
-            level="error",
-            message="Worker 投递失败。",
-            payload={"error_code": "worker_enqueue_failed"},
-            trace_id=trace_id,
-        )
         return failed

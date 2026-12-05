@@ -192,32 +192,31 @@ class TranslationGenerationCoordinator:
                     allowed_statuses={"running"},
                     allowed_stages={"translating"},
                     expected_retry_count=generation,
+                    pending_events=lambda updated_job: (
+                        self.deps.lifecycle.build_event(
+                            updated_job,
+                            event_type="stage_succeeded",
+                            stage="translating",
+                            message="翻译批次已全部完成。",
+                            payload={"batch_count": len(leaf_batches)},
+                            trace_id=trace_id,
+                            duration_ms=int((time.perf_counter() - stage_started_at) * 1000),
+                        ),
+                        self.deps.lifecycle.build_event(
+                            updated_job,
+                            event_type="stage_started",
+                            stage="translation_validating",
+                            message="翻译完整性校验已开始。",
+                            payload={"batch_count": len(leaf_batches)},
+                            trace_id=trace_id,
+                        ),
+                    ),
                     stage="translation_validating",
                     progress=max(job.progress, 55),
                     updated_at=utc_now(),
                 )
                 if validating is None:
                     return self.deps.job_repository.get_document_job(job.id) or job
-                try:
-                    self.deps.lifecycle.record_event(
-                        validating,
-                        event_type="stage_succeeded",
-                        stage="translating",
-                        message="翻译批次已全部完成。",
-                        payload={"batch_count": len(leaf_batches)},
-                        trace_id=trace_id,
-                        duration_ms=int((time.perf_counter() - stage_started_at) * 1000),
-                    )
-                    self.deps.lifecycle.record_event(
-                        validating,
-                        event_type="stage_started",
-                        stage="translation_validating",
-                        message="翻译完整性校验已开始。",
-                        payload={"batch_count": len(leaf_batches)},
-                        trace_id=trace_id,
-                    )
-                except Exception as exc:
-                    return self.deps.lifecycle.fail_stage_attempt(validating, exc, trace_id=trace_id)
                 job = validating
             started_at = time.perf_counter()
             try:
@@ -241,18 +240,6 @@ class TranslationGenerationCoordinator:
                 )
             if updated.status != "running" or updated.stage != "rendering" or updated.retry_count != generation:
                 return updated
-            try:
-                self.deps.lifecycle.record_event(
-                    updated,
-                    event_type="stage_succeeded",
-                    stage="translation_validating",
-                    message="翻译结果完整性校验通过，DocumentIR 已保存。",
-                    payload={"document_ir_file_id": updated.document_ir_file_id, "batch_count": len(leaf_batches)},
-                    trace_id=trace_id,
-                    duration_ms=int((time.perf_counter() - started_at) * 1000),
-                )
-            except Exception as exc:
-                return self.deps.lifecycle.fail_stage_attempt(updated, exc, trace_id=trace_id)
             return self.deps.resume_job(updated.id, trace_id=trace_id) or updated
         return job
 

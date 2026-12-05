@@ -43,23 +43,22 @@ class TranslationBatchInstaller:
                 allowed_statuses={"running"},
                 allowed_stages={"ir_converting"},
                 expected_retry_count=generation,
+                pending_events=lambda updated_job: (
+                    self.deps.lifecycle.build_event(
+                        updated_job,
+                        event_type="stage_started",
+                        stage="translating",
+                        message="DocumentIR 翻译已开始。",
+                        payload={"source_document_ir_file_id": updated_job.source_document_ir_file_id},
+                        trace_id=trace_id,
+                    ),
+                ),
                 stage="translating",
                 updated_at=utc_now(),
             )
             if transitioned is None:
                 return self.deps.job_repository.get_document_job(job.id) or job
             job = transitioned
-            try:
-                self.deps.lifecycle.record_event(
-                    job,
-                    event_type="stage_started",
-                    stage="translating",
-                    message="DocumentIR 翻译已开始。",
-                    payload={"source_document_ir_file_id": job.source_document_ir_file_id},
-                    trace_id=trace_id,
-                )
-            except Exception as exc:
-                return self.deps.lifecycle.fail_stage_attempt(job, exc, trace_id=trace_id)
         if job.status != "running" or job.stage != "translating" or job.retry_count != generation:
             return job
         try:

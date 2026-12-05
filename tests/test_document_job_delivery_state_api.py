@@ -514,18 +514,20 @@ class DocumentJobDeliveryStateApiTests(TestCase):
                 self.assertEqual(event_a.payload.get("observed_review_status"), "unreviewed")
                 self.assertNotIn("previous_review_status", event_a.payload)
 
-    def test_qa_event_failure_propagates_after_review_write(self):
+    def test_qa_event_failure_is_isolated_after_review_write(self):
         with self._application("file", eager=True) as (runtime, client, headers):
             job_id = self._create(client, headers)["job_id"]
             user = AuthenticatedUser(id="user_operator", username="operator", role="operator",
                                      tenant_id="tenant_default", company_id="company_default")
             with patch.object(runtime.document_job_event_repository, "append_document_job_event",
                               side_effect=RuntimeError("事件存储不可用")):
-                with self.assertRaisesRegex(RuntimeError, "事件存储不可用"):
-                    runtime.document_job_use_cases.translation_qa.update_translation_qa(
-                        job_id, user=user, qa_status="approved", issue_type=None, note=None, trace_id="trace-event-failure",
-                    )
+                runtime.document_job_use_cases.translation_qa.update_translation_qa(
+                    job_id, user=user, qa_status="approved", issue_type=None, note=None, trace_id="trace-event-failure",
+                )
             self.assertEqual(runtime.document_job_repository.get_document_job(job_id).review_status, "approved")
+            snapshot = runtime.job_event_failure_tracker.snapshot()
+            self.assertEqual(snapshot.failure_count, 1)
+            self.assertEqual(snapshot.last_error_code, "RuntimeError")
 
     def test_state_schema_is_read_only_additive_and_json_object(self):
         with self._application("file") as (_runtime, client, _headers):

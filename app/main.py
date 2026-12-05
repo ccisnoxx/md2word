@@ -134,6 +134,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         secret_resolver=observability.secret_resolver,
         login_rate_limiter=platform.login_rate_limiter,
         translation_batch_task_queue=pipeline.translation_batch_task_queue,
+        job_event_failure_tracker=pipeline.job_event_failure_tracker,
     )
 
 

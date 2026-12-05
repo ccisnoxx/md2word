@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from app.core.config import Settings
 from app.domains.document_jobs import _failure_policy as failure_policy
+from app.domains.document_jobs.event_telemetry import JobEventFailureTracker
 from app.domains.document_jobs.execution_support import (
     DocumentJobLifecycle,
     document_ir_layout_metadata,
@@ -100,9 +101,17 @@ class DocumentJobExecutionService:
         translation_batch_task_queue: DocumentTranslationBatchTaskQueueProtocol | None = None,
         mineru_client_factory: Callable[[], Any] | None = None,
         word_preview_service: DocumentJobPreviewService | None = None,
+        event_failure_tracker: JobEventFailureTracker | None = None,
     ) -> None:
+        resolved_event_failure_tracker = event_failure_tracker or JobEventFailureTracker()
         word_preview_service = word_preview_service or DocumentJobPreviewService(
-            settings, job_repository, event_repository, file_repository, file_service)
+            settings,
+            job_repository,
+            event_repository,
+            file_repository,
+            file_service,
+            event_failure_tracker=resolved_event_failure_tracker,
+        )
         self.settings = settings
         self.job_repository = job_repository
         self.event_repository = event_repository
@@ -111,7 +120,13 @@ class DocumentJobExecutionService:
         self.document_ir_service = document_ir_service
         self.job_resource_snapshot_service = job_resource_snapshot_service
         self.logger = logging.getLogger("business")
-        self.lifecycle = DocumentJobLifecycle(settings, job_repository, event_repository, self.logger)
+        self.lifecycle = DocumentJobLifecycle(
+            settings,
+            job_repository,
+            event_repository,
+            self.logger,
+            event_failure_tracker=resolved_event_failure_tracker,
+        )
         # 协作者与宿主共享同一批依赖对象；状态推进与事件记录统一经 self.lifecycle。
         # 未传入 MinerU 客户端工厂时由协作者取默认构造。
         self.mineru = MinerUExecution(
@@ -216,6 +231,16 @@ class DocumentJobExecutionService:
             allowed_statuses={"pending"},
             allowed_stages={"uploaded"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: (
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_started",
+                    stage="uploaded",
+                    message="Worker 收到未标记 queued 的任务，已按 job_id 补记队列状态。",
+                    payload={"worker_backend": self.settings.document_jobs_worker_backend},
+                    trace_id=trace_id,
+                ),
+            ),
             status="queued",
             stage="uploaded",
             progress=max(job.progress, 5),
@@ -223,14 +248,6 @@ class DocumentJobExecutionService:
         )
         if queued is None:
             return self.job_repository.get_document_job(job.id) or job
-        self.lifecycle.record_event(
-            queued,
-            event_type="stage_started",
-            stage="uploaded",
-            message="Worker 收到未标记 queued 的任务，已按 job_id 补记队列状态。",
-            payload={"worker_backend": self.settings.document_jobs_worker_backend},
-            trace_id=trace_id,
-        )
         return queued
 
     def _mark_parsing_started(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
@@ -241,6 +258,16 @@ class DocumentJobExecutionService:
             allowed_statuses={"queued"},
             allowed_stages={"uploaded"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: (
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_started",
+                    stage="parsing",
+                    message="Worker 已开始执行解析阶段骨架。",
+                    payload={"worker_backend": self.settings.document_jobs_worker_backend},
+                    trace_id=trace_id,
+                ),
+            ),
             status="running",
             stage="parsing",
             progress=max(job.progress, 10),
@@ -253,17 +280,6 @@ class DocumentJobExecutionService:
         )
         if running is None:
             return self.job_repository.get_document_job(job.id) or job
-        try:
-            self.lifecycle.record_event(
-                running,
-                event_type="stage_started",
-                stage="parsing",
-                message="Worker 已开始执行解析阶段骨架。",
-                payload={"worker_backend": self.settings.document_jobs_worker_backend},
-                trace_id=trace_id,
-            )
-        except Exception as exc:
-            return self.lifecycle.fail_stage_attempt(running, exc, trace_id=trace_id)
         return running
 
     def _mark_ir_converting_started(
@@ -285,6 +301,16 @@ class DocumentJobExecutionService:
             allowed_statuses={"running"},
             allowed_stages={"parsed"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: (
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_started",
+                    stage="ir_converting",
+                    message="DocumentIR 转换已开始。",
+                    payload={"mineru_raw_result_file_id": updated_job.mineru_raw_result_file_id},
+                    trace_id=trace_id,
+                ),
+            ),
             status="running",
             stage="ir_converting",
             progress=max(job.progress, 40),
@@ -293,17 +319,6 @@ class DocumentJobExecutionService:
         )
         if converting is None:
             return self.job_repository.get_document_job(job.id) or job
-        try:
-            self.lifecycle.record_event(
-                converting,
-                event_type="stage_started",
-                stage="ir_converting",
-                message="DocumentIR 转换已开始。",
-                payload={"mineru_raw_result_file_id": job.mineru_raw_result_file_id},
-                trace_id=trace_id,
-            )
-        except Exception as exc:
-            return self.lifecycle.fail_stage_attempt(converting, exc, trace_id=trace_id)
         return converting
 
     def _convert_and_save_document_ir(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
@@ -527,11 +542,76 @@ class DocumentJobExecutionService:
                 **ir_layout_metadata,
             },
         )
+        def _build_direct_ir_events(updated_job: DocumentJobRecord):
+            events = []
+            if image_file_ids:
+                events.append(
+                    self.lifecycle.build_event(
+                        updated_job,
+                        event_type="file_registered",
+                        stage="ir_converting",
+                        message="DocumentIR 图片资产已保存。",
+                        payload={
+                            "file_ids": image_file_ids,
+                            "file_type": "image_asset",
+                            "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
+                        },
+                        trace_id=trace_id,
+                    )
+                )
+            if image_archive_file is not None:
+                events.append(
+                    self.lifecycle.build_event(
+                        updated_job,
+                        event_type="file_registered",
+                        stage="ir_converting",
+                        message="DocumentIR 图片资源包已保存。",
+                        payload={
+                            "file_id": image_archive_file.id,
+                            "file_type": image_archive_file.file_type,
+                            "image_asset_count": len(image_file_ids),
+                        },
+                        trace_id=trace_id,
+                    )
+                )
+            events.append(
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="file_registered",
+                    stage="ir_converting",
+                    message="DocumentIR 已保存。",
+                    payload={
+                        "file_id": ir_file.id,
+                        "file_type": ir_file.file_type,
+                        "object_key": ir_file.object_key,
+                        **ir_layout_metadata,
+                    },
+                    trace_id=trace_id,
+                )
+            )
+            events.append(
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_succeeded",
+                    stage="ir_converting",
+                    message="DocumentIR 转换已完成，等待 Word 渲染。",
+                    payload={
+                        "document_ir_file_id": ir_file.id,
+                        "image_asset_file_ids": image_file_ids,
+                        "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
+                        **ir_layout_metadata,
+                    },
+                    trace_id=trace_id,
+                )
+            )
+            return tuple(events)
+
         updated = self.job_repository.update_document_job_if_current(
             job.id,
             allowed_statuses={"running"},
             allowed_stages={"ir_converting"},
             expected_retry_count=job.retry_count,
+            pending_events=_build_direct_ir_events,
             status="running",
             stage="rendering",
             progress=max(job.progress, 60),
@@ -541,68 +621,13 @@ class DocumentJobExecutionService:
         )
         if updated is None:
             return self.job_repository.get_document_job(job.id) or job
-        try:
-            if image_file_ids:
-                self.lifecycle.record_event(
-                    updated,
-                    event_type="file_registered",
-                    stage="ir_converting",
-                    message="DocumentIR 图片资产已保存。",
-                    payload={
-                        "file_ids": image_file_ids,
-                        "file_type": "image_asset",
-                        "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
-                    },
-                    trace_id=trace_id,
-                )
-            if image_archive_file is not None:
-                self.lifecycle.record_event(
-                    updated,
-                    event_type="file_registered",
-                    stage="ir_converting",
-                    message="DocumentIR 图片资源包已保存。",
-                    payload={
-                        "file_id": image_archive_file.id,
-                        "file_type": image_archive_file.file_type,
-                        "image_asset_count": len(image_file_ids),
-                    },
-                    trace_id=trace_id,
-                )
-            self.lifecycle.record_event(
-                updated,
-                event_type="file_registered",
-                stage="ir_converting",
-                message="DocumentIR 已保存。",
-                payload={
-                    "file_id": ir_file.id,
-                    "file_type": ir_file.file_type,
-                    "object_key": ir_file.object_key,
-                    **ir_layout_metadata,
-                },
-                trace_id=trace_id,
-            )
-            self.lifecycle.record_event(
-                updated,
-                event_type="stage_succeeded",
-                stage="ir_converting",
-                message="DocumentIR 转换已完成，等待 Word 渲染。",
-                payload={
-                    "document_ir_file_id": ir_file.id,
-                    "image_asset_file_ids": image_file_ids,
-                    "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
-                    **ir_layout_metadata,
-                },
-                trace_id=trace_id,
-            )
-            self.logger.info(
-                "[trace_id=%s job_id=%s stage=ir_converting status=rendering] document_ir_file_id=%s image_assets=%s",
-                trace_id,
-                job.id,
-                ir_file.id,
-                len(image_file_ids),
-            )
-        except Exception as exc:
-            return self.lifecycle.fail_stage_attempt(updated, exc, trace_id=trace_id)
+        self.logger.info(
+            "[trace_id=%s job_id=%s stage=ir_converting status=rendering] document_ir_file_id=%s image_assets=%s",
+            trace_id,
+            job.id,
+            ir_file.id,
+            len(image_file_ids),
+        )
         return updated
 
     def _register_source_ir_and_enqueue_translation(
@@ -638,11 +663,20 @@ class DocumentJobExecutionService:
                 **document_ir_layout_metadata(document_ir),
             },
         )
+        source_ir_layout_metadata = document_ir_layout_metadata(document_ir)
         updated = self.job_repository.update_document_job_if_current(
             job.id,
             allowed_statuses={"running"},
             allowed_stages={"ir_converting"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: self._build_source_ir_events(
+                updated_job,
+                source_ir_file=source_ir_file,
+                image_file_ids=image_file_ids,
+                image_archive_file=image_archive_file,
+                source_ir_layout_metadata=source_ir_layout_metadata,
+                trace_id=trace_id,
+            ),
             status="running",
             stage="ir_converting",
             progress=max(job.progress, 45),
@@ -652,65 +686,65 @@ class DocumentJobExecutionService:
         )
         if updated is None:
             return self.job_repository.get_document_job(job.id) or job
-        self._record_source_ir_events(
-            updated,
-            source_ir_file=source_ir_file,
-            image_file_ids=image_file_ids,
-            image_archive_file=image_archive_file,
-            document_ir=document_ir,
-            trace_id=trace_id,
-        )
         return self.translation_batches.start_generation(updated, document_ir, trace_id=trace_id)
 
-    def _record_source_ir_events(
+    def _build_source_ir_events(
         self,
         job: DocumentJobRecord,
         *,
         source_ir_file: DocumentFileRecord,
         image_file_ids: list[str],
         image_archive_file: DocumentFileRecord | None,
-        document_ir: DocumentIR,
+        source_ir_layout_metadata: dict[str, Any],
         trace_id: str | None,
-    ) -> None:
+    ):
+        events = []
         if image_file_ids:
-            self.lifecycle.record_event(
-                job,
-                event_type="file_registered",
-                stage="ir_converting",
-                message="DocumentIR 图片资产已保存。",
-                payload={
-                    "file_ids": image_file_ids,
-                    "file_type": "image_asset",
-                    "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
-                },
-                trace_id=trace_id,
+            events.append(
+                self.lifecycle.build_event(
+                    job,
+                    event_type="file_registered",
+                    stage="ir_converting",
+                    message="DocumentIR 图片资产已保存。",
+                    payload={
+                        "file_ids": image_file_ids,
+                        "file_type": "image_asset",
+                        "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
+                    },
+                    trace_id=trace_id,
+                )
             )
         if image_archive_file is not None:
-            self.lifecycle.record_event(
+            events.append(
+                self.lifecycle.build_event(
+                    job,
+                    event_type="file_registered",
+                    stage="ir_converting",
+                    message="DocumentIR 图片资源包已保存。",
+                    payload={
+                        "file_id": image_archive_file.id,
+                        "file_type": image_archive_file.file_type,
+                        "image_asset_count": len(image_file_ids),
+                    },
+                    trace_id=trace_id,
+                )
+            )
+        events.append(
+            self.lifecycle.build_event(
                 job,
                 event_type="file_registered",
                 stage="ir_converting",
-                message="DocumentIR 图片资源包已保存。",
+                message="DocumentIR source 已保存，等待翻译批次完成。",
                 payload={
-                    "file_id": image_archive_file.id,
-                    "file_type": image_archive_file.file_type,
-                    "image_asset_count": len(image_file_ids),
+                    "file_id": source_ir_file.id,
+                    "file_type": source_ir_file.file_type,
+                    "object_key": source_ir_file.object_key,
+                    **source_ir_layout_metadata,
                 },
                 trace_id=trace_id,
             )
-        self.lifecycle.record_event(
-            job,
-            event_type="file_registered",
-            stage="ir_converting",
-            message="DocumentIR source 已保存，等待翻译批次完成。",
-            payload={
-                "file_id": source_ir_file.id,
-                "file_type": source_ir_file.file_type,
-                "object_key": source_ir_file.object_key,
-                **document_ir_layout_metadata(document_ir),
-            },
-            trace_id=trace_id,
         )
+        return tuple(events)
 
     def _register_image_assets_archive(
         self,

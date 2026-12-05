@@ -40,10 +40,16 @@ from app.domains.document_jobs.models import (
 from app.domains.document_jobs.delivery_state import (
     backfill_document_job_state_payload, document_job_index_columns, document_job_state_columns,
 )
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureTracker,
+    record_job_event_write_failure,
+)
 from app.domains.document_jobs.repository import (
+    PendingJobEvents,
     TranslationBatchTreeInvalidError,
     reduce_translation_batch_generation,
     reducer_blocks_result_promotion,
+    resolve_pending_job_events,
     translation_plan_record,
     validate_expected_root_plans_or_raise,
     validate_translation_batch_tree_or_raise,
@@ -62,6 +68,50 @@ class SqliteDocumentJobRepository:
 
     def __init__(self, backend: SqlitePersistenceBackend) -> None:
         self.backend = backend
+        self._event_failure_tracker: JobEventFailureTracker | None = None
+
+    def bind_event_failure_tracker(self, tracker: JobEventFailureTracker | None) -> None:
+        """绑定进程内事件写入失败跟踪器，供同事务 SAVEPOINT 降级上报。"""
+
+        self._event_failure_tracker = tracker
+
+    def _write_pending_events(
+        self,
+        connection: Any,
+        updated: DocumentJobRecord,
+        pending_events: PendingJobEvents,
+    ) -> None:
+        events = resolve_pending_job_events(pending_events, updated)
+        if not events:
+            return
+        current_event = events[0]
+        try:
+            connection.execute("SAVEPOINT sp_job_events")
+            for event in events:
+                current_event = event
+                connection.execute(
+                    """
+                    INSERT INTO job_events (job_id, payload, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (updated.id, self.backend.dump_payload(event), event.created_at.isoformat()),
+                )
+            connection.execute("RELEASE SAVEPOINT sp_job_events")
+        except Exception as exc:
+            try:
+                connection.execute("ROLLBACK TO SAVEPOINT sp_job_events")
+                connection.execute("RELEASE SAVEPOINT sp_job_events")
+            except Exception:
+                # 事务或连接本身已失效时抛出原错，由外层 connect() 整笔回滚。
+                raise exc from None
+            record_job_event_write_failure(
+                self._event_failure_tracker,
+                exc,
+                job_id=updated.id,
+                stage=current_event.stage,
+                event_type=current_event.event_type,
+                trace_id=current_event.trace_id,
+            )
 
     def create_document_job(self, record: DocumentJobRecord) -> DocumentJobRecord:
         payload = self.backend.dump_payload(record)
@@ -209,6 +259,7 @@ class SqliteDocumentJobRepository:
         expected_retry_count: int | None = None, expected_document_ir_file_id: str | None = None,
         require_no_prepared_result: bool = False, expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
+        pending_events: PendingJobEvents = (),
         **patch: Any,
     ) -> DocumentJobRecord | None:
         ensure_generation_ledger_not_patched(patch)
@@ -223,6 +274,7 @@ class SqliteDocumentJobRepository:
                 return None
             updated = patched_job(existing, patch, preview_contribution=preview_contribution)
             self._write_job(connection, updated)
+            self._write_pending_events(connection, updated, pending_events)
             return updated
 
     def prepare_document_job_result(
@@ -325,11 +377,18 @@ class SqliteDocumentJobRepository:
             )
             return updated != payload
 
-    def update_document_job(self, job_id: str, **patch: Any) -> DocumentJobRecord:
+    def update_document_job(
+        self,
+        job_id: str,
+        *,
+        pending_events: PendingJobEvents = (),
+        **patch: Any,
+    ) -> DocumentJobRecord:
         ensure_generation_ledger_not_patched(patch)
         with self._locked_job(job_id) as (connection, existing):
             updated = patched_job(existing, patch)
             self._write_job(connection, updated)
+            self._write_pending_events(connection, updated, pending_events)
             return updated
 
 

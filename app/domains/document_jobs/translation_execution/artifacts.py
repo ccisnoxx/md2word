@@ -293,11 +293,39 @@ class TranslationArtifactStore:
             )
         except (RuntimeError, ValueError) as exc:
             raise OSError(str(exc)) from exc
+        translated_layout_metadata = document_ir_layout_metadata(translated)
         updated = self.deps.job_repository.update_document_job_if_current(
             job.id,
             allowed_statuses={"running"},
             allowed_stages={"translation_validating"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: (
+                self.deps.lifecycle.build_event(
+                    updated_job,
+                    event_type="file_registered",
+                    stage="translation_validating",
+                    message="翻译后的 DocumentIR 已保存。",
+                    payload={
+                        "file_id": ir_file.id,
+                        "file_type": ir_file.file_type,
+                        "object_key": ir_file.object_key,
+                        **translated_layout_metadata,
+                    },
+                    trace_id=trace_id,
+                ),
+                self.deps.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_succeeded",
+                    stage="translation_validating",
+                    message="翻译结果完整性校验通过，DocumentIR 已保存。",
+                    payload={
+                        "document_ir_file_id": updated_job.document_ir_file_id,
+                        "batch_count": len(succeeded_batches),
+                    },
+                    trace_id=trace_id,
+                    duration_ms=int((time.perf_counter() - started_at) * 1000),
+                ),
+            ),
             status="running",
             stage="rendering",
             progress=max(job.progress, 60),
@@ -306,17 +334,4 @@ class TranslationArtifactStore:
         )
         if updated is None:
             return self.deps.job_repository.get_document_job(job.id) or job
-        self.deps.lifecycle.record_event(
-            updated,
-            event_type="file_registered",
-            stage="translation_validating",
-            message="翻译后的 DocumentIR 已保存。",
-            payload={
-                "file_id": ir_file.id,
-                "file_type": ir_file.file_type,
-                "object_key": ir_file.object_key,
-                **document_ir_layout_metadata(translated),
-            },
-            trace_id=trace_id,
-        )
         return updated

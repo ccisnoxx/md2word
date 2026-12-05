@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # app/domains/document_jobs/repository.py: 定义 document_jobs domain 依赖的持久化端口。
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from app.domains.document_jobs.review import ReviewEvidenceSnapshot, ReviewSubmission, ReviewRecord
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -28,6 +28,24 @@ class TranslationBatchTreeInvalidError(ValueError):
     """权威根计划与已持久化批次树不一致。"""
 
     code = "translation_batch_tree_invalid"
+
+
+PendingJobEvents = (
+    Sequence[DocumentJobEventRecord]
+    | Callable[[DocumentJobRecord], Sequence[DocumentJobEventRecord]]
+)
+
+
+def resolve_pending_job_events(
+    pending_events: PendingJobEvents,
+    updated: DocumentJobRecord,
+) -> tuple[DocumentJobEventRecord, ...]:
+    """在锁内按纯内存方式解析本次状态迁移随附的待写事件列表。"""
+
+    if not pending_events:
+        return ()
+    resolved = pending_events(updated) if callable(pending_events) else pending_events
+    return tuple(resolved) if resolved else ()
 
 
 def _plan_value(plan: Any, name: str, default: Any = None) -> Any:
@@ -226,7 +244,13 @@ class DocumentJobRepositoryProtocol(Protocol):
     def list_document_jobs(self) -> list[DocumentJobRecord]: ...
     def query_document_jobs(self, query: DocumentJobListQuery) -> DocumentJobListResult: ...
     def is_document_job_table_evidence_snapshot_current(self, expected: DocumentJobRecord) -> bool: ...
-    def update_document_job(self, job_id: str, **patch: Any) -> DocumentJobRecord: ...
+    def update_document_job(
+        self,
+        job_id: str,
+        *,
+        pending_events: PendingJobEvents = (),
+        **patch: Any,
+    ) -> DocumentJobRecord: ...
     def update_document_job_if_current(
         self,
         job_id: str,
@@ -238,6 +262,7 @@ class DocumentJobRepositoryProtocol(Protocol):
         require_no_prepared_result: bool = False,
         expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
+        pending_events: PendingJobEvents = (),
         **patch: Any,
     ) -> DocumentJobRecord | None: ...
 

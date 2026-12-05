@@ -338,58 +338,98 @@ class WordRenderExecution:
     def render_and_save_word(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
         attempt = job
         validating_legacy = False
+        selected_prepared: DocumentJobRecord | None = None
         try:
             current = self.job_repository.get_document_job(job.id) or job
             if current.retry_count != job.retry_count or current.status != "running":
                 return current
             if current.prepared_result is not None:
-                return self.results.finish_prepared_result(current, trace_id=trace_id)
-            # 明确历史指针优先保留；legacy 扫描必须唯一且可验证。
-            if job.stage != "quality_checking":
-                validating_legacy = True
-                existing_result = self.results.get_existing_result_file(job)
-                validating_legacy = False
-                if existing_result is not None:
-                    uploading = self.job_repository.update_document_job_if_current(
-                        job.id, allowed_statuses={"running"}, allowed_stages={"rendering", "uploading"},
-                        expected_retry_count=job.retry_count, expected_document_ir_file_id=job.document_ir_file_id,
-                        require_no_prepared_result=True, stage="uploading", updated_at=utc_now(),
-                    )
-                    if uploading is None:
-                        return self.results.finish_selected_or_current(job, trace_id=trace_id)
-                    if job.result_file_id is not None:
-                        return self.lifecycle.mark_succeeded(uploading, trace_id=trace_id)
-                    prepared = self.job_repository.prepare_document_job_result(
-                        job.id, expected_retry_count=job.retry_count,
-                        expected_document_ir_file_id=job.document_ir_file_id, candidate=existing_result,
-                    )
-                    if prepared is None:
-                        return self.results.finish_selected_or_current(job, trace_id=trace_id)
-                    return self.results.finish_prepared_result(prepared, trace_id=trace_id)
-            attempt = job
+                selected_prepared = current
+            else:
+                # 明确历史指针优先保留；legacy 扫描必须唯一且可验证。
+                if job.stage != "quality_checking":
+                    validating_legacy = True
+                    existing_result = self.results.get_existing_result_file(job)
+                    validating_legacy = False
+                    if existing_result is not None:
+                        uploading = self.job_repository.update_document_job_if_current(
+                            job.id, allowed_statuses={"running"}, allowed_stages={"rendering", "uploading"},
+                            expected_retry_count=job.retry_count, expected_document_ir_file_id=job.document_ir_file_id,
+                            require_no_prepared_result=True, stage="uploading", updated_at=utc_now(),
+                        )
+                        if uploading is None:
+                            return self.results.finish_selected_or_current(job, trace_id=trace_id)
+                        if job.result_file_id is not None:
+                            return self.lifecycle.mark_succeeded(uploading, trace_id=trace_id)
+                        prepared = self.job_repository.prepare_document_job_result(
+                            job.id, expected_retry_count=job.retry_count,
+                            expected_document_ir_file_id=job.document_ir_file_id, candidate=existing_result,
+                        )
+                        if prepared is None:
+                            return self.results.finish_selected_or_current(job, trace_id=trace_id)
+                        selected_prepared = prepared
+            if selected_prepared is not None:
+                pass
+            else:
+                return self._render_and_prepare_new_result(job, trace_id=trace_id)
+        except Exception as exc:
+            failed_stage, error_code, unexpected_log_stage = failure_policy.render_failure(
+                exc, attempt.stage, validating_legacy=validating_legacy,
+            )
+            if unexpected_log_stage is not None:
+                self.logger.exception("[trace_id=%s job_id=%s stage=%s status=unexpected_error]", trace_id, job.id, unexpected_log_stage)
+            failed = self.lifecycle.mark_failed(attempt, failed_stage=failed_stage, error_code=error_code,
+                                       error_message=failure_policy.worker_failure_message(exc), trace_id=trace_id,
+                                       failure_evidence=failure_policy.worker_failure_evidence(exc))
+            if failed.status == "running" and failed.retry_count == attempt.retry_count and failed.prepared_result is not None:
+                return self.results.finish_prepared_result(failed, trace_id=trace_id)
+            return failed
+        # 已选定 prepared_result 的最终收尾在渲染 try/except 外执行，避免最终 DB 抖动触发二次完整验件。
+        return self.results.finish_prepared_result(selected_prepared, trace_id=trace_id)
+
+    def _render_and_prepare_new_result(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
+        attempt = job
+        selected_prepared: DocumentJobRecord | None = None
+        try:
             recovery_from = job.stage if job.stage in {"quality_checking", "uploading"} else None
             rendering = job
             if recovery_from is not None:
                 rendering = self.job_repository.update_document_job_if_current(
                     job.id, allowed_statuses={"running"}, allowed_stages={recovery_from},
                     expected_retry_count=job.retry_count, expected_document_ir_file_id=job.document_ir_file_id,
-                    require_no_prepared_result=True, stage="rendering", updated_at=utc_now(),
+                    require_no_prepared_result=True,
+                    pending_events=lambda updated_job: (
+                        self.lifecycle.build_event(
+                            updated_job,
+                            event_type="stage_started",
+                            stage="rendering",
+                            message="内存中的 Word 内容已丢失，重新渲染并校验。",
+                            payload={
+                                "document_ir_file_id": updated_job.document_ir_file_id,
+                                "template_version_id": updated_job.template_version_id,
+                                "recovery_from": recovery_from,
+                            },
+                            trace_id=trace_id,
+                        ),
+                    ),
+                    stage="rendering", updated_at=utc_now(),
                 )
                 if rendering is None:
                     return self.results.finish_selected_or_current(job, trace_id=trace_id)
-            attempt = rendering
-            self.lifecycle.record_event(
-                rendering,
-                event_type="stage_started",
-                stage="rendering",
-                message="内存中的 Word 内容已丢失，重新渲染并校验。" if recovery_from else "Word 渲染已开始。",
-                payload={
-                    "document_ir_file_id": rendering.document_ir_file_id,
-                    "template_version_id": rendering.template_version_id,
-                    **({"recovery_from": recovery_from} if recovery_from else {}),
-                },
-                trace_id=trace_id,
-            )
+                attempt = rendering
+            else:
+                attempt = rendering
+                self.lifecycle.record_event(
+                    rendering,
+                    event_type="stage_started",
+                    stage="rendering",
+                    message="Word 渲染已开始。",
+                    payload={
+                        "document_ir_file_id": rendering.document_ir_file_id,
+                        "template_version_id": rendering.template_version_id,
+                    },
+                    trace_id=trace_id,
+                )
             render_started_at = time.perf_counter()
 
             ir_file = self.results.get_document_ir_file(rendering)
@@ -518,12 +558,36 @@ class WordRenderExecution:
                 raise JobResourceSnapshotError("渲染未使用本次认证的任务资源。", category="conflict")
             layout_plan = build_layout_plan(document_ir, layout_strategy=layout_strategy)
             word_content = render_result.content
+            render_duration_ms = int((time.perf_counter() - render_started_at) * 1000)
             checking = self.job_repository.update_document_job_if_current(
                 rendering.id,
                 allowed_statuses={"running"},
                 allowed_stages={"rendering"},
                 expected_retry_count=rendering.retry_count,
                 expected_document_ir_file_id=rendering.document_ir_file_id, require_no_prepared_result=True,
+                pending_events=lambda updated_job: (
+                    self.lifecycle.build_event(
+                        updated_job,
+                        event_type="stage_succeeded",
+                        stage="rendering",
+                        message="Word 渲染已完成。",
+                        payload={
+                            "document_ir_file_id": ir_file.id,
+                            "template_version_id": template_selection.template_version_id,
+                            "block_count": len(document_ir.blocks),
+                        },
+                        trace_id=trace_id,
+                        duration_ms=render_duration_ms,
+                    ),
+                    self.lifecycle.build_event(
+                        updated_job,
+                        event_type="stage_started",
+                        stage="quality_checking",
+                        message="Word 文档质量检查已开始。",
+                        payload={"document_ir_file_id": ir_file.id},
+                        trace_id=trace_id,
+                    ),
+                ),
                 status="running",
                 stage="quality_checking",
                 progress=max(rendering.progress, 80),
@@ -533,23 +597,6 @@ class WordRenderExecution:
             if checking is None:
                 return self.results.finish_selected_or_current(rendering, trace_id=trace_id)
             attempt = checking
-            self.lifecycle.record_event(
-                checking,
-                event_type="stage_succeeded",
-                stage="rendering",
-                message="Word 渲染已完成。",
-                payload={
-                    "document_ir_file_id": ir_file.id,
-                    "template_version_id": template_selection.template_version_id,
-                    "block_count": len(document_ir.blocks),
-                },
-                trace_id=trace_id,
-                duration_ms=int((time.perf_counter() - render_started_at) * 1000),
-            )
-            self.lifecycle.record_event(
-                checking, event_type="stage_started", stage="quality_checking",
-                message="Word 文档质量检查已开始。", payload={"document_ir_file_id": ir_file.id}, trace_id=trace_id,
-            )
             quality_started_at = time.perf_counter()
             try:
                 renderer_metadata = build_renderer_evidence(
@@ -571,29 +618,36 @@ class WordRenderExecution:
                 if failed.status == "running" and failed.retry_count == checking.retry_count and failed.prepared_result is not None:
                     return self.results.finish_prepared_result(failed, trace_id=trace_id)
                 return failed
+            quality_duration_ms = int((time.perf_counter() - quality_started_at) * 1000)
             uploading = self.job_repository.update_document_job_if_current(
                 checking.id, allowed_statuses={"running"}, allowed_stages={"quality_checking"},
                 expected_retry_count=checking.retry_count, expected_document_ir_file_id=checking.document_ir_file_id,
-                require_no_prepared_result=True, stage="uploading",
+                require_no_prepared_result=True,
+                pending_events=lambda updated_job: (
+                    self.lifecycle.build_event(
+                        updated_job,
+                        event_type="stage_succeeded",
+                        stage="quality_checking",
+                        message="Word 文档质量检查已通过。",
+                        payload={"document_ir_file_id": ir_file.id, **build_renderer_event_summary(renderer_metadata)},
+                        trace_id=trace_id,
+                        duration_ms=quality_duration_ms,
+                    ),
+                    self.lifecycle.build_event(
+                        updated_job,
+                        event_type="stage_started",
+                        stage="uploading",
+                        message="生成 Word 上传登记已开始。",
+                        payload={"template_version_id": template_selection.template_version_id},
+                        trace_id=trace_id,
+                    ),
+                ),
+                stage="uploading",
                 progress=max(checking.progress, 85), updated_at=utc_now(),
             )
             if uploading is None:
                 return self.results.finish_selected_or_current(checking, trace_id=trace_id)
             attempt = uploading
-            self.lifecycle.record_event(
-                uploading, event_type="stage_succeeded", stage="quality_checking",
-                message="Word 文档质量检查已通过。",
-                payload={"document_ir_file_id": ir_file.id, **build_renderer_event_summary(renderer_metadata)},
-                trace_id=trace_id, duration_ms=int((time.perf_counter() - quality_started_at) * 1000),
-            )
-            self.lifecycle.record_event(
-                uploading,
-                event_type="stage_started",
-                stage="uploading",
-                message="生成 Word 上传登记已开始。",
-                payload={"template_version_id": template_selection.template_version_id},
-                trace_id=trace_id,
-            )
             renderer_metadata, preparation = save_report(uploading, ir_file, ir_bytes, renderer_metadata, self.file_service)
             publication_provenance = capture_render_publication_provenance(
                 uploading, ir_file, render_result,
@@ -633,10 +687,10 @@ class WordRenderExecution:
             )
             if prepared is None:
                 return self.results.finish_selected_or_current(uploading, trace_id=trace_id)
-            return self.results.finish_prepared_result(prepared, trace_id=trace_id)
+            selected_prepared = prepared
         except Exception as exc:
             failed_stage, error_code, unexpected_log_stage = failure_policy.render_failure(
-                exc, attempt.stage, validating_legacy=validating_legacy,
+                exc, attempt.stage, validating_legacy=False,
             )
             if unexpected_log_stage is not None:
                 self.logger.exception("[trace_id=%s job_id=%s stage=%s status=unexpected_error]", trace_id, job.id, unexpected_log_stage)
@@ -646,6 +700,7 @@ class WordRenderExecution:
             if failed.status == "running" and failed.retry_count == attempt.retry_count and failed.prepared_result is not None:
                 return self.results.finish_prepared_result(failed, trace_id=trace_id)
             return failed
+        return self.results.finish_prepared_result(selected_prepared, trace_id=trace_id)
 
     def _degrade_render_failure_object(
         self, job: DocumentJobRecord, ir_file: DocumentFileRecord, document_ir: DocumentIR, error: Exception,
@@ -756,30 +811,39 @@ class WordRenderExecution:
             metadata={**ir_file.metadata, **document_ir_layout_metadata(candidate),
                       "degraded_from_document_ir_file_id": ir_file.id},
         )
-        switched = self.job_repository.update_document_job_if_current(
-            job.id, allowed_statuses={"running"}, allowed_stages={"rendering"},
-            expected_retry_count=job.retry_count, expected_document_ir_file_id=ir_file.id,
-            require_no_prepared_result=True, document_ir_file_id=new_ir_file.id,
-            updated_at=utc_now(),
-        )
-        if switched is None:
-            return job
         if preflight_batch:
             message = f"渲染预检发现 {len(all_block_ids)} 个可恢复异常对象，已批量切换为可见缺失提示并开始正式渲染。"
         else:
             object_label = "跨页表格" if len(table_block_ids) > 1 else ("表格" if table_block_ids else "图片")
             message = f"{object_label}块渲染失败，已切换为对象级缺失提示并重新渲染。"
-        self.lifecycle.record_event(
-            switched, event_type="file_registered", stage="rendering",
-            message=message,
-            payload={"file_id": new_ir_file.id, "file_type": "document_ir", "document_ir_file_id": new_ir_file.id,
-                     "degraded_from_document_ir_file_id": ir_file.id,
-                     "missing_notice_block_id": all_block_ids[0],
-                     "missing_notice_block_ids": all_block_ids,
-                     "preflight_degraded_count": len(all_block_ids) if preflight_batch else 0,
-                     "failure_context": failure_context},
-            trace_id=trace_id,
+        switched = self.job_repository.update_document_job_if_current(
+            job.id, allowed_statuses={"running"}, allowed_stages={"rendering"},
+            expected_retry_count=job.retry_count, expected_document_ir_file_id=ir_file.id,
+            require_no_prepared_result=True,
+            pending_events=lambda updated_job: (
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="file_registered",
+                    stage="rendering",
+                    message=message,
+                    payload={
+                        "file_id": new_ir_file.id,
+                        "file_type": "document_ir",
+                        "document_ir_file_id": new_ir_file.id,
+                        "degraded_from_document_ir_file_id": ir_file.id,
+                        "missing_notice_block_id": all_block_ids[0],
+                        "missing_notice_block_ids": all_block_ids,
+                        "preflight_degraded_count": len(all_block_ids) if preflight_batch else 0,
+                        "failure_context": failure_context,
+                    },
+                    trace_id=trace_id,
+                ),
+            ),
+            document_ir_file_id=new_ir_file.id,
+            updated_at=utc_now(),
         )
+        if switched is None:
+            return job
         return switched, new_ir_file, ir_content, candidate
 
     def _degrade_render_failure_page(
@@ -845,19 +909,30 @@ class WordRenderExecution:
         switched = self.job_repository.update_document_job_if_current(
             job.id, allowed_statuses={"running"}, allowed_stages={"rendering"},
             expected_retry_count=job.retry_count, expected_document_ir_file_id=ir_file.id,
-            require_no_prepared_result=True, document_ir_file_id=new_ir_file.id,
+            require_no_prepared_result=True,
+            pending_events=lambda updated_job: (
+                self.lifecycle.build_event(
+                    updated_job,
+                    event_type="file_registered",
+                    stage="rendering",
+                    message=f"第 {', '.join(str(page + 1) for page in sorted(degraded))} 页渲染失败，已按原 PDF 页面图像降级并重新渲染。",
+                    payload={
+                        "file_id": new_ir_file.id,
+                        "file_type": "document_ir",
+                        "document_ir_file_id": new_ir_file.id,
+                        "degraded_from_document_ir_file_id": ir_file.id,
+                        "degraded_page_indexes": sorted(degraded),
+                        "image_asset_file_ids": raster_file_ids,
+                        "failure_context": context,
+                    },
+                    trace_id=trace_id,
+                ),
+            ),
+            document_ir_file_id=new_ir_file.id,
             image_asset_file_ids=[*job.image_asset_file_ids, *raster_file_ids], updated_at=utc_now(),
         )
         if switched is None:
             return job
-        self.lifecycle.record_event(
-            switched, event_type="file_registered", stage="rendering",
-            message=f"第 {', '.join(str(page + 1) for page in sorted(degraded))} 页渲染失败，已按原 PDF 页面图像降级并重新渲染。",
-            payload={"file_id": new_ir_file.id, "file_type": "document_ir", "document_ir_file_id": new_ir_file.id,
-                     "degraded_from_document_ir_file_id": ir_file.id, "degraded_page_indexes": sorted(degraded),
-                     "image_asset_file_ids": raster_file_ids, "failure_context": context},
-            trace_id=trace_id,
-        )
         return switched, new_ir_file, ir_content, candidate
 
     def _result_filename(self, job: DocumentJobRecord) -> str:

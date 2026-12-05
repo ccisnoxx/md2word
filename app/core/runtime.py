@@ -84,6 +84,7 @@ class AppRuntime:
     secret_resolver: Any | None = None
     login_rate_limiter: Any | None = None
     translation_batch_task_queue: Any | None = None
+    job_event_failure_tracker: Any | None = None
 
     def close(self) -> None:
         """统一释放运行时持有的持久化连接池与外部任务队列连接池；单资源异常记脱敏告警且继续释放其余资源。"""

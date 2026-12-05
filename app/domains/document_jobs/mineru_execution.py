@@ -131,6 +131,16 @@ class MinerUExecution:
                     allowed_statuses={"running"},
                     allowed_stages={"parsing"},
                     expected_retry_count=job.retry_count,
+                    pending_events=lambda saved_job: (
+                        self.lifecycle.build_event(
+                            saved_job,
+                            event_type="stage_succeeded",
+                            stage="parsing",
+                            message="MinerU 任务已提交。",
+                            payload={"mineru_batch_id": batch_id, "mineru_data_id": data_id},
+                            trace_id=trace_id,
+                        ),
+                    ),
                     mineru_batch_id=batch_id,
                     mineru_data_id=data_id,
                     mineru_callback_seed=callback_seed,
@@ -141,14 +151,6 @@ class MinerUExecution:
                 if updated_job is None:
                     return self.job_repository.get_document_job(job.id) or job
                 job = updated_job
-                self.lifecycle.record_event(
-                    job,
-                    event_type="stage_succeeded",
-                    stage="parsing",
-                    message="MinerU 任务已提交。",
-                    payload={"mineru_batch_id": batch_id, "mineru_data_id": data_id},
-                    trace_id=trace_id,
-                )
 
             payload = client.query_batch_extract_results(batch_id)
             current, can_continue = self._refresh_mineru_parse_attempt(job, trace_id=trace_id)
@@ -788,6 +790,24 @@ class MinerUExecution:
             allowed_statuses={"running"},
             allowed_stages={"parsing"},
             expected_retry_count=expected_retry_count,
+            pending_events=lambda parsed_job: (
+                self.lifecycle.build_event(
+                    parsed_job,
+                    event_type="file_registered",
+                    stage="parsing",
+                    message="MinerU 原始结果已保存。",
+                    payload={"file_id": raw_file.id, "file_type": raw_file.file_type, "object_key": raw_file.object_key},
+                    trace_id=trace_id,
+                ),
+                self.lifecycle.build_event(
+                    parsed_job,
+                    event_type="stage_succeeded",
+                    stage="parsing",
+                    message="解析阶段已完成。",
+                    payload={"mineru_raw_result_file_id": raw_file.id},
+                    trace_id=trace_id,
+                ),
+            ),
             status="running",
             stage="parsed",
             progress=max(latest.progress, 30),
@@ -796,31 +816,12 @@ class MinerUExecution:
         )
         if parsed is None:
             return self.job_repository.get_document_job(latest.id) or latest
-        try:
-            self.lifecycle.record_event(
-                parsed,
-                event_type="file_registered",
-                stage="parsing",
-                message="MinerU 原始结果已保存。",
-                payload={"file_id": raw_file.id, "file_type": raw_file.file_type, "object_key": raw_file.object_key},
-                trace_id=trace_id,
-            )
-            self.lifecycle.record_event(
-                parsed,
-                event_type="stage_succeeded",
-                stage="parsing",
-                message="解析阶段已完成。",
-                payload={"mineru_raw_result_file_id": raw_file.id},
-                trace_id=trace_id,
-            )
-            self.logger.info(
-                "[trace_id=%s job_id=%s stage=parsing status=parsed] mineru_raw_result_file_id=%s",
-                trace_id,
-                latest.id,
-                raw_file.id,
-            )
-        except Exception as exc:
-            return self.lifecycle.fail_stage_attempt(parsed, exc, trace_id=trace_id)
+        self.logger.info(
+            "[trace_id=%s job_id=%s stage=parsing status=parsed] mineru_raw_result_file_id=%s",
+            trace_id,
+            latest.id,
+            raw_file.id,
+        )
         return parsed
 
     def _mineru_language_for_job(self, job: DocumentJobRecord) -> str:

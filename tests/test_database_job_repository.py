@@ -176,6 +176,7 @@ class _FakeMysqlDatabase:
         self.table_columns: dict[str, set[str]] = {}
         self.table_indexes: dict[str, set[str]] = {}
         self.executed_sql: list[str] = []
+        self.savepoints: dict[str, int] = {}
         self.commit_count = 0
         self.rollback_count = 0
         self.close_count = 0
@@ -222,6 +223,24 @@ class _FakeMysqlCursor:
             return
         if normalized.startswith("select release_lock("):
             self._rows = [{"lock_released": 1}]
+            return
+        if normalized.startswith("savepoint "):
+            name = normalized.split(" ", 1)[1].strip()
+            self.database.savepoints[name] = len(self.database.job_events)
+            self._rows = []
+            return
+        if normalized.startswith("rollback to savepoint "):
+            name = normalized.split("rollback to savepoint ", 1)[1].strip()
+            saved_len = self.database.savepoints.get(name)
+            if saved_len is None:
+                raise RuntimeError(f"SAVEPOINT {name} does not exist")
+            del self.database.job_events[saved_len:]
+            self._rows = []
+            return
+        if normalized.startswith("release savepoint "):
+            name = normalized.split("release savepoint ", 1)[1].strip()
+            self.database.savepoints.pop(name, None)
+            self._rows = []
             return
         if normalized.startswith("insert into schema_migrations"):
             version, applied_at = params

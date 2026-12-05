@@ -97,3 +97,11 @@ Health and metrics are part of observability but not log streams:
 - `/api/v1/health/metrics` returns JSON operational counts and is not Prometheus format.
 
 Follow `docs/dev/runtime-observability-and-health.md` when adding readiness or metrics fields. Keep them non-sensitive and stable enough for scripts such as `scripts/ops/run_p2_online_gate.py`.
+
+## DocumentJob 事件写入失败脱敏观测与告警（第二批 A）
+
+- 零重依赖 `app/domains/document_jobs/event_telemetry.py` 统一负责事件写入失败的脱敏日志与进程内计数：
+  - `record_job_event_write_failure()` 仅记录 `trace_id`、`job_id`、`stage`、`event_type` 与异常类名 `type(exc).__name__` 到 `system` logger，严禁写入 `str(exc)`、数据库连接串、凭据或事件 payload 正文；
+  - `JobEventFailureTracker` 线程安全记录进程内 `failure_count`、`last_failed_at` 与 `last_error_code`，经 `build_document_pipeline()` 共享注入三套 `DocumentJobRepository`（通过 `bind_event_failure_tracker`）、执行/预览/恢复/用例层及 `HealthService`。
+- `HealthService` 将 `"document_job_event_write_failures"` 加入 `READINESS_NON_BLOCKING_CHECKS`，在 `/api/v1/health/ready` 的 `dependency_checks` 单快照透出 `document_job_event_write_failures`、`document_job_event_write_last_error_code`、`document_job_event_write_last_failed_at`；当计数 `> 0` 时追加 `readiness_warnings` 项与 `/api/v1/health/ops-alerts` `warning` 告警 `document_job_event_write_failures_present`（前端 `frontend/src/utils/displayText.ts` 同步映射中文文案），不阻断 `/health/live` 或 `/health/ready`。
+- **多进程边界**：在生产分离部署（`DOCUMENT_JOBS_WORKER_BACKEND=celery`）下，API 健康接口仅反映当前 API 进程内事件写入失败；独立 Celery Worker 子进程侧事件写入失败依赖脱敏 `system` 结构化日志采集告警。

@@ -27,6 +27,10 @@ from app.core.config import Settings
 from app.infrastructure.pdf_crop import poppler_tools_available
 from app.infrastructure.pdf_sandbox_client import build_pdf_sandbox_client
 from app.domains.audit.repository import AuditEventRepositoryProtocol
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureSnapshot,
+    JobEventFailureTracker,
+)
 from app.domains.document_jobs.recovery import (
     StartupRecoverySnapshot,
     StartupRecoveryStateTracker,
@@ -68,6 +72,7 @@ READINESS_NON_BLOCKING_CHECKS = (
     "document_jobs_automatic_execution_enabled",
     "document_job_callback_replayable_messages",
     "document_job_callback_failed_messages",
+    "document_job_event_write_failures",
 )
 
 
@@ -89,6 +94,7 @@ class HealthService:
         ai_provider_config_service: Any | None = None,
         mineru_config_service: Any,
         startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
+        job_event_failure_tracker: JobEventFailureTracker | None = None,
     ) -> None:
         self.settings = settings
         self.effective_repository_backend = effective_repository_backend
@@ -102,6 +108,7 @@ class HealthService:
         self.ai_provider_config_service = ai_provider_config_service
         self.mineru_config_service = mineru_config_service
         self.startup_recovery_tracker = startup_recovery_tracker
+        self.job_event_failure_tracker = job_event_failure_tracker
         self._pdf_sandbox_client = build_pdf_sandbox_client(settings)
         self._pdf_sandbox_health_lock = Lock()
         self._pdf_sandbox_health_cache: tuple[float, tuple[bool, str | None]] | None = None
@@ -170,6 +177,11 @@ class HealthService:
         document_job_observation = self._build_document_job_observation()
         document_job_callback_observation = self._build_document_job_callback_observation()
         startup_recovery = self._startup_recovery_snapshot()
+        event_failure_snapshot = (
+            self.job_event_failure_tracker.snapshot()
+            if self.job_event_failure_tracker is not None
+            else JobEventFailureSnapshot()
+        )
         if self.settings.startup_recovery_gate_ready:
             if startup_recovery.status == "failed":
                 p0_document_jobs["blockers"].append("startup_recovery_failed")
@@ -231,6 +243,13 @@ class HealthService:
             "document_job_callback_ignored_messages": document_job_callback_observation["status_counts"].get("ignored", 0),
             "document_job_callback_replayable_messages": document_job_callback_observation["replayable_count"],
             "document_job_callback_oldest_replayable_age_seconds": document_job_callback_observation["oldest_replayable_age_seconds"],
+            "document_job_event_write_failures": event_failure_snapshot.failure_count,
+            "document_job_event_write_last_error_code": event_failure_snapshot.last_error_code,
+            "document_job_event_write_last_failed_at": (
+                event_failure_snapshot.last_failed_at.isoformat()
+                if event_failure_snapshot.last_failed_at is not None
+                else None
+            ),
             "openai_api_key_configured": bool(ai_provider_config.api_key),
             "openai_base_url_configured": bool(ai_provider_config.base_url),
             "openai_model": ai_provider_config.model,
@@ -296,6 +315,8 @@ class HealthService:
             warnings.append("startup_recovery_failed")
         if self.settings.production_like and not self.settings.production_strict_config_guard:
             warnings.append("production_strict_config_guard_disabled")
+        if event_failure_snapshot.failure_count > 0:
+            warnings.append("document_job_event_write_failures_present")
 
         blockers = list(dict.fromkeys(blockers))
         warnings = list(dict.fromkeys(warnings))
@@ -663,6 +684,25 @@ class HealthService:
                     count=1,
                     suggested_route="/system-status",
                     suggested_action="核对生产拓扑、MySQL 迁移门禁与密钥配置后恢复 PRODUCTION_STRICT_CONFIG_GUARD=true 并重启服务。",
+                )
+            )
+        event_write_failures = int(checks.get("document_job_event_write_failures") or 0)
+        if event_write_failures > 0:
+            last_error_code = str(checks.get("document_job_event_write_last_error_code") or "unknown")
+            alerts.append(
+                HealthOpsAlertItem(
+                    code="document_job_event_write_failures_present",
+                    severity="warning",
+                    source="readiness",
+                    title="文档任务事件写入存在降级失败",
+                    description=(
+                        f"当前 API 进程累计发生 {event_write_failures} 次文档任务事件写入失败"
+                        f"（error_code={last_error_code}），已隔离保护任务主状态；"
+                        "生产 Celery Worker 侧事件失败请同步核查脱敏 system 结构化日志。"
+                    ),
+                    count=event_write_failures,
+                    suggested_route="/system-status",
+                    suggested_action="核查数据库连接、job_events 表健康状态与脱敏 system 日志，确认事件写入恢复正常。",
                 )
             )
         if warnings:

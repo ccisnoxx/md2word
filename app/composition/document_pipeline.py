@@ -33,6 +33,7 @@ from app.infrastructure.pdf_sandbox_client import (
     RemotePdfTableCropProvider,
     build_pdf_sandbox_client,
 )
+from app.domains.document_jobs.event_telemetry import JobEventFailureTracker
 from app.infrastructure.persistence import PersistenceAdapters
 from app.services.document_ir import MinerUToDocumentIRService
 from app.services.document_ir.page_degradation import PageDegradationPolicy
@@ -59,6 +60,7 @@ class DocumentPipeline:
     document_job_recovery_service: DocumentJobRecoveryService
     document_job_use_cases: DocumentJobUseCases
     document_job_incident_service: DocumentJobIncidentService
+    job_event_failure_tracker: JobEventFailureTracker
 
 
 def _build_document_job_task_queue(
@@ -98,6 +100,10 @@ def build_document_pipeline(
 
     file_upload_service = platform.file_upload_service
     audit_service = platform.audit_service
+    job_event_failure_tracker = JobEventFailureTracker()
+    bind_tracker = getattr(adapters.document_job_repository, "bind_event_failure_tracker", None)
+    if callable(bind_tracker):
+        bind_tracker(job_event_failure_tracker)
     pdf_sandbox_client = file_upload_service.pdf_sandbox_client or build_pdf_sandbox_client(settings)
     if pdf_sandbox_client is not None:
         pdf_crop_provider = RemotePdfTableCropProvider(pdf_sandbox_client)
@@ -172,6 +178,7 @@ def build_document_pipeline(
         settings, adapters.document_job_repository, adapters.document_job_event_repository,
         adapters.document_file_repository, file_upload_service, audit_service=audit_service,
         provider=preview_provider, observer=preview_provider,
+        event_failure_tracker=job_event_failure_tracker,
     )
     document_job_execution_service = DocumentJobExecutionService(
         settings,
@@ -190,6 +197,7 @@ def build_document_pipeline(
         translation_audit_service,
         job_resource_snapshot_service,
         word_preview_service=word_preview_service,
+        event_failure_tracker=job_event_failure_tracker,
     )
     document_job_task_queue = _build_document_job_task_queue(settings, document_job_execution_service)
     # 批次队列依赖已构造的执行服务，执行服务又持有翻译协作者，因此在两者都就绪后回填。
@@ -202,6 +210,7 @@ def build_document_pipeline(
         adapters.document_job_callback_message_store,
         document_job_task_queue,
         coordination_lock_repository=adapters.file_retention_cleanup_lock_repository,
+        event_failure_tracker=job_event_failure_tracker,
     )
     document_job_use_cases = build_document_job_use_cases(
         settings,
@@ -218,6 +227,7 @@ def build_document_pipeline(
         audit_service=audit_service,
         translation_generation_summarizer=document_job_execution_service.translation_batches,
         translation_batch_task_queue=translation_batch_task_queue,
+        event_failure_tracker=job_event_failure_tracker,
     )
     return DocumentPipeline(
         document_ir_service=document_ir_service,
@@ -243,4 +253,5 @@ def build_document_pipeline(
             queries=document_job_use_cases.queries,
             submission=document_job_use_cases.submission,
         ),
+        job_event_failure_tracker=job_event_failure_tracker,
     )

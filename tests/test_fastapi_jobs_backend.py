@@ -488,6 +488,12 @@ def build_test_runtime(
         audit_service,
         document_job_repository=document_job_repository,
     )
+    from app.domains.document_jobs.event_telemetry import JobEventFailureTracker
+
+    job_event_failure_tracker = JobEventFailureTracker()
+    bind_tracker = getattr(document_job_repository, "bind_event_failure_tracker", None)
+    if callable(bind_tracker):
+        bind_tracker(job_event_failure_tracker)
     document_word_renderer = DocumentIRWordRenderer()
     document_job_mineru_client = FakeMinerUClient()
     document_job_mineru_client.result_zip_bytes = make_mineru_zip_bytes()
@@ -508,6 +514,7 @@ def build_test_runtime(
         translation_audit_service,
         job_resource_snapshot_service,
         mineru_client_factory=lambda: document_job_mineru_client,
+        event_failure_tracker=job_event_failure_tracker,
     )
     document_job_execution_service.fake_mineru_client = document_job_mineru_client
     document_job_task_queue = (
@@ -527,6 +534,7 @@ def build_test_runtime(
         document_job_event_repository,
         document_job_callback_message_store,
         document_job_task_queue,
+        event_failure_tracker=job_event_failure_tracker,
     )
     document_job_use_cases = build_document_job_use_cases(
         settings,
@@ -541,6 +549,7 @@ def build_test_runtime(
         file_upload_service=file_upload_service,
         translation_generation_summarizer=document_job_execution_service.translation_batches,
         translation_batch_task_queue=document_translation_batch_task_queue,
+        event_failure_tracker=job_event_failure_tracker,
     )
     document_job_incident_service = DocumentJobIncidentService(
         file_repository=document_file_repository,
@@ -562,6 +571,7 @@ def build_test_runtime(
         ai_provider_config_service=ai_provider_config_service,
         mineru_config_service=mineru_config_service,
         startup_recovery_tracker=document_job_recovery_service.startup_recovery_tracker,
+        job_event_failure_tracker=job_event_failure_tracker,
     )
     term_rule_repository = FileTermRuleRepository(settings.term_rules_store_file)
     term_rule_service = TermRuleService(
@@ -684,6 +694,7 @@ def build_test_runtime(
         job_resource_snapshot_service=job_resource_snapshot_service,
         alert_delivery_provider=alert_delivery_provider,
         secret_resolver=secret_resolver,
+        job_event_failure_tracker=job_event_failure_tracker,
     )
 
 

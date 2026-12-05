@@ -42,6 +42,10 @@ from app.services.preview.models import (
 )
 from app.services.preview.page_mapping import build_page_mapping, unavailable_mapping
 from app.services.preview.page_quality import policy_sha256, build_page_quality_run
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureTracker,
+    record_job_event_write_failure,
+)
 from app.services.preview.provider import WordPreviewProvider
 from app.services.preview.sandbox_adapter import SandboxWordPreviewProvider
 
@@ -50,7 +54,8 @@ class DocumentJobPreviewService:
     """仓储负责原子身份与预算，文件服务负责追加对象；本服务只编排锁外 I/O。"""
 
     def __init__(self, settings, job_repository, event_repository, file_repository, file_service,
-                 provider: WordPreviewProvider | None = None, audit_service=None, observer=None):
+                 provider: WordPreviewProvider | None = None, audit_service=None, observer=None,
+                 *, event_failure_tracker: JobEventFailureTracker | None = None):
         self.settings, self.job_repository, self.event_repository = settings, job_repository, event_repository
         self.file_repository, self.file_service = file_repository, file_service
         self.provider = provider or SandboxWordPreviewProvider(
@@ -59,6 +64,7 @@ class DocumentJobPreviewService:
             profile_sha256=settings.word_preview_profile_sha256)
         self.observer = observer
         self.audit_service = audit_service
+        self.event_failure_tracker = event_failure_tracker or JobEventFailureTracker()
         self.logger = logging.getLogger("business")
 
     def ensure_initial(self, job: DocumentJobRecord, *, trace_id: str | None = None) -> tuple[DocumentJobRecord, bool]:
@@ -330,6 +336,15 @@ class DocumentJobPreviewService:
                      **page_event})
         try:
             self.event_repository.append_document_job_event(job.id, event)
-        except Exception:
-            # 状态提交后事件失败不能触发重渲染；保留现有无 outbox 的诊断边界。
-            self.logger.error("[job_id=%s stage=%s] 预览事件追加失败，已提交状态保持有效。", job.id, job.stage)
+        except Exception as exc:
+            # 状态提交后事件失败不能触发重渲染；统一隔离为脱敏日志与失败计数。
+            record_job_event_write_failure(
+                self.event_failure_tracker,
+                exc,
+                job_id=job.id,
+                stage=job.stage,
+                event_type=event_type,
+                trace_id=trace_id,
+            )
+            return False
+        return True

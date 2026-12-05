@@ -16,6 +16,10 @@ from fastapi import status
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.execution import DocumentJobTaskQueueProtocol
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureTracker,
+    record_job_event_write_failure,
+)
 from app.domains.document_jobs.models import (
     DocumentJobEventLevel,
     DocumentJobEventRecord,
@@ -277,6 +281,7 @@ class DocumentJobRecoveryService:
         *,
         startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
         coordination_lock_repository: FileRetentionCleanupLockRepositoryProtocol | None = None,
+        event_failure_tracker: JobEventFailureTracker | None = None,
     ) -> None:
         self.settings = settings
         self.job_repository = job_repository
@@ -287,6 +292,7 @@ class DocumentJobRecoveryService:
             mode=settings.startup_recovery_mode
         )
         self.coordination_lock_repository = coordination_lock_repository
+        self.event_failure_tracker = event_failure_tracker or JobEventFailureTracker()
         self.logger = logging.getLogger("business")
 
     def build_callback_observation(self, job_id: str | None = None) -> DocumentJobCallbackObservation:
@@ -382,7 +388,7 @@ class DocumentJobRecoveryService:
                 )
                 if ignored is None:
                     continue
-                self._record_event(
+                event_written = self._record_event(
                     job,
                     event_type="recovery_callback_ignored",
                     level="warning",
@@ -396,12 +402,13 @@ class DocumentJobRecoveryService:
                     trace_id=trace_id,
                 )
                 ignored_count += 1
-                recovery_events_written += 1
+                if event_written:
+                    recovery_events_written += 1
         else:
             if self.task_queue is None:
                 raise ApplicationError("service_unavailable", "document_jobs worker 未启用。")
             queued_task_id = self.task_queue.enqueue(job.id, trace_id=trace_id, run_inline=run_inline)
-            self._record_event(
+            if self._record_event(
                 job,
                 event_type="recovery_replay_queued",
                 level="warning" if preview.stale_job_detected else "info",
@@ -415,8 +422,8 @@ class DocumentJobRecoveryService:
                     "callback_status_counts": preview.callback_observation.status_counts,
                 },
                 trace_id=trace_id,
-            )
-            recovery_events_written += 1
+            ):
+                recovery_events_written += 1
         return DocumentJobReplayExecutionResult(
             preview=preview,
             executed=True,
@@ -748,7 +755,7 @@ class DocumentJobRecoveryService:
         message: str,
         payload: dict[str, Any],
         trace_id: str | None,
-    ) -> None:
+    ) -> bool:
         event = DocumentJobEventRecord(
             id=f"evt_{uuid4().hex[:12]}",
             tenant_id=job.tenant_id,
@@ -762,7 +769,19 @@ class DocumentJobRecoveryService:
             payload=payload,
             trace_id=trace_id,
         )
-        self.event_repository.append_document_job_event(job.id, event)
+        try:
+            self.event_repository.append_document_job_event(job.id, event)
+        except Exception as exc:
+            record_job_event_write_failure(
+                self.event_failure_tracker,
+                exc,
+                job_id=job.id,
+                stage=job.stage,
+                event_type=event_type,
+                trace_id=trace_id,
+            )
+            return False
+        return True
 
 
 def _unique_preserve_order(values: list[str]) -> list[str]:

@@ -34,10 +34,16 @@ from app.domains.document_jobs.models import (
 from app.domains.document_jobs.delivery_state import backfill_document_job_state_payload
 from app.domains.document_jobs.list_query import DocumentJobListQuery, DocumentJobListResult, query_document_job_records
 from app.domains.document_jobs.table_evidence import table_evidence_snapshot_values
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureTracker,
+    record_job_event_write_failure,
+)
 from app.domains.document_jobs.repository import (
+    PendingJobEvents,
     TranslationBatchTreeInvalidError,
     reduce_translation_batch_generation,
     reducer_blocks_result_promotion,
+    resolve_pending_job_events,
     translation_plan_record,
     validate_expected_root_plans_or_raise,
     validate_translation_batch_tree_or_raise,
@@ -58,6 +64,33 @@ class FileDocumentJobRepository:
 
     def __init__(self, backend: FilePersistenceBackend) -> None:
         self.backend = backend
+        self._event_failure_tracker: JobEventFailureTracker | None = None
+
+    def bind_event_failure_tracker(self, tracker: JobEventFailureTracker | None) -> None:
+        """绑定进程内事件写入失败跟踪器，供双文件顺序追加降级上报。"""
+
+        self._event_failure_tracker = tracker
+
+    def _append_resolved_events(
+        self,
+        job_id: str,
+        events: tuple[DocumentJobEventRecord, ...],
+    ) -> None:
+        if not events:
+            return
+        events_path = self.backend.document_jobs_dir / job_id / "events.jsonl"
+        for event in events:
+            try:
+                self.backend.append_json_line(events_path, event.model_dump_json())
+            except Exception as exc:
+                record_job_event_write_failure(
+                    self._event_failure_tracker,
+                    exc,
+                    job_id=job_id,
+                    stage=event.stage,
+                    event_type=event.event_type,
+                    trace_id=event.trace_id,
+                )
 
     def create_document_job(self, record: DocumentJobRecord) -> DocumentJobRecord:
         with record_lock(self.backend.document_jobs_dir / record.id / "job.lock"):
@@ -187,6 +220,7 @@ class FileDocumentJobRepository:
         expected_retry_count: int | None = None, expected_document_ir_file_id: str | None = None,
         require_no_prepared_result: bool = False, expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
+        pending_events: PendingJobEvents = (),
         **patch: Any,
     ) -> DocumentJobRecord | None:
         ensure_generation_ledger_not_patched(patch)
@@ -200,7 +234,10 @@ class FileDocumentJobRepository:
             if patch.get("status") == "succeeded" and existing.timeout_at is not None and existing.timeout_at <= utc_now():
                 return None
             updated = patched_job(existing, patch, preview_contribution=preview_contribution)
+            # 先在内存中构造完事件再写 job.json，避免回调异常留下主记录已更新但未完成事件解析的不一致。
+            events = resolve_pending_job_events(pending_events, updated)
             self._write_job(connection, updated)
+            self._append_resolved_events(updated.id, events)
             return updated
 
     def prepare_document_job_result(
@@ -295,11 +332,19 @@ class FileDocumentJobRepository:
                 self.backend.write_json(self.backend.document_jobs_dir / job_id / "job.json", updated)
             return changed
 
-    def update_document_job(self, job_id: str, **patch: Any) -> DocumentJobRecord:
+    def update_document_job(
+        self,
+        job_id: str,
+        *,
+        pending_events: PendingJobEvents = (),
+        **patch: Any,
+    ) -> DocumentJobRecord:
         ensure_generation_ledger_not_patched(patch)
         with self._locked_job(job_id) as (connection, existing):
             updated = patched_job(existing, patch)
+            events = resolve_pending_job_events(pending_events, updated)
             self._write_job(connection, updated)
+            self._append_resolved_events(updated.id, events)
             return updated
 
 

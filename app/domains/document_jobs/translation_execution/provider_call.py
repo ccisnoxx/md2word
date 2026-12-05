@@ -577,7 +577,7 @@ class TranslationBatchRunner:
     def _mark_translating_started(
         self, job: DocumentJobRecord, *, trace_id: str | None,
     ) -> DocumentJobRecord:
-        """源 IR 已落盘后提交翻译阶段；事件失败时沿用已提交阶段收尾。"""
+        """源 IR 已落盘后同事务提交翻译阶段与伴随事件。"""
 
         if job.stage != "ir_converting":
             return job
@@ -586,31 +586,30 @@ class TranslationBatchRunner:
             allowed_statuses={"running"},
             allowed_stages={"ir_converting"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: (
+                self.deps.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_succeeded",
+                    stage="ir_converting",
+                    message="源 DocumentIR 转换已完成。",
+                    payload={"source_document_ir_file_id": updated_job.source_document_ir_file_id},
+                    trace_id=trace_id,
+                ),
+                self.deps.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_started",
+                    stage="translating",
+                    message="DocumentIR 翻译已开始。",
+                    payload={"source_document_ir_file_id": updated_job.source_document_ir_file_id},
+                    trace_id=trace_id,
+                ),
+            ),
             stage="translating",
             progress=max(job.progress, 45),
             updated_at=utc_now(),
         )
         if translating is None:
             return self.deps.job_repository.get_document_job(job.id) or job
-        try:
-            self.deps.lifecycle.record_event(
-                translating,
-                event_type="stage_succeeded",
-                stage="ir_converting",
-                message="源 DocumentIR 转换已完成。",
-                payload={"source_document_ir_file_id": translating.source_document_ir_file_id},
-                trace_id=trace_id,
-            )
-            self.deps.lifecycle.record_event(
-                translating,
-                event_type="stage_started",
-                stage="translating",
-                message="DocumentIR 翻译已开始。",
-                payload={"source_document_ir_file_id": translating.source_document_ir_file_id},
-                trace_id=trace_id,
-            )
-        except Exception as exc:
-            return self.deps.lifecycle.fail_stage_attempt(translating, exc, trace_id=trace_id)
         return translating
 
     def _record_audit_events(
