@@ -26,6 +26,7 @@ from app.domains.document_jobs.execution_support import (
 from app.domains.document_jobs.preview import DocumentJobPreviewService
 from app.domains.document_jobs.mineru_execution import MinerUExecution
 from app.domains.document_jobs.render_execution import WordRenderExecution
+from app.domains.document_jobs.stage_lease import StageLeaseGuard, has_active_stage_lease, to_utc
 from app.domains.document_jobs.table_value_column_sources import (
     ensure_table_value_mineru_result_current,
     export_table_value_mineru_result_to_path,
@@ -182,6 +183,9 @@ class DocumentJobExecutionService:
             timed_out = self.lifecycle.mark_timed_out_if_needed(job, trace_id=trace_id)
             if timed_out is not None:
                 return timed_out
+            if job.status == "running" and job.stage == "parsing" and has_active_stage_lease(job):
+                # 回调消费因活跃阶段租约让出，立即返回快照，避免跌落触发多余 MinerU 轮询。
+                return job
             if job.status == "running" and job.stage not in {
                 "parsing", "parsed", "ir_converting", "translating", "translation_validating",
                 "rendering", "quality_checking", "uploading",
@@ -216,11 +220,24 @@ class DocumentJobExecutionService:
             # latest 是本次阶段调用实际接收的快照，不能拿事后读到的新代归属旧错误。
             return self.lifecycle.fail_stage_attempt(latest, exc, trace_id=trace_id)
 
-    def mark_job_timed_out(self, job_id: str, *, trace_id: str | None = None) -> DocumentJobRecord | None:
+    def mark_job_timed_out(
+        self,
+        job_id: str,
+        *,
+        trace_id: str | None = None,
+        expected_retry_count: int | None = None,
+        require_expired_timeout: bool = False,
+    ) -> DocumentJobRecord | None:
         """供 Worker 超时保护调用，保证 Celery 超时时 MySQL/file 状态也落到 failed。"""
 
         job = self.job_repository.get_document_job(job_id)
         if job is None or job.status in {"succeeded", "failed", "canceled"}:
+            return job
+        if expected_retry_count is not None and job.retry_count != expected_retry_count:
+            return job
+        if require_expired_timeout and (
+            job.timeout_at is None or to_utc(job.timeout_at) > to_utc(utc_now())
+        ):
             return job
         return self.lifecycle.mark_timed_out(job, trace_id=trace_id)
 
@@ -337,300 +354,374 @@ class DocumentJobExecutionService:
         if is_translation_document_job_mode(job.mode) and job.source_document_ir_file_id:
             return self.translation_batches.start_generation(job, trace_id=trace_id)
 
-        direct = not is_translation_document_job_mode(job.mode)
-        replay = (self.job_repository.get_document_job_table_value_column_replay(job.id, job.retry_count)
-                  if direct and job.retry_count else None)
-        bind_values = direct and (
-            replay is not None or self.settings.allows_table_value_pdf_binding(job.tenant_id, job.company_id)
-        )
-        raw_file = self._get_mineru_raw_result_file(job)
-
-        def load_source():
-            if bind_values:
-                source = self.rendering.placeholders.load_source(job, strict_identity=True)
-            else:
-                source = self.rendering.placeholders.load_source(job)
-            if replay is not None and (source.file_id, source.checksum_sha256) != (
-                replay.source_file_id, replay.source_file_sha256,
-            ):
-                raise TableValueColumnReviewError("source_binding")
-            return source
-
-        with tempfile.TemporaryDirectory(prefix="document_job_ir_") as temp_dir:
-            raw_zip_path = Path(temp_dir) / "mineru_raw_result.zip"
-            validation_input = {
-                "mineru_raw_result_file_id": raw_file.id,
-                "mineru_raw_result_sha256": raw_file.checksum_sha256,
-                "retry_count": job.retry_count,
-            }
+        translation_handoff: tuple[DocumentJobRecord, DocumentIR] | None = None
+        with StageLeaseGuard(
+            self.job_repository,
+            job,
+            allowed_stages={"ir_converting"},
+            subphase="ir_converting",
+            ttl_seconds=self.settings.document_job_stage_lease_seconds,
+            renew_interval_seconds=self.settings.document_job_stage_lease_renew_interval_seconds,
+            trace_id=trace_id,
+        ) as guard:
+            if not guard.acquired:
+                return guard.job
+            job = guard.job
+            if job.document_ir_file_id:
+                rendering = self.job_repository.update_document_job_if_current(
+                    job.id,
+                    allowed_statuses={"running"},
+                    allowed_stages={"ir_converting"},
+                    expected_retry_count=job.retry_count,
+                    expected_stage_lease_token=guard.lease_token,
+                    status="running",
+                    stage="rendering",
+                    progress=max(job.progress, 60),
+                    updated_at=utc_now(),
+                )
+                if rendering is not None:
+                    guard.mark_released()
+                    return rendering
+                return self.job_repository.get_document_job(job.id) or job
+            if is_translation_document_job_mode(job.mode) and job.source_document_ir_file_id:
+                # 先主动停心跳并释放 ir_converting 租约，再启动翻译批次，避免持锁同步重入或绕过外层错误处理。
+                guard.close()
+                latest_job = self.job_repository.get_document_job(job.id) or job
+                return self.translation_batches.start_generation(latest_job, trace_id=trace_id)
             try:
-                if bind_values:
-                    source_pair_eligible = export_table_value_mineru_result_to_path(
-                        job, raw_file, target_path=raw_zip_path, job_repository=self.job_repository,
-                        file_repository=self.file_repository, file_service=self.file_service,
-                    )
-                    if replay is not None and (
-                        not source_pair_eligible or (raw_file.id, raw_file.checksum_sha256) != (
-                            replay.raw_file_id, replay.raw_sha256,
-                        )
+                direct = not is_translation_document_job_mode(job.mode)
+                replay = (self.job_repository.get_document_job_table_value_column_replay(job.id, job.retry_count)
+                          if direct and job.retry_count else None)
+                bind_values = direct and (
+                    replay is not None or self.settings.allows_table_value_pdf_binding(job.tenant_id, job.company_id)
+                )
+                raw_file = self._get_mineru_raw_result_file(job)
+
+                def load_source():
+                    if bind_values:
+                        source = self.rendering.placeholders.load_source(job, strict_identity=True)
+                    else:
+                        source = self.rendering.placeholders.load_source(job)
+                    if replay is not None and (source.file_id, source.checksum_sha256) != (
+                        replay.source_file_id, replay.source_file_sha256,
                     ):
                         raise TableValueColumnReviewError("source_binding")
-                    frozen_equivalence = replay.page_equivalence if replay is not None else None
-                    page_lineage = (table_value_page_lineage(
-                        job, raw_file, frozen=frozen_equivalence.lineage if frozen_equivalence is not None else None,
-                    ) if source_pair_eligible else None)
-                    if frozen_equivalence is not None and page_lineage is None:
-                        raise TableValueColumnReviewError("source_binding")
-                    budget = _VALUE_COLUMN_OBSERVATION_SECONDS
-                    if job.timeout_at is not None:
-                        # 保留本代剩余时限的一半供正式渲染及登记使用。
-                        budget = min(budget, max(0, (job.timeout_at - utc_now()).total_seconds() / 2))
-                    value_column_options = {
-                        "auto_table_value_columns": True,
-                        "table_value_column_reviews": replay.reviews if replay is not None else (),
-                        "value_column_source_pair_eligible": source_pair_eligible,
-                        "value_column_observation_deadline": monotonic() + budget,
+                    return source
+
+                with tempfile.TemporaryDirectory(prefix="document_job_ir_") as temp_dir:
+                    raw_zip_path = Path(temp_dir) / "mineru_raw_result.zip"
+                    validation_input = {
+                        "mineru_raw_result_file_id": raw_file.id,
+                        "mineru_raw_result_sha256": raw_file.checksum_sha256,
+                        "retry_count": job.retry_count,
                     }
-                    if replay is not None and replay.value_column_replay_mode is not None:
-                        value_column_options["legacy_value_column_replay"] = replay.value_column_replay_mode
-                    if page_lineage is not None:
-                        value_column_options.update(
-                            value_column_page_lineage=page_lineage,
-                            value_column_frozen_page_equivalence=frozen_equivalence,
+                    try:
+                        if bind_values:
+                            source_pair_eligible = export_table_value_mineru_result_to_path(
+                                job, raw_file, target_path=raw_zip_path, job_repository=self.job_repository,
+                                file_repository=self.file_repository, file_service=self.file_service,
+                            )
+                            if replay is not None and (
+                                not source_pair_eligible or (raw_file.id, raw_file.checksum_sha256) != (
+                                    replay.raw_file_id, replay.raw_sha256,
+                                )
+                            ):
+                                raise TableValueColumnReviewError("source_binding")
+                            frozen_equivalence = replay.page_equivalence if replay is not None else None
+                            page_lineage = (table_value_page_lineage(
+                                job, raw_file, frozen=frozen_equivalence.lineage if frozen_equivalence is not None else None,
+                            ) if source_pair_eligible else None)
+                            if frozen_equivalence is not None and page_lineage is None:
+                                raise TableValueColumnReviewError("source_binding")
+                            budget = _VALUE_COLUMN_OBSERVATION_SECONDS
+                            if job.timeout_at is not None:
+                                # 保留本代剩余时限的一半供正式渲染及登记使用。
+                                budget = min(budget, max(0, (job.timeout_at - utc_now()).total_seconds() / 2))
+                            value_column_options = {
+                                "auto_table_value_columns": True,
+                                "table_value_column_reviews": replay.reviews if replay is not None else (),
+                                "value_column_source_pair_eligible": source_pair_eligible,
+                                "value_column_observation_deadline": monotonic() + budget,
+                            }
+                            if replay is not None and replay.value_column_replay_mode is not None:
+                                value_column_options["legacy_value_column_replay"] = replay.value_column_replay_mode
+                            if page_lineage is not None:
+                                value_column_options.update(
+                                    value_column_page_lineage=page_lineage,
+                                    value_column_frozen_page_equivalence=frozen_equivalence,
+                                )
+                        else:
+                            self.file_service.export_file_to_path(raw_file, raw_zip_path)
+                            value_column_options = {}
+                        if guard.lease_lost.is_set():
+                            return self.job_repository.get_document_job(job.id) or job
+                        single_column = is_single_column_strategy(
+                            normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
                         )
+                        result = self.document_ir_service.convert_zip(
+                            raw_zip_path,
+                            job_id=job.id,
+                            source_file_id=job.source_file_id,
+                            document_language=job.document_language,
+                            placeholder_source_loader=load_source,
+                            translation_item_scope=None if direct else "annotations-v1",
+                            reviewable_table_structure=(direct or single_column) and replay is None,
+                            table_structure_source_loader=lambda: self.rendering.placeholders.load_source(job, strict_identity=True),
+                            allow_missing_asset_notices=single_column and replay is None,
+                            **value_column_options,
+                        )
+                        if result.document.metadata.table_structure_reviews and (
+                            result.validation_report is None
+                            or "sha256:" + result.validation_report.package_sha256 != raw_file.checksum_sha256
+                            or raw_zip_path.stat().st_size != raw_file.size_bytes
+                        ):
+                            raise TablePlaceholderError("table_placeholder_integrity_failed")
+                        if bind_values:
+                            ensure_table_value_mineru_result_current(
+                                job, raw_file, job_repository=self.job_repository, file_repository=self.file_repository,
+                            )
+                    except (MinerUArtifactValidationError, DocumentIntegrityError, TablePlaceholderError,
+                            TableValueColumnReviewError) as error:
+                        error.mineru_validation_input = validation_input
+                        failed = self.lifecycle.fail_stage_attempt(
+                            job,
+                            error,
+                            trace_id=trace_id,
+                            expected_stage_lease_token=guard.lease_token,
+                        )
+                        if failed.status == "failed":
+                            guard.mark_released()
+                        return failed
+                    result.document.metadata.mineru_validation_input = validation_input
+
+                image_file_ids: list[str] = []
+                for image_asset in result.image_assets:
+                    if guard.lease_lost.is_set():
+                        return self.job_repository.get_document_job(job.id) or job
+                    image_file = self.file_service.register_generated_content(
+                        tenant_id=job.tenant_id,
+                        company_id=job.company_id,
+                        job_id=job.id,
+                        created_by=job.created_by,
+                        file_type="image_asset",
+                        filename=f"{image_asset.asset_id}_{image_asset.stored_name}",
+                        mime_type=image_asset.mime_type,
+                        content=image_asset.content,
+                        metadata={
+                            "source_file_id": job.source_file_id,
+                            "mineru_raw_result_file_id": raw_file.id,
+                            "source_path": image_asset.source_path,
+                            "asset_id": image_asset.asset_id,
+                            "block_id": image_asset.block_id,
+                            "retry_count": job.retry_count,
+                            **({"normalized_from_format": image_asset.normalized_from[0],
+                                "normalized_from_sha256": image_asset.normalized_from[1]} if image_asset.normalized_from else {}),
+                            **({"origin": "pdf_region_crop", "pdf_fallback": image_asset.pdf_fallback}
+                               if image_asset.pdf_fallback else {}),
+                            **({"origin": "pdf_page_raster", "page_raster": image_asset.page_raster}
+                               if image_asset.page_raster else {}),
+                        },
+                    )
+                    image_file_ids.append(image_file.id)
+                    for ir_asset in result.document.assets:
+                        if ir_asset.id == image_asset.asset_id:
+                            ir_asset.file_id = image_file.id
+                            ir_asset.object_key = image_file.object_key
+                            ir_asset.mime_type = image_file.mime_type
+                            ir_asset.checksum_sha256 = image_file.checksum_sha256
+                            break
+                if guard.lease_lost.is_set():
+                    return self.job_repository.get_document_job(job.id) or job
+                image_archive_file = self._register_image_assets_archive(
+                    job,
+                    raw_file=raw_file,
+                    image_assets=result.image_assets,
+                    image_file_ids=image_file_ids,
+                )
+
+                # QA 图只由 IR 引用，不能混入渲染图片列表、资源包或主记录 image_asset_file_ids。
+                assets_by_id = {asset.id: asset for asset in result.document.assets}
+                for reference in result.table_reference_assets:
+                    if guard.lease_lost.is_set():
+                        return self.job_repository.get_document_job(job.id) or job
+                    reference_file = self.file_service.register_generated_content(
+                        tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
+                        file_type="image_asset",
+                        filename=f"table_reference_{reference.asset_id.split(':')[-1]}.{RASTER_EXTENSIONS[reference.mime_type]}",
+                        mime_type=reference.mime_type, content=reference.content,
+                        object_version=f"g{job.retry_count}_{uuid4().hex}",
+                        metadata={
+                            "asset_role": TABLE_REFERENCE_ROLE, "asset_id": reference.asset_id,
+                            "block_id": reference.block_id, "fragment_id": reference.fragment_id,
+                            "logical_group_id": reference.logical_group_id, "source_file_id": job.source_file_id,
+                            "mineru_raw_result_file_id": raw_file.id, "source_path": reference.source_path,
+                            "retry_count": job.retry_count,
+                        },
+                    )
+                    asset = assets_by_id[reference.asset_id]
+                    asset.file_id, asset.object_key = reference_file.id, reference_file.object_key
+                    asset.mime_type, asset.checksum_sha256 = reference_file.mime_type, reference_file.checksum_sha256
+
+                for pending in result.table_placeholder_assets:
+                    if guard.lease_lost.is_set():
+                        return self.job_repository.get_document_job(job.id) or job
+                    binding = next(item for item in result.document.metadata.table_placeholders if item.asset_ref == pending.asset_id)
+                    file = self.file_service.register_generated_content(
+                        tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
+                        file_type="image_asset", filename="table_placeholder.png", mime_type=pending.mime_type,
+                        content=pending.content, object_version=f"g{job.retry_count}_{uuid4().hex}",
+                        metadata={"asset_role": "table_placeholder", "asset_id": pending.asset_id,
+                                  "source_file_id": job.source_file_id, "source_pdf_sha256": binding.source_pdf_sha256,
+                                  "fragment_id": binding.fragment_id, "retry_count": job.retry_count},
+                    )
+                    asset = next(asset for asset in result.document.assets if asset.id == pending.asset_id)
+                    asset.file_id, asset.object_key = file.id, file.object_key
+                document_ir = result.document
+                decode_table_references(document_ir, require_bound=True)
+                decode_placeholders(document_ir, require_bound=True)
+                if is_translation_document_job_mode(job.mode):
+                    registered = self._register_source_ir_record(
+                        job,
+                        raw_file=raw_file,
+                        document_ir=document_ir,
+                        image_file_ids=image_file_ids,
+                        image_archive_file=image_archive_file,
+                        trace_id=trace_id,
+                        expected_stage_lease_token=guard.lease_token,
+                    )
+                    if registered is None:
+                        return self.job_repository.get_document_job(job.id) or job
+                    guard.mark_released()
+                    translation_handoff = (registered, document_ir)
                 else:
-                    self.file_service.export_file_to_path(raw_file, raw_zip_path)
-                    value_column_options = {}
-                single_column = is_single_column_strategy(
-                    normalize_layout_strategy(job.request_snapshot.get("layout_strategy"))
-                )
-                result = self.document_ir_service.convert_zip(
-                    raw_zip_path,
-                    job_id=job.id,
-                    source_file_id=job.source_file_id,
-                    document_language=job.document_language,
-                    placeholder_source_loader=load_source,
-                    translation_item_scope=None if direct else "annotations-v1",
-                    reviewable_table_structure=(direct or single_column) and replay is None,
-                    table_structure_source_loader=lambda: self.rendering.placeholders.load_source(job, strict_identity=True),
-                    allow_missing_asset_notices=single_column and replay is None,
-                    **value_column_options,
-                )
-                if result.document.metadata.table_structure_reviews and (
-                    result.validation_report is None
-                    or "sha256:" + result.validation_report.package_sha256 != raw_file.checksum_sha256
-                    or raw_zip_path.stat().st_size != raw_file.size_bytes
-                ):
-                    raise TablePlaceholderError("table_placeholder_integrity_failed")
-                if bind_values:
-                    ensure_table_value_mineru_result_current(
-                        job, raw_file, job_repository=self.job_repository, file_repository=self.file_repository,
-                    )
-            except (MinerUArtifactValidationError, DocumentIntegrityError, TablePlaceholderError,
-                    TableValueColumnReviewError) as error:
-                error.mineru_validation_input = validation_input
-                return self.lifecycle.fail_stage_attempt(job, error, trace_id=trace_id)
-            result.document.metadata.mineru_validation_input = validation_input
-
-        image_file_ids: list[str] = []
-        for image_asset in result.image_assets:
-            image_file = self.file_service.register_generated_content(
-                tenant_id=job.tenant_id,
-                company_id=job.company_id,
-                job_id=job.id,
-                created_by=job.created_by,
-                file_type="image_asset",
-                filename=f"{image_asset.asset_id}_{image_asset.stored_name}",
-                mime_type=image_asset.mime_type,
-                content=image_asset.content,
-                metadata={
-                    "source_file_id": job.source_file_id,
-                    "mineru_raw_result_file_id": raw_file.id,
-                    "source_path": image_asset.source_path,
-                    "asset_id": image_asset.asset_id,
-                    "block_id": image_asset.block_id,
-                    "retry_count": job.retry_count,
-                    **({"normalized_from_format": image_asset.normalized_from[0],
-                        "normalized_from_sha256": image_asset.normalized_from[1]} if image_asset.normalized_from else {}),
-                    **({"origin": "pdf_region_crop", "pdf_fallback": image_asset.pdf_fallback}
-                       if image_asset.pdf_fallback else {}),
-                    **({"origin": "pdf_page_raster", "page_raster": image_asset.page_raster}
-                       if image_asset.page_raster else {}),
-                },
-            )
-            image_file_ids.append(image_file.id)
-            for ir_asset in result.document.assets:
-                if ir_asset.id == image_asset.asset_id:
-                    ir_asset.file_id = image_file.id
-                    ir_asset.object_key = image_file.object_key
-                    ir_asset.mime_type = image_file.mime_type
-                    ir_asset.checksum_sha256 = image_file.checksum_sha256
-                    break
-        image_archive_file = self._register_image_assets_archive(
-            job,
-            raw_file=raw_file,
-            image_assets=result.image_assets,
-            image_file_ids=image_file_ids,
-        )
-
-        # QA 图只由 IR 引用，不能混入渲染图片列表、资源包或主记录 image_asset_file_ids。
-        assets_by_id = {asset.id: asset for asset in result.document.assets}
-        for reference in result.table_reference_assets:
-            reference_file = self.file_service.register_generated_content(
-                tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
-                file_type="image_asset",
-                filename=f"table_reference_{reference.asset_id.split(':')[-1]}.{RASTER_EXTENSIONS[reference.mime_type]}",
-                mime_type=reference.mime_type, content=reference.content,
-                object_version=f"g{job.retry_count}_{uuid4().hex}",
-                metadata={
-                    "asset_role": TABLE_REFERENCE_ROLE, "asset_id": reference.asset_id,
-                    "block_id": reference.block_id, "fragment_id": reference.fragment_id,
-                    "logical_group_id": reference.logical_group_id, "source_file_id": job.source_file_id,
-                    "mineru_raw_result_file_id": raw_file.id, "source_path": reference.source_path,
-                    "retry_count": job.retry_count,
-                },
-            )
-            asset = assets_by_id[reference.asset_id]
-            asset.file_id, asset.object_key = reference_file.id, reference_file.object_key
-            asset.mime_type, asset.checksum_sha256 = reference_file.mime_type, reference_file.checksum_sha256
-
-        for pending in result.table_placeholder_assets:
-            binding = next(item for item in result.document.metadata.table_placeholders if item.asset_ref == pending.asset_id)
-            file = self.file_service.register_generated_content(
-                tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
-                file_type="image_asset", filename="table_placeholder.png", mime_type=pending.mime_type,
-                content=pending.content, object_version=f"g{job.retry_count}_{uuid4().hex}",
-                metadata={"asset_role": "table_placeholder", "asset_id": pending.asset_id,
-                          "source_file_id": job.source_file_id, "source_pdf_sha256": binding.source_pdf_sha256,
-                          "fragment_id": binding.fragment_id, "retry_count": job.retry_count},
-            )
-            asset = next(asset for asset in result.document.assets if asset.id == pending.asset_id)
-            asset.file_id, asset.object_key = file.id, file.object_key
-        document_ir = result.document
-        decode_table_references(document_ir, require_bound=True)
-        decode_placeholders(document_ir, require_bound=True)
-        if is_translation_document_job_mode(job.mode):
-            return self._register_source_ir_and_enqueue_translation(
-                job,
-                raw_file=raw_file,
-                document_ir=document_ir,
-                image_file_ids=image_file_ids,
-                image_archive_file=image_archive_file,
-                trace_id=trace_id,
-            )
-
-        translation_metadata: dict[str, Any] = {"applied": False}
-        ir_content = document_ir.model_dump_json(indent=2).encode("utf-8")
-        ir_layout_metadata = document_ir_layout_metadata(document_ir)
-        ir_file = self.file_service.register_generated_content(
-            tenant_id=job.tenant_id,
-            company_id=job.company_id,
-            job_id=job.id,
-            created_by=job.created_by,
-            file_type="document_ir",
-            filename="document_ir_v2.json",
-            object_version=(f"g{job.retry_count}_{uuid4().hex}" if document_ir.metadata.table_references_version else None),
-            mime_type="application/json",
-            content=ir_content,
-            metadata={
-                "source_file_id": job.source_file_id,
-                "mineru_raw_result_file_id": raw_file.id,
-                "image_asset_count": len(image_file_ids),
-                "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
-                "retry_count": job.retry_count,
-                "translation": translation_metadata,
-                **ir_layout_metadata,
-            },
-        )
-        def _build_direct_ir_events(updated_job: DocumentJobRecord):
-            events = []
-            if image_file_ids:
-                events.append(
-                    self.lifecycle.build_event(
-                        updated_job,
-                        event_type="file_registered",
-                        stage="ir_converting",
-                        message="DocumentIR 图片资产已保存。",
-                        payload={
-                            "file_ids": image_file_ids,
-                            "file_type": "image_asset",
-                            "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
-                        },
-                        trace_id=trace_id,
-                    )
-                )
-            if image_archive_file is not None:
-                events.append(
-                    self.lifecycle.build_event(
-                        updated_job,
-                        event_type="file_registered",
-                        stage="ir_converting",
-                        message="DocumentIR 图片资源包已保存。",
-                        payload={
-                            "file_id": image_archive_file.id,
-                            "file_type": image_archive_file.file_type,
+                    translation_metadata: dict[str, Any] = {"applied": False}
+                    ir_content = document_ir.model_dump_json(indent=2).encode("utf-8")
+                    ir_layout_metadata = document_ir_layout_metadata(document_ir)
+                    ir_file = self.file_service.register_generated_content(
+                        tenant_id=job.tenant_id,
+                        company_id=job.company_id,
+                        job_id=job.id,
+                        created_by=job.created_by,
+                        file_type="document_ir",
+                        filename="document_ir_v2.json",
+                        object_version=(f"g{job.retry_count}_{uuid4().hex}" if document_ir.metadata.table_references_version else None),
+                        mime_type="application/json",
+                        content=ir_content,
+                        metadata={
+                            "source_file_id": job.source_file_id,
+                            "mineru_raw_result_file_id": raw_file.id,
                             "image_asset_count": len(image_file_ids),
+                            "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
+                            "retry_count": job.retry_count,
+                            "translation": translation_metadata,
+                            **ir_layout_metadata,
                         },
-                        trace_id=trace_id,
                     )
-                )
-            events.append(
-                self.lifecycle.build_event(
-                    updated_job,
-                    event_type="file_registered",
-                    stage="ir_converting",
-                    message="DocumentIR 已保存。",
-                    payload={
-                        "file_id": ir_file.id,
-                        "file_type": ir_file.file_type,
-                        "object_key": ir_file.object_key,
-                        **ir_layout_metadata,
-                    },
-                    trace_id=trace_id,
-                )
-            )
-            events.append(
-                self.lifecycle.build_event(
-                    updated_job,
-                    event_type="stage_succeeded",
-                    stage="ir_converting",
-                    message="DocumentIR 转换已完成，等待 Word 渲染。",
-                    payload={
-                        "document_ir_file_id": ir_file.id,
-                        "image_asset_file_ids": image_file_ids,
-                        "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
-                        **ir_layout_metadata,
-                    },
-                    trace_id=trace_id,
-                )
-            )
-            return tuple(events)
+                    def _build_direct_ir_events(updated_job: DocumentJobRecord):
+                        events = []
+                        if image_file_ids:
+                            events.append(
+                                self.lifecycle.build_event(
+                                    updated_job,
+                                    event_type="file_registered",
+                                    stage="ir_converting",
+                                    message="DocumentIR 图片资产已保存。",
+                                    payload={
+                                        "file_ids": image_file_ids,
+                                        "file_type": "image_asset",
+                                        "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
+                                    },
+                                    trace_id=trace_id,
+                                )
+                            )
+                        if image_archive_file is not None:
+                            events.append(
+                                self.lifecycle.build_event(
+                                    updated_job,
+                                    event_type="file_registered",
+                                    stage="ir_converting",
+                                    message="DocumentIR 图片资源包已保存。",
+                                    payload={
+                                        "file_id": image_archive_file.id,
+                                        "file_type": image_archive_file.file_type,
+                                        "image_asset_count": len(image_file_ids),
+                                    },
+                                    trace_id=trace_id,
+                                )
+                            )
+                        events.append(
+                            self.lifecycle.build_event(
+                                updated_job,
+                                event_type="file_registered",
+                                stage="ir_converting",
+                                message="DocumentIR 已保存。",
+                                payload={
+                                    "file_id": ir_file.id,
+                                    "file_type": ir_file.file_type,
+                                    "object_key": ir_file.object_key,
+                                    **ir_layout_metadata,
+                                },
+                                trace_id=trace_id,
+                            )
+                        )
+                        events.append(
+                            self.lifecycle.build_event(
+                                updated_job,
+                                event_type="stage_succeeded",
+                                stage="ir_converting",
+                                message="DocumentIR 转换已完成，等待 Word 渲染。",
+                                payload={
+                                    "document_ir_file_id": ir_file.id,
+                                    "image_asset_file_ids": image_file_ids,
+                                    "image_assets_archive_file_id": image_archive_file.id if image_archive_file is not None else None,
+                                    **ir_layout_metadata,
+                                },
+                                trace_id=trace_id,
+                            )
+                        )
+                        return tuple(events)
 
-        updated = self.job_repository.update_document_job_if_current(
-            job.id,
-            allowed_statuses={"running"},
-            allowed_stages={"ir_converting"},
-            expected_retry_count=job.retry_count,
-            pending_events=_build_direct_ir_events,
-            status="running",
-            stage="rendering",
-            progress=max(job.progress, 60),
-            document_ir_file_id=ir_file.id,
-            image_asset_file_ids=image_file_ids,
-            updated_at=utc_now(),
-        )
-        if updated is None:
-            return self.job_repository.get_document_job(job.id) or job
-        self.logger.info(
-            "[trace_id=%s job_id=%s stage=ir_converting status=rendering] document_ir_file_id=%s image_assets=%s",
-            trace_id,
-            job.id,
-            ir_file.id,
-            len(image_file_ids),
-        )
-        return updated
+                    updated = self.job_repository.update_document_job_if_current(
+                        job.id,
+                        allowed_statuses={"running"},
+                        allowed_stages={"ir_converting"},
+                        expected_retry_count=job.retry_count,
+                        expected_stage_lease_token=guard.lease_token,
+                        pending_events=_build_direct_ir_events,
+                        status="running",
+                        stage="rendering",
+                        progress=max(job.progress, 60),
+                        document_ir_file_id=ir_file.id,
+                        image_asset_file_ids=image_file_ids,
+                        updated_at=utc_now(),
+                    )
+                    if updated is None:
+                        return self.job_repository.get_document_job(job.id) or job
+                    guard.mark_released()
+                    self.logger.info(
+                        "[trace_id=%s job_id=%s stage=ir_converting status=rendering] document_ir_file_id=%s image_assets=%s",
+                        trace_id,
+                        job.id,
+                        ir_file.id,
+                        len(image_file_ids),
+                    )
+                    return updated
+            except Exception as exc:
+                failed = self.lifecycle.fail_stage_attempt(
+                    job,
+                    exc,
+                    trace_id=trace_id,
+                    expected_stage_lease_token=guard.lease_token,
+                )
+                if failed.status == "failed":
+                    guard.mark_released()
+                return failed
+        # 退出 ir_converting 租约并停掉心跳后再启动翻译批次，避免 eager/空计划同步重入 execute_job 时死锁或心跳空转。
+        assert translation_handoff is not None
+        registered_job, source_ir = translation_handoff
+        return self.translation_batches.start_generation(registered_job, source_ir, trace_id=trace_id)
 
-    def _register_source_ir_and_enqueue_translation(
+    def _register_source_ir_record(
         self,
         job: DocumentJobRecord,
         *,
@@ -639,8 +730,9 @@ class DocumentJobExecutionService:
         image_file_ids: list[str],
         image_archive_file: DocumentFileRecord | None,
         trace_id: str | None,
-    ) -> DocumentJobRecord:
-        """保存翻译 source IR，并把后续 provider 调用切换到批次任务。"""
+        expected_stage_lease_token: str | None = None,
+    ) -> DocumentJobRecord | None:
+        """在持锁期间落盘翻译 source IR 并原子清空 ir_converting 租约。"""
 
         decode_table_references(document_ir, require_bound=True)
         source_ir_file = self.file_service.register_generated_content(
@@ -664,11 +756,12 @@ class DocumentJobExecutionService:
             },
         )
         source_ir_layout_metadata = document_ir_layout_metadata(document_ir)
-        updated = self.job_repository.update_document_job_if_current(
+        return self.job_repository.update_document_job_if_current(
             job.id,
             allowed_statuses={"running"},
             allowed_stages={"ir_converting"},
             expected_retry_count=job.retry_count,
+            expected_stage_lease_token=expected_stage_lease_token,
             pending_events=lambda updated_job: self._build_source_ir_events(
                 updated_job,
                 source_ir_file=source_ir_file,
@@ -682,7 +775,29 @@ class DocumentJobExecutionService:
             progress=max(job.progress, 45),
             source_document_ir_file_id=source_ir_file.id,
             image_asset_file_ids=image_file_ids,
+            stage_lease=None,
             updated_at=utc_now(),
+        )
+
+    def _register_source_ir_and_enqueue_translation(
+        self,
+        job: DocumentJobRecord,
+        *,
+        raw_file: DocumentFileRecord,
+        document_ir: DocumentIR,
+        image_file_ids: list[str],
+        image_archive_file: DocumentFileRecord | None,
+        trace_id: str | None,
+    ) -> DocumentJobRecord:
+        """登记 source IR 后立即启动当前代翻译批次；_convert_and_save_document_ir 则在释锁后再调用 start_generation。"""
+
+        updated = self._register_source_ir_record(
+            job,
+            raw_file=raw_file,
+            document_ir=document_ir,
+            image_file_ids=image_file_ids,
+            image_archive_file=image_archive_file,
+            trace_id=trace_id,
         )
         if updated is None:
             return self.job_repository.get_document_job(job.id) or job

@@ -295,7 +295,13 @@ class DocumentJobLifecycle:
             )
         return current
 
-    def mark_succeeded(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
+    def mark_succeeded(
+        self,
+        job: DocumentJobRecord,
+        *,
+        trace_id: str | None,
+        expected_stage_lease_token: str | None = None,
+    ) -> DocumentJobRecord:
         # legacy 明确主件可下载，但无 receipt 不能生成或伪造与当前来源绑定的预览。
         preview_contribution = None
         if "word_preview" in job.request_snapshot:
@@ -311,7 +317,9 @@ class DocumentJobLifecycle:
             allowed_statuses={"running"},
             allowed_stages={"uploading"},
             expected_retry_count=job.retry_count,
-            expected_document_ir_file_id=job.document_ir_file_id, require_no_prepared_result=True,
+            expected_document_ir_file_id=job.document_ir_file_id,
+            expected_stage_lease_token=expected_stage_lease_token,
+            require_no_prepared_result=True,
             preview_contribution=preview_contribution,
             pending_events=lambda finished: (
                 self.build_event(
@@ -354,9 +362,14 @@ class DocumentJobLifecycle:
         )
 
     def fail_stage_attempt(
-        self, job: DocumentJobRecord, error: Exception, *, trace_id: str | None,
+        self,
+        job: DocumentJobRecord,
+        error: Exception,
+        *,
+        trace_id: str | None,
+        expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord:
-        """只使用本调用已接收的阶段快照归类失败，持久化仍核对代数、IR 和结果空槽。"""
+        """只使用本调用已接收的阶段快照归类失败，持久化仍核对代数、IR、结果空槽与可选租约 token。"""
 
         if isinstance(error, SoftTimeLimitExceeded):
             self.logger.error(
@@ -376,6 +389,7 @@ class DocumentJobLifecycle:
             integrity=error.evidence if isinstance(error, (DocumentIRTranslationError, TranslationIntegrityError)) else None,
             formula_protection=error.formula_protection if isinstance(error, DocumentIRTranslationError) else None,
             failure_evidence=failure_policy.worker_failure_evidence(error),
+            expected_stage_lease_token=expected_stage_lease_token,
         )
 
     def mark_failed(
@@ -392,6 +406,7 @@ class DocumentJobLifecycle:
         expected_prepared_result_file_id: str | None = None,
         allow_prepared_result: bool = False,
         failure_evidence: dict[str, Any] | None = None,
+        expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord:
         now = utc_now()
         def _build_failed_events(failed_job: DocumentJobRecord) -> tuple[DocumentJobEventRecord, ...]:
@@ -427,6 +442,7 @@ class DocumentJobLifecycle:
             expected_document_ir_file_id=job.document_ir_file_id,
             require_no_prepared_result=not allow_prepared_result and expected_prepared_result_file_id is None,
             expected_prepared_result_file_id=expected_prepared_result_file_id,
+            expected_stage_lease_token=expected_stage_lease_token,
             pending_events=_build_failed_events,
             status="failed",
             stage="failed",

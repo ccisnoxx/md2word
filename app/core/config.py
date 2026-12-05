@@ -275,6 +275,12 @@ class Settings(BaseSettings):
     startup_recovery_cooldown_seconds: int = Field(default=30, ge=0, le=600)
     # API 停机等待后台启动恢复线程协作退出的最大宽限期（秒）。
     startup_recovery_shutdown_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    # 主任务单阶段执行租约时长（秒），阻止多 Worker 并发执行上传/下载/IR 转换/渲染。
+    document_job_stage_lease_seconds: int = Field(default=90, ge=15, le=900)
+    # 阶段执行租约后台心跳续租间隔（秒）；0 表示关闭后台心跳线程（便于确定性单测）。
+    document_job_stage_lease_renew_interval_seconds: int = Field(default=30, ge=0, le=300)
+    # Celery 命中活跃阶段租约让出后的最大延时续投间隔（秒）。
+    document_job_stage_lease_retry_max_delay_seconds: int = Field(default=30, ge=5, le=300)
     # 物理上不可安全拆分的单个超限受保护翻译单元策略：默认原样保留并记录非阻断警告，strict 则失败关闭。
     translation_oversized_item_policy: Literal["split_or_preserve", "strict"] = "split_or_preserve"
     # 单个超长翻译单元允许内部拆分的最大分片数硬上限。
@@ -700,6 +706,17 @@ class Settings(BaseSettings):
         if self.translation_table_context_enabled is not None:
             return "best_effort" if self.translation_table_context_enabled else "off"
         return self.translation_table_context_mode
+
+    @model_validator(mode="after")
+    def _validate_stage_lease_config(self) -> "Settings":
+        if (
+            self.document_job_stage_lease_renew_interval_seconds > 0
+            and self.document_job_stage_lease_renew_interval_seconds >= self.document_job_stage_lease_seconds
+        ):
+            raise ValueError(
+                "DOCUMENT_JOB_STAGE_LEASE_RENEW_INTERVAL_SECONDS 必须小于 DOCUMENT_JOB_STAGE_LEASE_SECONDS。"
+            )
+        return self
 
     def image_resource_budget(self):
         """构造入库与渲染共用的不可变图片资源预算。"""

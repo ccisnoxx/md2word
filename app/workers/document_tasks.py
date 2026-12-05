@@ -2,7 +2,9 @@ from __future__ import annotations
 
 # app/workers/document_tasks.py: document_jobs Celery task 定义。
 
+from datetime import datetime
 from functools import lru_cache
+import math
 from os import getpid
 
 from celery.signals import worker_process_shutdown, worker_ready
@@ -10,7 +12,10 @@ from celery.signals import worker_process_shutdown, worker_ready
 from app.core.config import Settings
 from app.core.logging import configure_logging
 from app.core.runtime import AppRuntime
+from app.domains.document_jobs.models import DocumentJobRecord
 from app.domains.document_jobs.recovery import is_mineru_polling_job
+from app.domains.document_jobs.stage_lease import to_utc
+from app.domains.resources.models import utc_now
 from app.main import build_runtime
 from app.workers.celery_app import celery_app
 
@@ -61,17 +66,66 @@ def ping() -> str:
     return "pong"
 
 
+def stage_lease_retry_countdown(
+    settings: Settings,
+    job: DocumentJobRecord,
+    *,
+    now: datetime | None = None,
+    current_retries: int = 0,
+) -> int | None:
+    """计算命中阶段执行租约让出后的有界 Celery 续投延时（秒）；不递增业务 retry_count。"""
+
+    if job.status != "running" or job.stage_lease is None:
+        return None
+    checked_now = to_utc(now or utc_now())
+    if job.timeout_at is not None and to_utc(job.timeout_at) <= checked_now:
+        return None
+    if job.timeout_at is None:
+        max_retries = max(
+            20,
+            math.ceil(
+                settings.p0_document_job_timeout_seconds
+                / max(1, settings.document_job_stage_lease_retry_max_delay_seconds)
+            )
+            + 5,
+        )
+        if current_retries >= max_retries:
+            return None
+    expires_at = to_utc(job.stage_lease.expires_at)
+    if expires_at <= checked_now:
+        # 租约在让出返回瞬间刚过期：立即以 1 秒短延时续投接管，杜绝饿死窗口。
+        return 1
+    remaining = max(1, math.ceil((expires_at - checked_now).total_seconds()))
+    delay = min(remaining + 2, settings.document_job_stage_lease_retry_max_delay_seconds)
+    if job.timeout_at is not None:
+        remaining_timeout = max(1, int((to_utc(job.timeout_at) - checked_now).total_seconds()))
+        delay = min(delay, remaining_timeout)
+    return delay
+
+
 @celery_app.task(bind=True, name="document_jobs.run", acks_late=True, max_retries=None)
 def run_document_job(_task, job_id: str, *, trace_id: str | None = None) -> dict | None:
-    """单次推进任务；等待 MinerU 时延时续投，由绝对任务期限限制总时长。"""
+    """单次推进任务；等待 MinerU 或活跃阶段租约时延时续投，由绝对任务期限限制总时长。"""
 
     runtime = _task_runtime(getpid())
     job = runtime.document_job_execution_service.execute_job(job_id, trace_id=trace_id)
     if job is None:
         return None
+    if job.status == "running" and job.timeout_at is not None and to_utc(job.timeout_at) <= to_utc(utc_now()):
+        timed_out = runtime.document_job_execution_service.mark_job_timed_out(
+            job.id,
+            trace_id=trace_id,
+            expected_retry_count=job.retry_count,
+            require_expired_timeout=True,
+        ) or job
+        return timed_out.model_dump(mode="json")
     if is_mineru_polling_job(runtime.settings, job):
         # broker 续投不增加业务 retry_count，也不在 Worker 槽位内等待。
         raise _task.retry(countdown=runtime.settings.mineru_poll_interval_seconds)
+    current_retries = int(getattr(getattr(_task, "request", None), "retries", 0) or 0)
+    lease_delay = stage_lease_retry_countdown(runtime.settings, job, current_retries=current_retries)
+    if lease_delay is not None:
+        raise _task.retry(countdown=lease_delay)
     return job.model_dump(mode="json")
 
 

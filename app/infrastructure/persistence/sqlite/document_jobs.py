@@ -30,12 +30,21 @@ from app.domains.document_jobs.callback_state import (
     TerminalCallbackStatus,
     claim_callback_message_state,
     finish_callback_message_state,
+    release_callback_message_lease_state,
 )
 from app.domains.document_jobs.models import (
     DocumentJobCallbackMessage,
     DocumentJobEventRecord,
     DocumentJobRecord,
+    DocumentJobStageLeaseSubphase,
     DocumentJobTranslationBatchRecord,
+)
+from app.domains.document_jobs.stage_lease import (
+    StageLeaseClaimResult,
+    claim_stage_lease,
+    merge_stage_lease_payload,
+    release_stage_lease,
+    renew_stage_lease,
 )
 from app.domains.document_jobs.delivery_state import (
     backfill_document_job_state_payload, document_job_index_columns, document_job_state_columns,
@@ -260,6 +269,8 @@ class SqliteDocumentJobRepository:
         require_no_prepared_result: bool = False, expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
         pending_events: PendingJobEvents = (),
+        expected_stage_lease_token: str | None = None,
+        keep_stage_lease: bool = False,
         **patch: Any,
     ) -> DocumentJobRecord | None:
         ensure_generation_ledger_not_patched(patch)
@@ -268,22 +279,118 @@ class SqliteDocumentJobRepository:
                                    expected_retry_count=expected_retry_count,
                                    expected_document_ir_file_id=expected_document_ir_file_id,
                                    require_no_prepared_result=require_no_prepared_result,
-                                   expected_prepared_result_file_id=expected_prepared_result_file_id):
+                                   expected_prepared_result_file_id=expected_prepared_result_file_id,
+                                   expected_stage_lease_token=expected_stage_lease_token):
                 return None
             if patch.get("status") == "succeeded" and existing.timeout_at is not None and existing.timeout_at <= utc_now():
                 return None
-            updated = patched_job(existing, patch, preview_contribution=preview_contribution)
+            updated = patched_job(
+                existing,
+                patch,
+                preview_contribution=preview_contribution,
+                keep_stage_lease=keep_stage_lease,
+            )
             self._write_job(connection, updated)
             self._write_pending_events(connection, updated, pending_events)
+            return updated
+
+    def _write_stage_lease_payload(
+        self,
+        connection: Any,
+        job_id: str,
+        raw_payload: dict[str, Any],
+        updated: DocumentJobRecord,
+    ) -> None:
+        serialized = json.dumps(merge_stage_lease_payload(raw_payload, updated), ensure_ascii=False)
+        connection.execute(
+            "UPDATE document_jobs SET payload = ? WHERE job_id = ?",
+            (serialized, job_id),
+        )
+
+    def claim_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str | None = None,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> StageLeaseClaimResult:
+        with self._locked_payload(job_id) as (connection, raw_payload):
+            existing = hydrate_job_from_payload(raw_payload)
+            result = claim_stage_lease(
+                existing,
+                expected_generation=expected_generation,
+                allowed_stages=allowed_stages,
+                subphase=subphase,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                ttl_seconds=ttl_seconds,
+                now=now,
+            )
+            if result.acquired:
+                self._write_stage_lease_payload(connection, job_id, raw_payload, result.job)
+            return result
+
+    def renew_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> DocumentJobRecord | None:
+        with self._locked_payload(job_id) as (connection, raw_payload):
+            existing = hydrate_job_from_payload(raw_payload)
+            updated = renew_stage_lease(
+                existing,
+                expected_generation=expected_generation,
+                allowed_stages=allowed_stages,
+                subphase=subphase,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                ttl_seconds=ttl_seconds,
+                now=now,
+            )
+            if updated is not None:
+                self._write_stage_lease_payload(connection, job_id, raw_payload, updated)
+            return updated
+
+    def release_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_token: str,
+    ) -> DocumentJobRecord | None:
+        with self._locked_payload(job_id) as (connection, raw_payload):
+            existing = hydrate_job_from_payload(raw_payload)
+            updated = release_stage_lease(
+                existing,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+            )
+            if updated is not None:
+                self._write_stage_lease_payload(connection, job_id, raw_payload, updated)
             return updated
 
     def prepare_document_job_result(
         self, job_id: str, *, expected_retry_count: int, expected_document_ir_file_id: str,
         candidate: DocumentFileRecord,
+        expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord | None:
         with self._locked_job(job_id) as (connection, existing):
             updated = prepare_result(existing, expected_retry_count=expected_retry_count,
-                                     expected_document_ir_file_id=expected_document_ir_file_id, candidate=candidate)
+                                     expected_document_ir_file_id=expected_document_ir_file_id,
+                                     candidate=candidate,
+                                     expected_stage_lease_token=expected_stage_lease_token)
             if updated is not None:
                 self._write_job(connection, updated)
             return updated
@@ -673,6 +780,26 @@ class SqliteDocumentJobCallbackMessageStore:
                 updated_at=updated_at,
                 now=now,
                 explicit_attempts=attempts,
+            ),
+        )
+
+    def release_callback_message_lease(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._transition_message(
+            message_id,
+            lambda current: release_callback_message_lease_state(
+                current,
+                updated_at=updated_at,
+                expected_lease_owner=expected_lease_owner,
+                expected_lease_token=expected_lease_token,
+                expected_attempts=expected_attempts,
             ),
         )
 

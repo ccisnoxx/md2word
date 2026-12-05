@@ -224,8 +224,14 @@ class WordResultFinalizer:
                 verify_report(job, record, file_repository=self.file_repository,
                               file_service=self.file_service, job_repository=self.job_repository)
             return record
+        list_for_job = getattr(self.file_repository, "list_document_files_for_job", None)
+        job_files = (
+            list_for_job(job.id, file_types=("generated_word",))
+            if callable(list_for_job)
+            else self.file_repository.list_document_files()
+        )
         candidates = [
-            file for file in self.file_repository.list_document_files()
+            file for file in job_files
             if (file.tenant_id, file.company_id, file.job_id) == (job.tenant_id, job.company_id, job.id)
             and file.file_type == "generated_word" and file.status == "uploaded"
             and "document_job_result_protocol" not in file.metadata

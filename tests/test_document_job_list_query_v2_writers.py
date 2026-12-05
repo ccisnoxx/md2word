@@ -161,6 +161,71 @@ class SqliteV2WriterTests(TestCase):
         with self.backend.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0], 1)
 
+    def test_stage_lease_claim_renew_release_keep_projection_and_ledger_intact(self):
+        source = self.files.create_document_file(file_record("source", file_type="source_pdf", mime_type="application/pdf"))
+        current = self.jobs.create_document_job(job_record(status="succeeded", stage="completed", result_file_id="missing-result"))
+        submission = NewGenerationSubmission(
+            request_id=str(uuid4()),
+            actor_id="U",
+            note="保留账本与投影",
+            expected_source=observed_review_source(current, None),
+            expected_request_snapshot_sha256=digest(current.request_snapshot),
+            source_file=source,
+            audit_id="audit-stage-lease",
+            trace_id="trace-stage-lease",
+        )
+        self.jobs.accept_document_job_new_generation("job", submission=submission, max_manual_generations=3)
+        self.jobs.update_document_job("job", status="running", stage="rendering")
+        before_row = self.assert_job_projection()
+        before_raw = json.loads(before_row["payload"])
+        before_ledger = before_raw[GENERATION_REQUESTS_ENVELOPE]
+        before_storage = tuple(before_row[column] for column in JOB_STORAGE_COLUMNS)
+
+        claimed = self.jobs.claim_document_job_stage_lease(
+            "job",
+            expected_generation=1,
+            allowed_stages={"rendering"},
+            subphase="rendering",
+            lease_owner="worker-a",
+            ttl_seconds=60,
+            now=NOW,
+        )
+        self.assertTrue(claimed.acquired)
+        self.assertIsNotNone(claimed.lease)
+        after_claim = self.assert_job_projection()
+        self.assertEqual(tuple(after_claim[column] for column in JOB_STORAGE_COLUMNS), before_storage)
+        self.assertEqual(after_claim["updated_at"], before_row["updated_at"])
+        self.assertEqual(json.loads(after_claim["payload"])[GENERATION_REQUESTS_ENVELOPE], before_ledger)
+
+        renewed = self.jobs.renew_document_job_stage_lease(
+            "job",
+            expected_generation=1,
+            allowed_stages={"rendering", "quality_checking", "uploading"},
+            subphase="rendering",
+            lease_owner="worker-a",
+            lease_token=claimed.lease.lease_token,
+            ttl_seconds=60,
+            now=NOW + timedelta(seconds=20),
+        )
+        self.assertIsNotNone(renewed)
+        after_renew = self.assert_job_projection()
+        self.assertEqual(tuple(after_renew[column] for column in JOB_STORAGE_COLUMNS), before_storage)
+        self.assertEqual(after_renew["updated_at"], before_row["updated_at"])
+        self.assertEqual(json.loads(after_renew["payload"])[GENERATION_REQUESTS_ENVELOPE], before_ledger)
+
+        released = self.jobs.release_document_job_stage_lease(
+            "job",
+            lease_owner="worker-a",
+            lease_token=claimed.lease.lease_token,
+        )
+        self.assertIsNotNone(released)
+        after_release = self.assert_job_projection()
+        self.assertEqual(tuple(after_release[column] for column in JOB_STORAGE_COLUMNS), before_storage)
+        self.assertEqual(after_release["updated_at"], before_row["updated_at"])
+        self.assertEqual(json.loads(after_release["payload"])[GENERATION_REQUESTS_ENVELOPE], before_ledger)
+        self.assertIsNone(json.loads(after_release["payload"])["stage_lease"])
+        self.assertEqual(json.loads(after_release["payload"])["stage_lease_sequence"], 1)
+
     def test_review_write_failure_rolls_back_history_payload_and_projection(self):
         self.jobs.create_document_job(job_record())
         before = self.assert_job_projection()
@@ -299,6 +364,89 @@ class MysqlV2WriterShapeTests(TestCase):
                 repository.query_document_jobs(DocumentJobListQuery("T", "C", as_of=NOW))
         self.assertEqual([sql for sql, _ in connection.sql], ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"])
         self.assertEqual((connection.commits, connection.rollbacks, connection.closes), (0, 1, 1))
+
+    def test_stage_lease_updates_payload_only_and_preserves_ledger_and_projection(self):
+        from app.domains.document_jobs.new_generation import accept_new_generation
+
+        source = file_record("source", file_type="source_pdf", mime_type="application/pdf")
+        base_job = job_record(status="succeeded", stage="completed", result_file_id="missing-result")
+        submission = NewGenerationSubmission(
+            request_id=str(uuid4()),
+            actor_id="U",
+            note="验证 MySQL 租约保真账本",
+            expected_source=observed_review_source(base_job, None),
+            expected_request_snapshot_sha256=digest(base_job.request_snapshot),
+            source_file=source,
+            audit_id="audit-mysql-v2-sl",
+            trace_id="trace-mysql-v2-sl",
+        )
+        next_job, entry = accept_new_generation(
+            base_job,
+            submission,
+            current_files={source.id: source},
+            max_manual_generations=3,
+            now=NOW,
+        )
+        running_job = next_job.model_copy(update={"status": "running", "stage": "rendering"})
+        raw = {
+            **running_job.model_dump(mode="json"),
+            GENERATION_REQUESTS_ENVELOPE: {submission.request_id: entry.model_dump(mode="json")},
+            "unknown_raw": {"keep": True},
+        }
+        raw_json = json.dumps(raw, ensure_ascii=False)
+        before_storage = document_job_list_storage_from_raw(raw_json)
+        connection = FakeMysqlConnection(raw_json)
+        repository = MysqlDocumentJobRepository(self.backend(connection))
+
+        claimed = repository.claim_document_job_stage_lease(
+            "job",
+            expected_generation=1,
+            allowed_stages={"rendering"},
+            subphase="rendering",
+            lease_owner="worker-mysql",
+            ttl_seconds=60,
+            now=NOW,
+        )
+        self.assertTrue(claimed.acquired)
+        self.assertIsNotNone(claimed.lease)
+        select_sql, _ = connection.sql[-2]
+        update_sql, update_params = connection.sql[-1]
+        self.assertIn("FOR UPDATE", select_sql.upper())
+        self.assertEqual(" ".join(update_sql.split()), "UPDATE document_jobs SET payload = %s WHERE job_id = %s")
+        updated_raw = json.loads(update_params[0])
+        self.assertEqual(updated_raw[GENERATION_REQUESTS_ENVELOPE], raw[GENERATION_REQUESTS_ENVELOPE])
+        self.assertEqual(updated_raw["unknown_raw"], {"keep": True})
+        self.assertEqual(document_job_list_storage_from_raw(update_params[0]), before_storage)
+
+        connection.payload = update_params[0]
+        renewed = repository.renew_document_job_stage_lease(
+            "job",
+            expected_generation=1,
+            allowed_stages={"rendering", "quality_checking", "uploading"},
+            subphase="rendering",
+            lease_owner="worker-mysql",
+            lease_token=claimed.lease.lease_token,
+            ttl_seconds=60,
+            now=NOW + timedelta(seconds=15),
+        )
+        self.assertIsNotNone(renewed)
+        renew_sql, renew_params = connection.sql[-1]
+        self.assertEqual(" ".join(renew_sql.split()), "UPDATE document_jobs SET payload = %s WHERE job_id = %s")
+        self.assertEqual(json.loads(renew_params[0])[GENERATION_REQUESTS_ENVELOPE], raw[GENERATION_REQUESTS_ENVELOPE])
+        self.assertEqual(document_job_list_storage_from_raw(renew_params[0]), before_storage)
+
+        connection.payload = renew_params[0]
+        released = repository.release_document_job_stage_lease(
+            "job",
+            lease_owner="worker-mysql",
+            lease_token=claimed.lease.lease_token,
+        )
+        self.assertIsNotNone(released)
+        release_sql, release_params = connection.sql[-1]
+        self.assertEqual(" ".join(release_sql.split()), "UPDATE document_jobs SET payload = %s WHERE job_id = %s")
+        self.assertIsNone(json.loads(release_params[0])["stage_lease"])
+        self.assertEqual(json.loads(release_params[0])[GENERATION_REQUESTS_ENVELOPE], raw[GENERATION_REQUESTS_ENVELOPE])
+        self.assertEqual(document_job_list_storage_from_raw(release_params[0]), before_storage)
 
 
 class SqliteV2PublishedWriterTests(TestCase):

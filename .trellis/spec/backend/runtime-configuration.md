@@ -130,6 +130,10 @@ client = MinerUClient(api_token=config.api_token, user_token=config.uid or "", .
   - `ORPHAN_RECONCILIATION_GRACE_SECONDS`（默认 `3600`，范围 `0..31536000`）：孤儿扫描与对账默认宽限期，防误删正在写入的临时产物。
   - `CANCELLATION_SETTLEMENT_ALERT_AFTER_SECONDS`（默认 `600`，范围 `10..86400`）：取消任务停留在 `pending_settlement` 超期触发 `/health/ops-alerts` 告警阈值。
   - `STARTUP_RECOVERY_MODE`（默认 `"background"`，可选 `"background" | "blocking" | "disabled"`）、`STARTUP_RECOVERY_GATE_READY`（默认 `false`，按部署显式开启）、`STARTUP_RECOVERY_LOCK_TTL_SECONDS`（默认 `120`，范围 `10..3600`）、`STARTUP_RECOVERY_COOLDOWN_SECONDS`（默认 `30`，范围 `0..600`，`0` 关闭）与 `STARTUP_RECOVERY_SHUTDOWN_TIMEOUT_SECONDS`（默认 `10.0`，范围 `1.0..60.0`）：控制启动恢复执行方式、集群防重租约与成功冷却、API 停机协作退出宽限期及是否将未就绪纳入 `/health/ready` 阻断项；`/health/live` 恒返回 200。
+- **第二批 B：DocumentJob 主任务阶段执行租约与防饿死续投配置（`app/core/config.py` / `app/core/startup_guard.py` / `.env.example`）**：
+  - `DOCUMENT_JOB_STAGE_LEASE_SECONDS`（默认 `90`，范围 `15..900`）：单阶段执行租约 TTL（秒），控制 Worker 异常退出后的最长接管等待窗口。
+  - `DOCUMENT_JOB_STAGE_LEASE_RENEW_INTERVAL_SECONDS`（默认 `30`，范围 `0..300`）：后台心跳续租间隔（秒），设为 `0` 时关闭后台心跳线程；非零时在 `Settings` 构造期强制校验严格小于 `DOCUMENT_JOB_STAGE_LEASE_SECONDS`。
+  - `DOCUMENT_JOB_STAGE_LEASE_RETRY_MAX_DELAY_SECONDS`（默认 `30`，范围 `5..300`）：Celery 命中活跃阶段租约让出后的单次续投延时上限（秒）；三项配置均纳入 `build_sanitized_startup_config_summary()` 脱敏启动摘要。测试：`tests/test_document_job_stage_lease.py`、`tests/test_startup_config_guard.py`。
 
 ## API 初始化和 Worker 装配
 

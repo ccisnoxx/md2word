@@ -447,6 +447,55 @@ class FileUploadService:
             prefix=bytes(prefix),
         )
 
+    def verify_result_candidate_object(self, record: DocumentFileRecord) -> str | None:
+        """核验未选定结果候选的底层物理对象完整性并提取真实存储 ETag；任一条件不满足返回 None。"""
+
+        now = utc_now()
+        if record.deletion_claim is not None or record.expires_at is None:
+            return None
+        expires_at = record.expires_at if record.expires_at.tzinfo is not None else record.expires_at.replace(tzinfo=now.tzinfo)
+        if expires_at <= now:
+            return None
+        try:
+            if record.storage_provider == "s3":
+                client = self._s3_client()
+                response = client.get_object(Bucket=record.bucket, Key=record.object_key)
+                body = response["Body"]
+                digest = hashlib.sha256()
+                size_bytes = 0
+                try:
+                    iter_chunks = getattr(body, "iter_chunks", None)
+                    if callable(iter_chunks):
+                        for chunk in iter_chunks(chunk_size=_STREAM_CHUNK_BYTES):
+                            if chunk:
+                                digest.update(chunk)
+                                size_bytes += len(chunk)
+                    else:
+                        while chunk := body.read(_STREAM_CHUNK_BYTES):
+                            digest.update(chunk)
+                            size_bytes += len(chunk)
+                finally:
+                    close = getattr(body, "close", None)
+                    if callable(close):
+                        close()
+                if size_bytes != record.size_bytes or f"sha256:{digest.hexdigest()}" != record.checksum_sha256:
+                    return None
+                raw_etag = response.get("ETag") if isinstance(response, dict) else None
+                if not raw_etag:
+                    head_object = getattr(client, "head_object", None)
+                    if callable(head_object):
+                        head_resp = head_object(Bucket=record.bucket, Key=record.object_key)
+                        raw_etag = head_resp.get("ETag") if isinstance(head_resp, dict) else None
+                normalized_etag = str(raw_etag).strip('"') if raw_etag else ""
+                return normalized_etag or None
+
+            measurement = self.measure_file_content(record)
+            if measurement.size_bytes != record.size_bytes or measurement.checksum_sha256 != record.checksum_sha256:
+                return None
+            return measurement.checksum_sha256
+        except Exception:
+            return None
+
     def export_file_to_path(self, record: DocumentFileRecord, target_path: Path) -> tuple[int, str]:
         """按 1 MiB 分块将 document_file 流式导出到目标路径，并同步返回 (size_bytes, sha256)。"""
 

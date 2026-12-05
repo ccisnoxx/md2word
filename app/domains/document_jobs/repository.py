@@ -16,8 +16,10 @@ from app.domains.document_jobs.models import (
     DocumentJobCallbackMessage,
     DocumentJobEventRecord,
     DocumentJobRecord,
+    DocumentJobStageLeaseSubphase,
     DocumentJobTranslationBatchRecord,
 )
+from app.domains.document_jobs.stage_lease import StageLeaseClaimResult
 
 if TYPE_CHECKING:
     from app.domains.document_jobs.list_query import DocumentJobListQuery, DocumentJobListResult
@@ -263,12 +265,47 @@ class DocumentJobRepositoryProtocol(Protocol):
         expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
         pending_events: PendingJobEvents = (),
+        expected_stage_lease_token: str | None = None,
+        keep_stage_lease: bool = False,
         **patch: Any,
+    ) -> DocumentJobRecord | None: ...
+
+    def claim_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str | None = None,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> StageLeaseClaimResult: ...
+    def renew_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> DocumentJobRecord | None: ...
+    def release_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_token: str,
     ) -> DocumentJobRecord | None: ...
 
     def prepare_document_job_result(
         self, job_id: str, *, expected_retry_count: int,
         expected_document_ir_file_id: str, candidate: DocumentFileRecord,
+        expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord | None: ...
     def retry_document_job(
         self,
@@ -336,6 +373,15 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         lease_expires_at: Any,
         updated_at: Any,
         now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
+    def release_callback_message_lease(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
     ) -> DocumentJobCallbackMessage | None: ...
     def mark_callback_message_processed(
         self,

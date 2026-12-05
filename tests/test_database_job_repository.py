@@ -569,6 +569,12 @@ class _FakeMysqlCursor:
         for table, primary_key in (("document_jobs", "job_id"), ("document_files", "file_id")):
             if normalized.startswith(f"update {table} set payload"):
                 if table == "document_jobs":
+                    if "status =" not in normalized:
+                        # 阶段租约心跳与释放仅原地更新 payload，不触碰状态列、updated_at 与 list_query_v2 投影列。
+                        payload, record_id = params
+                        self.database.document_jobs[record_id]["payload"] = payload
+                        self._rows = []
+                        return
                     if "created_at =" in normalized:
                         payload, created_at, updated_at, *state_values, record_id = params
                         self.database.document_jobs[record_id].update(created_at=created_at, updated_at=updated_at)

@@ -135,6 +135,7 @@ class DocumentJobMinerUUpload(BaseModel):
 
 
 DocumentJobDeletionState = Literal["active", "delete_requested", "deleting", "delete_failed", "deleted"]
+DocumentJobStageLeaseSubphase = Literal["mineru_upload", "mineru_download", "ir_converting", "rendering"]
 DocumentJobDeletionItemStatus = Literal["pending", "deleting", "deleted", "already_missing", "kept", "failed"]
 DocumentJobDeletionKeepCategory = Literal[
     "already_deleted",
@@ -222,6 +223,20 @@ class DocumentJobCancellationSettlement(BaseModel):
     propagation_actions: list[DocumentJobCancellationPropagationAction] = Field(default_factory=list)
 
 
+class DocumentJobStageLease(BaseModel):
+    """主任务单阶段执行租约与 fencing token（仅内部持久化，不对外暴露）。"""
+
+    generation: int = Field(ge=0)
+    stage: DocumentJobStage
+    subphase: DocumentJobStageLeaseSubphase
+    lease_owner: str
+    lease_token: str
+    fencing_token: int = Field(ge=1)
+    acquired_at: datetime
+    heartbeat_at: datetime
+    expires_at: datetime
+
+
 class DocumentJobRecord(BaseModel):
     """一次 PDF 到 Word 业务任务；P0 先只作为 metadata 权威记录。"""
 
@@ -283,6 +298,8 @@ class DocumentJobRecord(BaseModel):
     translation_qa_reviewed_by: str | None = None
     translation_qa_reviewed_at: datetime | None = None
     request_snapshot: dict[str, Any] = Field(default_factory=dict)
+    stage_lease: DocumentJobStageLease | None = None
+    stage_lease_sequence: int = Field(default=0, ge=0)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -337,6 +354,14 @@ class DocumentJobRecord(BaseModel):
             if ((self.status == "succeeded" or self.result_file_id is not None)
                     and self.result_file_id != receipt.file.id):
                 raise ValueError("任务主件与选定的结果凭据不一致。")
+        lease = self.stage_lease
+        if lease is not None:
+            if self.status != "running":
+                raise ValueError("阶段执行租约仅能保留在 running 状态。")
+            if lease.generation != self.retry_count:
+                raise ValueError("阶段执行租约代数与当前代不一致。")
+            if lease.fencing_token > self.stage_lease_sequence:
+                raise ValueError("阶段执行租约 fencing_token 不能超过单调序号。")
         return self
 
 

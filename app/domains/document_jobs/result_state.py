@@ -25,6 +25,7 @@ def matches_current(
     job: DocumentJobRecord, *, allowed_statuses: set[str], allowed_stages: set[str],
     expected_retry_count: int | None = None, expected_document_ir_file_id: str | None = None,
     require_no_prepared_result: bool = False, expected_prepared_result_file_id: str | None = None,
+    expected_stage_lease_token: str | None = None,
 ) -> bool:
     if require_no_prepared_result and expected_prepared_result_file_id is not None:
         raise ValueError("结果空槽条件不能与凭据 ID 条件并用。")
@@ -37,6 +38,9 @@ def matches_current(
         and (not require_no_prepared_result or job.prepared_result is None)
         and (expected_prepared_result_file_id is None or (
             job.prepared_result is not None and job.prepared_result.file.id == expected_prepared_result_file_id
+        ))
+        and (expected_stage_lease_token is None or (
+            job.stage_lease is not None and job.stage_lease.lease_token == expected_stage_lease_token
         ))
     )
 
@@ -144,13 +148,15 @@ def lifecycle_job(
 def prepare_result(
     job: DocumentJobRecord, *, expected_retry_count: int,
     expected_document_ir_file_id: str, candidate: DocumentFileRecord,
+    expected_stage_lease_token: str | None = None,
 ) -> DocumentJobRecord | None:
     if not matches_current(job, allowed_statuses={"running"}, allowed_stages={"uploading"},
                            expected_retry_count=expected_retry_count,
-                           expected_document_ir_file_id=expected_document_ir_file_id):
+                           expected_document_ir_file_id=expected_document_ir_file_id,
+                           expected_stage_lease_token=expected_stage_lease_token):
         return None
     now = utc_now()
-    if job.timeout_at is not None and job.timeout_at <= now:
+    if job.timeout_at is not None and _normalize_utc(job.timeout_at) <= _normalize_utc(now):
         return None
     # 已选定的身份优先；迟到候选不能替换凭据，也不参与物化。
     if job.prepared_result is not None:
@@ -161,7 +167,7 @@ def prepare_result(
         raise ValueError("候选结果缺少当前代身份。")
     if candidate.metadata.get("document_ir_file_id") != job.document_ir_file_id:
         raise ValueError("候选结果不属于当前最终 IR。")
-    if candidate.expires_at is None or candidate.expires_at <= now:
+    if candidate.expires_at is None or _normalize_utc(candidate.expires_at) <= _normalize_utc(now):
         raise ValueError("候选结果已过期。")
     if (not isinstance(candidate.metadata.get("docx_quality"), dict)
             or not isinstance(candidate.metadata.get("source_integrity"), dict)
@@ -172,11 +178,11 @@ def prepare_result(
     validate_candidate_binding(job, candidate)
     receipt = DocumentJobPreparedResult(generation=job.retry_count,
                                       document_ir_file_id=expected_document_ir_file_id, file=candidate)
-    return patched_job(job, {"prepared_result": receipt, "updated_at": now})
+    return patched_job(job, {"prepared_result": receipt, "stage_lease": None, "updated_at": now})
 
 
 def patched_job(job: DocumentJobRecord, patch: dict[str, Any], *, preview_contribution: dict | None = None,
-                page_quality_contribution: dict | None = None) -> DocumentJobRecord:
+                page_quality_contribution: dict | None = None, keep_stage_lease: bool = False) -> DocumentJobRecord:
     if job.delivery_status == "published":
         patch = delivery_state_patch(job, patch, preview_contribution=preview_contribution,
                                      page_quality_contribution=page_quality_contribution)
@@ -242,6 +248,16 @@ def patched_job(job: DocumentJobRecord, patch: dict[str, Any], *, preview_contri
             and job.stage in result_stages and patch.get("stage", job.stage) in result_stages):
         # 同代恢复会重新经过 rendering；陈旧快照不能降低锁内最新记录的进度。
         patch = {**patch, "progress": max(job.progress, patch["progress"])}
+    next_status = patch.get("status", job.status)
+    next_stage = patch.get("stage", job.stage)
+    next_retry_count = patch.get("retry_count", job.retry_count)
+    if next_status != "running" or next_retry_count != job.retry_count:
+        patch = {**patch, "stage_lease": None}
+    elif "stage_lease" not in patch and job.stage_lease is not None and next_stage != job.stage:
+        if keep_stage_lease:
+            patch = {**patch, "stage_lease": job.stage_lease.model_copy(update={"stage": next_stage})}
+        else:
+            patch = {**patch, "stage_lease": None}
     updated = DocumentJobRecord.model_validate(job.model_copy(update=patch).model_dump(mode="python"))
     # 主键也是三 adapter 的锁/寻址身份，不能在锁住原记录时改写另一条记录。
     if updated.id != job.id:
@@ -276,6 +292,7 @@ def retry_job(
             **patch,
             "prepared_result": None,
             "cancellation_settlement": None,
+            "stage_lease": None,
             "failure_retry_count": counters.failure_retry_count + 1,
             "current_generation_retry_count": counters.current_generation_retry_count + 1,
             "manual_generation_count": counters.manual_generation_count,

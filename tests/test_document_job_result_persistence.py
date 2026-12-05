@@ -446,6 +446,43 @@ class DocumentJobResultPersistenceTests(TestCase):
         self.assertEqual(len({file.object_key for file in files}), len(files))
         return files
 
+    def test_concurrent_execute_job_is_blocked_by_stage_lease_without_duplicate_render(self):
+        for kind in ("file", "sqlite"):
+            with self.subTest(kind=kind), self._runtime(kind) as (
+                root, runtime, execution, job, client, headers,
+            ):
+                entered, release = Event(), Event()
+                original_write = runtime.file_upload_service._write_object
+                original_render = execution.rendering.word_renderer.render_to_result
+
+                def write(record, content):
+                    if current_thread().name.startswith("lease-holder") and record.file_type == "generated_word":
+                        entered.set()
+                        if not release.wait(15):
+                            raise RuntimeError("租约持有屏障等待超时。")
+                    return original_write(record, content)
+
+                with patch.object(runtime.file_upload_service, "_write_object", side_effect=write), patch.object(
+                    execution.rendering.word_renderer, "render_to_result", wraps=original_render,
+                ) as render_mock, ThreadPoolExecutor(max_workers=1, thread_name_prefix="lease-holder") as pool:
+                    holder = pool.submit(execution.execute_job, job.id)
+                    try:
+                        self.assertTrue(entered.wait(15))
+                        # 活跃 Stage Lease 未过期时，并发重投直接让出，绝不触发第二次渲染。
+                        yielded = execution.execute_job(job.id)
+                        self.assertEqual(yielded.status, "running")
+                        self.assertIsNotNone(yielded.stage_lease)
+                        self.assertEqual(render_mock.call_count, 1)
+                        release.set()
+                        result = holder.result(timeout=15)
+                    finally:
+                        release.set()
+                files = self._assert_result_bytes(runtime, result)
+                self.assertEqual(len(files), 1)
+                self.assertEqual(render_mock.call_count, 1)
+                self.assertFalse(any(event.event_type == "stage_failed" for event in
+                    runtime.document_job_event_repository.list_document_job_events(job.id)))
+
     def test_actual_render_upload_interleaving_selects_one_result_and_isolates_bytes(self):
         for kind in ("file", "sqlite"):
             for interrupted_winner in (False, True):
@@ -480,6 +517,13 @@ class DocumentJobResultPersistenceTests(TestCase):
                         late = pool.submit(execution.execute_job, job.id)
                         try:
                             self.assertTrue(entered.wait(15))
+                            # 模拟迟到 Worker 的阶段租约已过期，允许新 Worker 接管以验证 CON-102 并发双候选隔离。
+                            current_job = runtime.document_job_repository.get_document_job(job.id)
+                            self.assertIsNotNone(current_job.stage_lease)
+                            expired_lease = current_job.stage_lease.model_copy(
+                                update={"expires_at": utc_now() - timedelta(seconds=5)},
+                            )
+                            runtime.document_job_repository.update_document_job(job.id, stage_lease=expired_lease)
                             if interrupted_winner:
                                 with self.assertRaises(SimulatedProcessExit):
                                     execution.execute_job(job.id)
@@ -539,8 +583,14 @@ class DocumentJobResultPersistenceTests(TestCase):
                     # 恢复可能补写报告类产物；本测试只约束主 DOCX 不被重写。
                     word_writes = [call for call in write.call_args_list if call.args[0].file_type == "generated_word"]
                     files = self._assert_result_bytes(restarted, result)
-                    if point in {"receipt", "materialized"}:
-                        self.assertEqual(result.result_file_id, before.prepared_result.file.id)
+                    if point in {"object", "receipt", "materialized"}:
+                        # 决策 2B-1：point="object" 物理对象与全套证据均完整，经 6 步核验后零重渲染安全复用。
+                        expected_file_id = (
+                            before.prepared_result.file.id
+                            if point in {"receipt", "materialized"}
+                            else before_files[0].id
+                        )
+                        self.assertEqual(result.result_file_id, expected_file_id)
                         render.assert_not_called()
                         self.assertEqual(word_writes, [])
                         self.assertEqual(len(files), 1)

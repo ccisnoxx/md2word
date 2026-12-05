@@ -155,3 +155,16 @@ if job.retry_count != generation or job.status != "running":
 - `cancel_job` 在 CAS 置 `canceled` 后必须同步执行三层动作：对任务队列发送软撤回（`terminate=False`）、原子取消本代全部 `pending`/`queued` 翻译批次并撤回其队列任务、诚实识别在途 `running` 翻译批次与 MinerU `parsing` 批次（依 `provider_cancellation_semantics.py` 遵守 MinerU 不支持远端取消的事实，不伪造上游 cancel 调用）。
 - 无在途外部工作时立即落盘 `cancellation_settlement.state="settled"` 并写 `job_cancellation_settled`；存在在途外部工作时落盘 `state="pending_settlement"` / `external_work_may_continue=true` 并写 `job_cancel_external_work_may_continue` 告警。
 - 当 MinerU 轮询检查、流式下载分块中断、迟到回调被忽略，或全部在途翻译批次在分片检查点/返回后收敛为非 `running` 终态时，统一经 `DocumentJobLifecycle.settle_cancellation_if_ready` 自动推进为 `settled`。测试：`tests/test_document_job_cancellation_settlement.py`。
+
+### 8.10 阶段执行互斥租约、Celery 防饿死与 CON-102 `point="object"` 演进合同（第二批 B / 决策 2B-1）
+
+- **四阶段有界互斥与全链路 Fencing**：
+  - `mineru_upload`（仅覆盖无 `mineru_batch_id` 时的导出与批量提交；抢锁失败立即返回，严禁跌落轮询；写回 `batch_id` 原子清租约，远端等待解析期间零持锁）、`mineru_download`（轮询下载与回调下载共享互斥；下载流 `should_cancel` 并入 `guard.lease_lost.is_set()`；回调遇活跃租约让出时经 `release_callback_message_lease` 回退 `pending` 且 `execute_job` 不跌落 `run_parse`）、`ir_converting`（翻译分支在提交 `source_document_ir_file_id` 并清空租约、**退出 `StageLeaseGuard` 之后**再同步调用 `start_generation` 杜绝重入死锁）与 `rendering`（覆盖 `rendering -> quality_checking -> uploading` 至 `prepare_document_job_result` 原子清租约；最终 `finish_prepared_result` 在退出 `StageLeaseGuard` 后幂等执行）。
+  - 全部租约内状态推进、对象/页级降级写回、`prepare_document_job_result` 及 `mark_failed` / `fail_stage_attempt` 异常收口均校验 `expected_stage_lease_token`，确保租约过期被新 Worker 接管后僵尸 Worker 绝不可误杀新持有者；控制面 `mark_timed_out` / `cancel` 不传 token 保持抢占。
+- **Celery 崩溃防饿死续投与恢复联动**：
+  - `app/workers/document_tasks.py::stage_lease_retry_countdown()` 在任务因活跃阶段租约让出时返回有界 `countdown` 触发 `_task.retry(countdown=...)`（不递增业务 `retry_count`）；租约刚过期（`expires_at <= now`）返回 `1s` 立即接管；`timeout_at is None` 受有界重试上限保护；`run_document_job` 观察到 `running` 且 `timeout_at <= now` 时主动调用 `mark_job_timed_out()` 收口终态。
+  - `recovery.py::_is_stale_active_job()` 联动 `stage_lease`：活跃未过期租约不判 stale，已过期租约立即判 stale 加速接管。
+- **CON-102 `point="object"` 授权演进（决策 2B-1：R3 候选产物 6 步核验复用）**：
+  - `render_execution.py::build_result_artifact_identity_key()` 基于代次、最终 `ir_file`（降级替换 IR 后重算）、实际物化 `template_docx` / `layout_config` / `symbol_rules` / `logo` 字节哈希、`layout_strategy`、`wide_table_landscape_enabled`、`image_budget`、`resources_publishable`、`legacy_internal_only` 与 `renderer_implementation_sha256` 计算 `metadata["artifact_identity_key"]` 写入候选元数据。
+  - 在 `StageLeaseGuard` 内、资源解析之后且 `recovery_from` 回退之前，按 `list_document_files_for_job(job.id, file_types=("generated_word",))` 检查同代未物化候选，严格执行 6 步核验：（1）`FileUploadService.verify_result_candidate_object()` 校验未过期/无 `deletion_claim`/完整字节摘要并提取真实存储 `ETag`（S3 优先同次 `get_object` 响应，缺时试 `head_object`，缺失返回 `None`）；（2）核对 `template_version_id` 与质量证据字段；（3）`ensure_renderer_integrity()`；（4）`verify_report(...)` 必须返回非 `None`；（5）`read_private_provenance()` 核对 `publication-render/v1`、IR 与 `renderer` 实现一致；（6）`validate_candidate_binding()`。
+  - 6 步全通过则跳过重渲染且不发虚假 `recovery_from` 回退事件，直接 `prepare_document_job_result` → 退出租约后 `finish_prepared_result` 物化完成；任一步失败安全回退正常重渲染并生成新 `file_id`。`point="pending"`（无物理对象）、CON-102 落选候选不可见/下载 409 与独立对象路径字节隔离不变式均保持不变。测试：`tests/test_document_job_stage_lease.py`、`tests/test_document_job_result_persistence.py`。

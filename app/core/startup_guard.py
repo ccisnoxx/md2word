@@ -274,4 +274,7 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "startup_recovery_lock_ttl_seconds": settings.startup_recovery_lock_ttl_seconds,
         "startup_recovery_cooldown_seconds": settings.startup_recovery_cooldown_seconds,
         "startup_recovery_shutdown_timeout_seconds": settings.startup_recovery_shutdown_timeout_seconds,
+        "document_job_stage_lease_seconds": settings.document_job_stage_lease_seconds,
+        "document_job_stage_lease_renew_interval_seconds": settings.document_job_stage_lease_renew_interval_seconds,
+        "document_job_stage_lease_retry_max_delay_seconds": settings.document_job_stage_lease_retry_max_delay_seconds,
     }

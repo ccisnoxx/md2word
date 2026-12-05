@@ -125,3 +125,35 @@ def finish_callback_message_state(
     return DocumentJobCallbackMessage.model_validate(
         current.model_copy(update=patch).model_dump(mode="python")
     )
+
+
+def release_callback_message_lease_state(
+    current: DocumentJobCallbackMessage,
+    *,
+    updated_at: datetime,
+    expected_lease_owner: str | None = None,
+    expected_lease_token: str | None = None,
+    expected_attempts: int | None = None,
+) -> DocumentJobCallbackMessage | None:
+    """在持久化序列化点内按租约凭据将 running 态回调释放回可重放 pending，绝不触碰终态。"""
+
+    if current.status != "running":
+        return None
+    if expected_lease_owner is not None and current.lease_owner != expected_lease_owner:
+        return None
+    if expected_lease_token is not None and current.lease_token != expected_lease_token:
+        return None
+    if expected_attempts is not None and current.attempts != expected_attempts:
+        return None
+    return DocumentJobCallbackMessage.model_validate(
+        current.model_copy(
+            update={
+                "status": "pending",
+                "lease_owner": None,
+                "lease_token": None,
+                "leased_at": None,
+                "lease_expires_at": None,
+                "updated_at": updated_at,
+            }
+        ).model_dump(mode="python")
+    )

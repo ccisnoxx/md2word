@@ -31,6 +31,7 @@ from app.domains.document_jobs.repository import (
     DocumentJobEventRepositoryProtocol,
     DocumentJobRepositoryProtocol,
 )
+from app.domains.document_jobs.stage_lease import to_utc
 from app.domains.document_jobs.workflow import ACTIVE_DOCUMENT_JOB_STATUSES, TERMINAL_DOCUMENT_JOB_STATUSES
 from app.domains.files.cleanup_lock import (
     FileRetentionCleanupLockRecord,
@@ -743,7 +744,11 @@ class DocumentJobRecoveryService:
     def _is_stale_active_job(self, job: DocumentJobRecord | None) -> bool:
         if job is None or job.archived_at is not None or job.status not in ACTIVE_DOCUMENT_JOB_STATUSES:
             return False
-        age_seconds = max(0, int((utc_now() - job.updated_at).total_seconds()))
+        now = to_utc(utc_now())
+        if job.stage_lease is not None:
+            # 活跃未过期阶段租约说明另有 Worker 正在执行，不误判 stale；已过期租约立即可恢复接管。
+            return to_utc(job.stage_lease.expires_at) <= now
+        age_seconds = max(0, int((now - to_utc(job.updated_at)).total_seconds()))
         return age_seconds >= DOCUMENT_JOB_RECOVERY_STALE_SECONDS
 
     def _record_event(
