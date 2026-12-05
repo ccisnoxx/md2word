@@ -696,3 +696,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 83: 修复 resource_identity.py 渲染器指纹不稳定问题
+
+**Date**: 2026-12-06
+**Task**: 修复 resource_identity.py 渲染器指纹不稳定问题
+**Branch**: `main`
+
+### Summary
+
+将 renderer_implementation_identity 从受 CPython marshal v4 FLAG_REF 引用计数、PYTHONHASHSEED（frozenset 顺序）和 co_filename 影响的哈希改为基于规范化 CodeType 结构的确定性 SHA-256，并在首次计算前预加载 app.services.renderer 与 app.conversion.docx_rules 全部子模块消除冷/热进程漂移；补充 tests/test_renderer_resource_identity.py（3/3 通过），同进程联合验证 test_lease_fencing_and_shutdown_hardening_batch1.py + test_document_job_stage_lease.py（41/41 通过）及发布/渲染证据测试（11/11 通过），不涉及 DDL，未 push。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `4d4693bd` | (see git log) |
+
+### Status
+
+[OK] **Completed**
