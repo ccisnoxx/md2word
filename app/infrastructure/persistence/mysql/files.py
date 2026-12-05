@@ -13,7 +13,8 @@ from app.domains.files.repository import DocumentFileReaderProtocol
 from app.domains.document_jobs.list_query import document_file_review_storage_from_raw
 from app.infrastructure.persistence.mysql.backend import MysqlPersistenceBackend
 from app.domains.files.result_registration import (
-    document_file_index_columns, expired_file, materialized_file, normalize_document_file_object_key,
+    document_file_index_columns, expired_file, json_string_like_patterns, materialized_file,
+    normalize_document_file_object_key,
     patched_file, ensure_file_mutation_allowed,
     reserved_file_deletion, reclaimed_file_deletion, finished_file_deletion,
     ensure_new_file_identity, ensure_result_descriptor_matches,
@@ -78,10 +79,44 @@ class MysqlDocumentFileRepository:
 
     def _is_protected(self, connection: Any, file_id: str) -> bool:
         # 写路径调用者已持有文件行锁；其首个一致读不能移到取锁之前。
+        # 使用单字符 ESCAPE '!' 预筛并始终对命中行执行 json.loads 校验，保留损坏 JSON 必抛异常回滚契约。
+        patterns = json_string_like_patterns(file_id)
+        like_clause = " OR ".join("protected_file_ids LIKE %s ESCAPE '!'" for _ in patterns)
         with connection.cursor() as cursor:
-            cursor.execute("SELECT protected_file_ids FROM document_job_publications")
+            cursor.execute(
+                f"SELECT protected_file_ids FROM document_job_publications "
+                f"WHERE result_file_id = %s OR source_file_id = %s OR {like_clause}",
+                (file_id, file_id, *patterns),
+            )
             rows = cursor.fetchall()
         return any(file_id in json.loads(row["protected_file_ids"]) for row in rows)
+
+    def list_protected_file_ids(self, file_ids: Sequence[str]) -> set[str]:
+        """分批窄查受不可变发布保护的 file_id 子集，消除保留期与任务删除循环中的 O(F×P) 扫描。"""
+
+        unique_ids = tuple(dict.fromkeys(fid for fid in file_ids if fid))
+        if not unique_ids:
+            return set()
+        protected: set[str] = set()
+        with (self._read_connect or self.backend.connect)() as connection:
+            with connection.cursor() as cursor:
+                for offset in range(0, len(unique_ids), 100):
+                    chunk = unique_ids[offset : offset + 100]
+                    chunk_set = set(chunk)
+                    placeholders = ", ".join(["%s"] * len(chunk))
+                    patterns = tuple(dict.fromkeys(p for fid in chunk for p in json_string_like_patterns(fid)))
+                    like_clause = " OR ".join("protected_file_ids LIKE %s ESCAPE '!'" for _ in patterns)
+                    cursor.execute(
+                        f"SELECT protected_file_ids FROM document_job_publications "
+                        f"WHERE result_file_id IN ({placeholders}) "
+                        f"OR source_file_id IN ({placeholders}) "
+                        f"OR {like_clause}",
+                        (*chunk, *chunk, *patterns),
+                    )
+                    for row in cursor.fetchall():
+                        protected_ids = json.loads(row["protected_file_ids"])
+                        protected.update(chunk_set.intersection(protected_ids))
+        return protected
 
     def create_document_file(self, record: DocumentFileRecord) -> DocumentFileRecord:
         with self._locked_file(record.id) as (connection, existing):
@@ -112,6 +147,22 @@ class MysqlDocumentFileRepository:
                 cursor.execute("SELECT payload FROM document_files ORDER BY created_at, file_id")
                 rows = cursor.fetchall()
         return [DocumentFileRecord.model_validate_json(row["payload"]) for row in rows]
+
+    def sum_active_document_file_bytes(self) -> int:
+        """数据库端直接聚合非 deleted 文件元数据字节数，避免全表拉取与反序列化。"""
+
+        with self.backend.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COALESCE(SUM("
+                    "CASE WHEN CAST(JSON_EXTRACT(payload, '$.size_bytes') AS SIGNED) > 0 "
+                    "THEN CAST(JSON_EXTRACT(payload, '$.size_bytes') AS SIGNED) ELSE 0 END"
+                    "), 0) AS total_bytes "
+                    "FROM document_files "
+                    "WHERE COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')), 'pending_upload') != 'deleted'"
+                )
+                row = cursor.fetchone()
+        return int(row["total_bytes"]) if row is not None and row.get("total_bytes") is not None else 0
 
     def list_document_files_for_job(
         self,
@@ -158,20 +209,29 @@ class MysqlDocumentFileRepository:
     def list_document_files_by_normalized_object_keys(
         self,
         normalized_keys: Sequence[str],
+        *,
+        include_null_keys: bool = False,
     ) -> list[DocumentFileRecord]:
-        """按规范化 object_key 索引查重，替代发布预检中的全表扫描。"""
+        """按规范化 object_key 索引查重，可选包含历史未回填的 NULL 索引行。"""
 
         deduped = tuple(dict.fromkeys(normalize_document_file_object_key(key) for key in normalized_keys if key))
-        if not deduped:
+        if not deduped and not include_null_keys:
             return []
-        placeholders = ", ".join(["%s"] * len(deduped))
         with self.backend.connect() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    f"SELECT payload FROM document_files WHERE normalized_object_key IN ({placeholders}) "
-                    "ORDER BY created_at, file_id",
-                    deduped,
-                )
+                if deduped:
+                    placeholders = ", ".join(["%s"] * len(deduped))
+                    where = f"normalized_object_key IN ({placeholders})"
+                    if include_null_keys:
+                        where += " OR normalized_object_key IS NULL"
+                    cursor.execute(
+                        f"SELECT payload FROM document_files WHERE {where} ORDER BY created_at, file_id",
+                        deduped,
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT payload FROM document_files WHERE normalized_object_key IS NULL ORDER BY created_at, file_id"
+                    )
                 rows = cursor.fetchall()
         return [DocumentFileRecord.model_validate_json(row["payload"]) for row in rows]
 

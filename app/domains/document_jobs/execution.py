@@ -3,7 +3,6 @@ from __future__ import annotations
 # app/domains/document_jobs/execution.py: 提供 document_jobs Worker 投递端口和幂等执行骨架。
 
 import logging
-import io
 import json
 import os
 import tempfile
@@ -30,6 +29,7 @@ from app.domains.document_jobs.preview import DocumentJobPreviewService
 from app.domains.document_jobs.mineru_execution import MinerUExecution
 from app.domains.document_jobs.render_execution import WordRenderExecution
 from app.domains.document_jobs.stage_lease import StageLeaseGuard, has_active_stage_lease, to_utc
+from app.domains.files.result_registration import supports_keyword_argument
 from app.domains.document_jobs.table_value_column_sources import (
     ensure_table_value_mineru_result_current,
     export_table_value_mineru_result_to_path,
@@ -879,7 +879,7 @@ class DocumentJobExecutionService:
         image_assets: list[Any],
         image_file_ids: list[str],
     ) -> DocumentFileRecord | None:
-        """Package per-image render assets into one downloadable artifact for the job detail UI."""
+        """将图片渲染资产打包为落盘临时 ZIP 并流式登记为可下载产物，避免内存整包放大。"""
 
         if not image_assets:
             return None
@@ -900,35 +900,63 @@ class DocumentJobExecutionService:
                 for image_asset, image_file_id in zip(image_assets, image_file_ids, strict=True)
             ],
         }
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            for image_asset in image_assets:
-                archive.writestr(f"images/{image_asset.asset_id}_{image_asset.stored_name}", image_asset.content)
-        return self.file_service.register_generated_content(
-            tenant_id=job.tenant_id,
-            company_id=job.company_id,
-            job_id=job.id,
-            created_by=job.created_by,
-            file_type="image_assets_archive",
-            filename="image_assets.zip",
-            mime_type="application/zip",
-            content=buffer.getvalue(),
-            metadata={
-                "source_file_id": job.source_file_id,
-                "mineru_raw_result_file_id": raw_file.id,
-                "image_asset_count": len(image_assets),
-                "image_asset_file_ids": image_file_ids,
-                "retry_count": job.retry_count,
-            },
-        )
+        configured_tmp_dir = getattr(self.settings, "tmp_dir", None)
+        temp_parent: Path | None = None
+        if isinstance(configured_tmp_dir, (Path, str)):
+            candidate_dir = Path(configured_tmp_dir)
+            if candidate_dir.exists() and candidate_dir.is_dir():
+                temp_parent = candidate_dir
+        archive_metadata = {
+            "source_file_id": job.source_file_id,
+            "mineru_raw_result_file_id": raw_file.id,
+            "image_asset_count": len(image_assets),
+            "image_asset_file_ids": image_file_ids,
+            "retry_count": job.retry_count,
+        }
+        with tempfile.TemporaryDirectory(
+            prefix="md2word-img-archive-",
+            dir=str(temp_parent) if temp_parent is not None else None,
+        ) as temp_dir:
+            archive_path = Path(temp_dir) / "image_assets.zip"
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                for image_asset in image_assets:
+                    archive.writestr(f"images/{image_asset.asset_id}_{image_asset.stored_name}", image_asset.content)
+            if supports_keyword_argument(self.file_service.register_generated_content, "source_path"):
+                return self.file_service.register_generated_content(
+                    tenant_id=job.tenant_id,
+                    company_id=job.company_id,
+                    job_id=job.id,
+                    created_by=job.created_by,
+                    file_type="image_assets_archive",
+                    filename="image_assets.zip",
+                    mime_type="application/zip",
+                    source_path=archive_path,
+                    metadata=archive_metadata,
+                )
+            return self.file_service.register_generated_content(
+                tenant_id=job.tenant_id,
+                company_id=job.company_id,
+                job_id=job.id,
+                created_by=job.created_by,
+                file_type="image_assets_archive",
+                filename="image_assets.zip",
+                mime_type="application/zip",
+                content=archive_path.read_bytes(),
+                metadata=archive_metadata,
+            )
 
     def _get_mineru_raw_result_file(self, job: DocumentJobRecord) -> DocumentFileRecord:
         if job.mineru_raw_result_file_id:
             return require_uploaded_file(self.file_repository, job.mineru_raw_result_file_id)
+        job_files_loader = getattr(self.file_repository, "list_document_files_for_job", None)
+        if callable(job_files_loader):
+            raw_files = job_files_loader(job.id, file_types=("mineru_raw_result",))
+        else:
+            raw_files = self.file_repository.list_document_files()
         candidates = [
             file
-            for file in self.file_repository.list_document_files()
+            for file in raw_files
             if file.job_id == job.id and file.file_type == "mineru_raw_result" and file.status == "uploaded"
         ]
         if not candidates:

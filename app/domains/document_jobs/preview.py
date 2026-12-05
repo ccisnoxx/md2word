@@ -215,6 +215,7 @@ class DocumentJobPreviewService:
             current = registering
             state, run = current.word_preview_state, current.word_preview_state.current_run
             evidence, descriptors = {}, {}
+            rendered_page_count = 0
             if output is not None and error is None:
                 # 任一对象或 metadata 不可确认均显式传播，不能降级为可成功收尾的预览失败。
                 pdf = self._register(current, file, "word_preview_pdf", "preview.pdf", output.pdf, "application/pdf", **({"deadline": attempt_deadline} if page_hash else {}))
@@ -223,8 +224,11 @@ class DocumentJobPreviewService:
                 descriptors = {"pdf": artifact_descriptor(pdf), "pages": [
                     {**artifact_descriptor(file), "page_index": page.page_index, "width": page.width, "height": page.height}
                     for file, page in zip(pages, output.pages, strict=True)]}
+                rendered_page_count = output.page_count
                 evidence = {"provider_id": output.provider_id, "provider_version": output.provider_version,
-                            "page_count": output.page_count, "pdf_file_id": pdf.id, "page_file_ids": [page.id for page in pages]}
+                            "page_count": rendered_page_count, "pdf_file_id": pdf.id, "page_file_ids": [page.id for page in pages]}
+            # 预览对象已上传且标量证据已提取，立即释放整份 PDF + 全页 PNG 内存后再执行 manifest 登记与摘要确认。
+            output = None
             status = "succeeded" if error is None else ("unavailable" if error.code in {
                 "preview_disabled", "preview_provider_unavailable", "preview_profile_unavailable", "preview_sandbox_unavailable"} else "failed")
             manifest = {"schema_version": "word-preview/v1", "source_generation": state.source_generation,
@@ -234,7 +238,7 @@ class DocumentJobPreviewService:
                 "created_at": utc_now().isoformat(), **evidence, **descriptors}
             if status == "succeeded":
                 plan, trace, anchors = mapping_source(file, docx, self.file_repository, self.file_service)
-                binding = mapping_binding(file, state, run, pdf=pdf, page_count=output.page_count, plan=plan)
+                binding = mapping_binding(file, state, run, pdf=pdf, page_count=rendered_page_count, plan=plan)
                 try:
                     manifest["page_mapping"] = build_page_mapping(binding=binding, plan=plan,
                         block_evidence=trace, block_anchor_evidence=anchors)
@@ -246,7 +250,7 @@ class DocumentJobPreviewService:
                     self.logger.error("[job_id=%s trace_id=%s reason_code=unexpected_error] 页映射推断失败。", job.id, trace_id)
                 if page_hash is not None:
                     quality_binding = page_quality_binding(current, file, state, run, page_policy, pdf=pdf,
-                        page_count=output.page_count, mapping=manifest.get("page_mapping"), authenticated_plan=plan)
+                        page_count=rendered_page_count, mapping=manifest.get("page_mapping"), authenticated_plan=plan)
                     try:
                         manifest["page_quality_run"] = build_page_quality_run(binding=quality_binding,
                             policy=page_policy, observation=observed, mapping=manifest.get("page_mapping"),
@@ -262,10 +266,11 @@ class DocumentJobPreviewService:
             manifest_file = self._register(current, file, "word_preview_manifest", "manifest.json",
                                           json.dumps(manifest, ensure_ascii=False).encode(), "application/json",
                                           **({"deadline": attempt_deadline} if page_hash else {}))
-            # uploaded响应与实际字节一致才允许确认；响应丢失仍保留registering而非猜测完成。
+            # uploaded 响应与实际字节一致才允许确认；预览字节刚经 validate_result 校验并登记，此处改走流式摘要核验避免二次全页回读入内存。
             verified_records, verified_body = artifact_evidence(current, run, self.file_repository, self.file_service,
                                manifest_file_id=manifest_file.id, expected_status=status,
-                               expected_error_code=error.code if error else None)
+                               expected_error_code=error.code if error else None,
+                               verify_page_images=False, verify_artifact_digests=True)
             page_contribution = None
             if page_hash is not None and status == "succeeded":
                 checked = read_page_quality(current, run, verified_records, verified_body,
@@ -286,7 +291,13 @@ class DocumentJobPreviewService:
             self._event(finished, "preview_succeeded" if error is None else "preview_failed", trace_id=trace_id,
                         duration_ms=int((time.monotonic() - started) * 1000))
             if not finished.word_preview_state.current_run.retryable:
-                if not observe_current_preview(finished, self.file_repository, self.file_service).available:
+                if not observe_current_preview(
+                    finished,
+                    self.file_repository,
+                    self.file_service,
+                    verify_page_images=False,
+                    verify_artifact_digests=True,
+                ).available:
                     raise PreviewFailure("preview_storage_failed")
                 return finished, True, finished.word_preview_state.current_run
             request = request.model_copy(update={"resume": True})

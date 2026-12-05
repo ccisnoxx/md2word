@@ -13,6 +13,7 @@ from app.domains.document_jobs.publication_provenance import actual_call_fact, r
 from app.domains.document_jobs.review import digest, quality_snapshot
 from app.domains.document_jobs.table_evidence import verify_report
 from app.domains.files.models import DocumentFileRecord
+from app.domains.files.result_registration import supports_keyword_argument
 from app.domains.files.service import FileContentMeasurement
 from app.domains.jobs.models import JobResourceSnapshot
 from app.domains.resources.models import utc_now
@@ -251,7 +252,11 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
     file_service.ensure_publication_physical_exclusive(tuple(files.values()))
     object_key_loader = getattr(file_repository, "list_document_files_by_normalized_object_keys", None)
     if callable(object_key_loader):
-        candidate_files = object_key_loader([file.object_key for file in files.values() if file.object_key])
+        keys = [file.object_key for file in files.values() if file.object_key]
+        if supports_keyword_argument(object_key_loader, "include_null_keys"):
+            candidate_files = object_key_loader(keys, include_null_keys=True)
+        else:
+            candidate_files = object_key_loader(keys)
     else:
         candidate_files = file_repository.list_document_files()
     ensure_publication_object_identities(list(files.values()), candidate_files)

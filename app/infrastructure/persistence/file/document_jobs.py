@@ -198,12 +198,50 @@ class FileDocumentJobRepository:
         return dict(sorted(counts.items()))
 
     def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
+        """仅返回未归档活跃任务与待结算 canceled 任务，剔除历史已结算 canceled。"""
+
         return [
             job
             for job in self.list_document_jobs()
             if (job.archived_at is None and job.status in {"pending", "queued", "running"})
-            or job.status == "canceled"
+            or (
+                job.status == "canceled"
+                and job.cancellation_settlement is not None
+                and job.cancellation_settlement.state == "pending_settlement"
+            )
         ]
+
+    def find_shared_document_file_ids(
+        self,
+        files: Sequence[DocumentFileRecord],
+        *,
+        exclude_job_id: str,
+    ) -> set[str]:
+        """两步法检测仍被其他未删除任务引用的文件集合，消除任务删除中的 O(F×J) 重复扫描。"""
+
+        if not files:
+            return set()
+        shared: set[str] = set()
+        files_by_other_job: dict[str, list[str]] = {}
+        for file in files:
+            if file.job_id and file.job_id != exclude_job_id:
+                files_by_other_job.setdefault(file.job_id, []).append(file.id)
+        for other_job_id, file_ids in files_by_other_job.items():
+            other_job = self.get_document_job(other_job_id)
+            if other_job is not None and other_job.effective_deletion_state != "deleted":
+                shared.update(file_ids)
+        remaining = {file.id for file in files if file.id not in shared}
+        if not remaining:
+            return shared
+        for other_job in self.list_document_jobs():
+            if other_job.id == exclude_job_id or other_job.effective_deletion_state == "deleted":
+                continue
+            if other_job.source_file_id in remaining:
+                shared.add(other_job.source_file_id)
+                remaining.discard(other_job.source_file_id)
+                if not remaining:
+                    break
+        return shared
 
     def list_document_jobs(self) -> list[DocumentJobRecord]:
         records: list[DocumentJobRecord] = []

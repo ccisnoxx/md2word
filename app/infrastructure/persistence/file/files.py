@@ -38,6 +38,17 @@ class FileDocumentFileRepository:
     def is_document_file_protected(self, file_id: str) -> bool:
         return any(file_id in record.protected_file_ids for record in self.backend.list_publication_records())
 
+    def list_protected_file_ids(self, file_ids: Sequence[str]) -> set[str]:
+        """批量判断给定 file_id 集合中受不可变发布保护的子集，避免外层循环重复扫描。"""
+
+        targets = {fid for fid in file_ids if fid}
+        if not targets:
+            return set()
+        protected: set[str] = set()
+        for record in self.backend.list_publication_records():
+            protected.update(targets.intersection(record.protected_file_ids))
+        return protected
+
     def _is_protected(self, connection: Any, file_id: str) -> bool:
         return any(file_id in record.protected_file_ids for record in self.backend.list_publication_records())
 
@@ -67,6 +78,15 @@ class FileDocumentFileRepository:
             records.append(DocumentFileRecord.model_validate(self.backend.read_json(path, {})))
         return sorted(records, key=lambda record: (record.created_at, record.id))
 
+    def sum_active_document_file_bytes(self) -> int:
+        """按全局非 deleted 口径汇总文件元数据字节数，等价于配额与用量统计口径。"""
+
+        return sum(
+            max(0, record.size_bytes)
+            for record in self.list_document_files()
+            if record.status != "deleted"
+        )
+
     def list_document_files_for_job(
         self,
         job_id: str,
@@ -86,7 +106,10 @@ class FileDocumentFileRepository:
     def list_document_files_by_normalized_object_keys(
         self,
         normalized_keys: Sequence[str],
+        *,
+        include_null_keys: bool = False,
     ) -> list[DocumentFileRecord]:
+        del include_null_keys
         key_set = {normalize_document_file_object_key(key) for key in normalized_keys if key}
         if not key_set:
             return []

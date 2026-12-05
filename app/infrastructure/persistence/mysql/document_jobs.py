@@ -67,6 +67,10 @@ from app.domains.document_jobs.repository import (
 from app.infrastructure.persistence.mysql.backend import MysqlPersistenceBackend
 from app.domains.document_jobs.result_state import lifecycle_job, matches_current, patched_job, prepare_result, retry_job
 from app.domains.files.models import DocumentFileRecord
+from app.domains.files.result_registration import (
+    json_string_like_patterns,
+    normalize_document_file_object_key,
+)
 from app.domains.resources.models import utc_now
 from app.domains.document_jobs.preview_state import (
     PreviewArtifactObservation, PreviewClaim, PreviewClaimRequest, begin_preview_registration, claim_preview, finish_preview,
@@ -142,10 +146,16 @@ class MysqlDocumentJobRepository:
 
     def _write_job(self, connection: Any, record: DocumentJobRecord, *,
         generation_entry: NewGenerationLedgerEntry | None = None,
+        raw_payload: dict[str, Any] | None = None,
     ) -> None:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT payload FROM document_jobs WHERE job_id = %s", (record.id,))
-            payload = {**json.loads(cursor.fetchone()["payload"]), **record.model_dump(mode="json")}
+            if raw_payload is None:
+                cursor.execute("SELECT payload FROM document_jobs WHERE job_id = %s", (record.id,))
+                base_payload = json.loads(cursor.fetchone()["payload"])
+            else:
+                base_payload = raw_payload
+            # 整字典合并完整保留 _generation_requests_v1 等私有顶层键，不做白名单裁剪且不原地修改 raw_payload。
+            payload = {**base_payload, **record.model_dump(mode="json")}
             if generation_entry is not None:
                 payload[GENERATION_REQUESTS_ENVELOPE] = {
                     **payload.get(GENERATION_REQUESTS_ENVELOPE, {}),
@@ -177,6 +187,11 @@ class MysqlDocumentJobRepository:
     def _locked_job(self, job_id: str) -> Iterator[tuple[Any, DocumentJobRecord]]:
         with self._locked_payload(job_id) as (connection, payload):
             yield connection, hydrate_job_from_payload(payload)
+
+    @contextmanager
+    def _locked_job_with_payload(self, job_id: str) -> Iterator[tuple[Any, DocumentJobRecord, dict[str, Any]]]:
+        with self._locked_payload(job_id) as (connection, payload):
+            yield connection, hydrate_job_from_payload(payload), payload
 
     def get_document_job(self, job_id: str) -> DocumentJobRecord | None:
         with self.backend.connect() as connection:
@@ -245,17 +260,71 @@ class MysqlDocumentJobRepository:
         return {str(row["status"]): int(row["count"]) for row in rows if row.get("status")}
 
     def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
-        """仅查询活跃（pending/queued/running 未归档）或 canceled 任务，避免健康探针扫全表。"""
+        """仅查询未归档活跃（pending/queued/running）与待结算 canceled（含已归档）任务，剔除历史已结算 canceled。"""
 
         with self.backend.connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT payload FROM document_jobs "
-                    "WHERE (archived = 0 AND status IN ('pending', 'queued', 'running')) OR status = 'canceled' "
+                    "WHERE (archived = 0 AND status IN ('pending', 'queued', 'running')) "
+                    "OR (archived IN (0, 1) AND status = 'canceled' AND payload LIKE '%pending_settlement%') "
                     "ORDER BY created_at, job_id"
                 )
                 rows = cursor.fetchall()
-        return [hydrate_job_from_payload(row["payload"]) for row in rows]
+        jobs = [hydrate_job_from_payload(row["payload"]) for row in rows]
+        return [
+            job
+            for job in jobs
+            if (job.archived_at is None and job.status in {"pending", "queued", "running"})
+            or (
+                job.status == "canceled"
+                and job.cancellation_settlement is not None
+                and job.cancellation_settlement.state == "pending_settlement"
+            )
+        ]
+
+    def find_shared_document_file_ids(
+        self,
+        files: Sequence[DocumentFileRecord],
+        *,
+        exclude_job_id: str,
+    ) -> set[str]:
+        """两步法窄查仍被其他未删除任务引用的文件集合：先主键查 file.job_id，再按 ESCAPE '!' 预筛 source_file_id。"""
+
+        if not files:
+            return set()
+        shared: set[str] = set()
+        files_by_other_job: dict[str, list[str]] = {}
+        for file in files:
+            if file.job_id and file.job_id != exclude_job_id:
+                files_by_other_job.setdefault(file.job_id, []).append(file.id)
+        with self.backend.connect() as connection:
+            with connection.cursor() as cursor:
+                for other_job_id, file_ids in files_by_other_job.items():
+                    cursor.execute(
+                        "SELECT payload FROM document_jobs WHERE job_id = %s",
+                        (other_job_id,),
+                    )
+                    row = cursor.fetchone()
+                    if row is not None and hydrate_job_from_payload(row["payload"]).effective_deletion_state != "deleted":
+                        shared.update(file_ids)
+                candidate_ids = tuple(dict.fromkeys(file.id for file in files if file.id not in shared))
+                for offset in range(0, len(candidate_ids), 50):
+                    chunk = candidate_ids[offset : offset + 50]
+                    chunk_set = set(chunk)
+                    patterns = tuple(dict.fromkeys(p for fid in chunk for p in json_string_like_patterns(fid)))
+                    like_clause = " OR ".join("payload LIKE %s ESCAPE '!'" for _ in patterns)
+                    cursor.execute(
+                        f"SELECT payload FROM document_jobs WHERE job_id != %s AND ({like_clause})",
+                        (exclude_job_id, *patterns),
+                    )
+                    for row in cursor.fetchall():
+                        other_job = hydrate_job_from_payload(row["payload"])
+                        if other_job.id == exclude_job_id or other_job.effective_deletion_state == "deleted":
+                            continue
+                        if other_job.source_file_id in chunk_set:
+                            shared.add(other_job.source_file_id)
+        return shared
 
     def list_document_jobs(self) -> list[DocumentJobRecord]:
         with self.backend.connect() as connection:
@@ -287,7 +356,7 @@ class MysqlDocumentJobRepository:
         **patch: Any,
     ) -> DocumentJobRecord | None:
         ensure_generation_ledger_not_patched(patch)
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             if not matches_current(existing, allowed_statuses=allowed_statuses, allowed_stages=allowed_stages,
                                    expected_retry_count=expected_retry_count,
                                    expected_document_ir_file_id=expected_document_ir_file_id,
@@ -303,7 +372,7 @@ class MysqlDocumentJobRepository:
                 preview_contribution=preview_contribution,
                 keep_stage_lease=keep_stage_lease,
             )
-            self._write_job(connection, updated)
+            self._write_job(connection, updated, raw_payload=raw_payload)
             self._write_pending_events(connection, updated, pending_events)
             return updated
 
@@ -400,13 +469,13 @@ class MysqlDocumentJobRepository:
         candidate: DocumentFileRecord,
         expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord | None:
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             updated = prepare_result(existing, expected_retry_count=expected_retry_count,
                                      expected_document_ir_file_id=expected_document_ir_file_id,
                                      candidate=candidate,
                                      expected_stage_lease_token=expected_stage_lease_token)
             if updated is not None:
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=raw_payload)
             return updated
 
     def retry_document_job(
@@ -429,16 +498,16 @@ class MysqlDocumentJobRepository:
                 **patch,
             )
             if updated is not None:
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=payload)
             return updated
 
     def claim_document_job_preview(self, job_id: str, *, request: PreviewClaimRequest,
         observation: PreviewArtifactObservation | None = None,
     ) -> PreviewClaim:
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             claim = claim_preview(existing, request, observation=observation, now=utc_now())
             if claim.job != existing:
-                self._write_job(connection, claim.job)
+                self._write_job(connection, claim.job, raw_payload=raw_payload)
             return claim
 
     def finish_document_job_preview(
@@ -446,28 +515,28 @@ class MysqlDocumentJobRepository:
         status: str, manifest_file_id: str, error_code: str | None, retryable: bool, evidence: dict,
         page_quality_contribution: dict | None = None,
     ) -> DocumentJobRecord | None:
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             updated = finish_preview(existing, request, revision=revision, lease_token=lease_token,
                 status=status, manifest_file_id=manifest_file_id, error_code=error_code,
                 retryable=retryable, evidence=evidence, page_quality_contribution=page_quality_contribution, now=utc_now())
             if updated is not None:
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=raw_payload)
             return updated
 
     def begin_document_job_preview_registration(
         self, job_id: str, *, request: PreviewClaimRequest, revision: int, lease_token: str, attempt: int,
     ) -> DocumentJobRecord | None:
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             updated = begin_preview_registration(existing, request, revision=revision, lease_token=lease_token,
                                                  attempt=attempt, now=utc_now())
             if updated is not None:
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=raw_payload)
             return updated
 
     def update_document_job_review_if_current(
         self, job_id: str, *, submission: ReviewSubmission, evidence_snapshot: ReviewEvidenceSnapshot | None = None,
     ) -> DocumentJobRecord | None:
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             current = self._lock_file_records(connection, evidence_snapshot.file_ids) if evidence_snapshot is not None else []
             prior = self._review_by_id(connection, job_id, submission.record_id)
             updated, record = submit_review(existing, submission, prior)
@@ -475,7 +544,7 @@ class MysqlDocumentJobRepository:
                 if evidence_snapshot is not None:
                     evidence_snapshot.require_current(existing, current, now=utc_now())
                 self._insert_review(connection, record)
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=raw_payload)
             return updated
 
     def backfill_document_job_state_if_missing(self, job_id: str) -> bool:
@@ -507,9 +576,9 @@ class MysqlDocumentJobRepository:
         **patch: Any,
     ) -> DocumentJobRecord:
         ensure_generation_ledger_not_patched(patch)
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             updated = patched_job(existing, patch)
-            self._write_job(connection, updated)
+            self._write_job(connection, updated, raw_payload=raw_payload)
             self._write_pending_events(connection, updated, pending_events)
             return updated
 
@@ -526,7 +595,7 @@ class MysqlDocumentJobRepository:
         deletion_plan: Any | None = None,
         deletion_lease_seconds: int = 300,
     ) -> DocumentJobRecord | None:
-        with self._locked_job(job_id) as (connection, existing):
+        with self._locked_job_with_payload(job_id) as (connection, existing, raw_payload):
             updated = lifecycle_job(
                 existing,
                 expected_retry_count=expected_retry_count,
@@ -538,7 +607,7 @@ class MysqlDocumentJobRepository:
                 deletion_lease_seconds=deletion_lease_seconds,
             )
             if updated is not None and updated != existing:
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=raw_payload)
         return updated
 
     def get_document_job_generation_request(
@@ -589,7 +658,7 @@ class MysqlDocumentJobRepository:
                         generation_payload=payload,
                         now=utc_now(),
                     )
-                    self._write_job(connection, updated, generation_entry=entry)
+                    self._write_job(connection, updated, generation_entry=entry, raw_payload=payload)
                     audit = entry.audit
                     with connection.cursor() as cursor:
                         cursor.execute("INSERT INTO audit_events (audit_id, payload, created_at) VALUES (%s, %s, %s)",
@@ -611,9 +680,15 @@ class MysqlDocumentJobRepository:
         return [PublicationRecord.model_validate_json(row["payload"]) for row in rows]
 
     def is_document_file_protected(self, file_id: str) -> bool:
+        patterns = json_string_like_patterns(file_id)
+        like_clause = " OR ".join("protected_file_ids LIKE %s ESCAPE '!'" for _ in patterns)
         with self.backend.connect() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT protected_file_ids FROM document_job_publications")
+                cursor.execute(
+                    f"SELECT protected_file_ids FROM document_job_publications "
+                    f"WHERE result_file_id = %s OR source_file_id = %s OR {like_clause}",
+                    (file_id, file_id, *patterns),
+                )
                 rows = cursor.fetchall()
         return any(file_id in json.loads(row["protected_file_ids"]) for row in rows)
 
@@ -628,13 +703,44 @@ class MysqlDocumentJobRepository:
         return records
 
     def publish_document_job(self, job_id: str, *, submission: PublicationSubmission) -> tuple[PublicationRecord, bool]:
-        with self._locked_job(job_id) as (connection, job):
+        with self._locked_job_with_payload(job_id) as (connection, job, raw_payload):
             current_files = self._lock_file_records(connection, sorted({file.id for file in submission.files}))
             with connection.cursor() as cursor:
-                # 首个一致读发生在全部文件锁之后，等待发布者提交后不会沿用旧 RR 快照。
-                cursor.execute("SELECT payload FROM document_job_publications")
-                prior = [PublicationRecord.model_validate_json(row["payload"]) for row in cursor.fetchall()]
-                cursor.execute("SELECT payload FROM document_files ORDER BY file_id")
+                # 首个一致读发生在全部文件锁之后，等待发布者提交后不会沿用旧 RR 快照；
+                # 拆为两条稳定走唯一索引的等值查询按 publication_id 去重，消除锁内全表扫描。
+                prior_by_id: dict[str, str] = {}
+                cursor.execute(
+                    "SELECT publication_id, payload FROM document_job_publications WHERE job_id = %s",
+                    (job_id,),
+                )
+                for row in cursor.fetchall():
+                    prior_by_id[str(row["publication_id"])] = row["payload"]
+                cursor.execute(
+                    "SELECT publication_id, payload FROM document_job_publications WHERE result_file_id = %s",
+                    (submission.record.result_file_id,),
+                )
+                for row in cursor.fetchall():
+                    prior_by_id[str(row["publication_id"])] = row["payload"]
+                prior = [PublicationRecord.model_validate_json(payload) for payload in prior_by_id.values()]
+                normalized_keys = tuple(
+                    dict.fromkeys(
+                        normalize_document_file_object_key(file.object_key)
+                        for file in submission.files
+                        if file.object_key
+                    )
+                )
+                if normalized_keys:
+                    placeholders = ", ".join(["%s"] * len(normalized_keys))
+                    cursor.execute(
+                        f"SELECT payload FROM document_files "
+                        f"WHERE normalized_object_key IN ({placeholders}) OR normalized_object_key IS NULL "
+                        "ORDER BY file_id",
+                        normalized_keys,
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT payload FROM document_files WHERE normalized_object_key IS NULL ORDER BY file_id"
+                    )
                 all_files = [DocumentFileRecord.model_validate_json(row["payload"]) for row in cursor.fetchall()]
                 cursor.execute("SELECT payload FROM document_job_review_records WHERE job_id = %s ORDER BY sequence", (job_id,))
                 reviews = [ReviewRecord.model_validate_json(row["payload"]) for row in cursor.fetchall()]
@@ -642,7 +748,7 @@ class MysqlDocumentJobRepository:
                 current_files=current_files, all_files=all_files, reviews=reviews, now=utc_now())
             if created:
                 self._insert_publication(connection, record)
-                self._write_job(connection, updated)
+                self._write_job(connection, updated, raw_payload=raw_payload)
                 audit = record.audit
                 with connection.cursor() as cursor:
                     cursor.execute("INSERT INTO audit_events (audit_id, payload, created_at) VALUES (%s, %s, %s)",
@@ -1132,13 +1238,17 @@ class MysqlDocumentJobTranslationBatchRepository:
         *,
         generation: int | None = None,
     ) -> tuple[DocumentJobRecord, list[DocumentJobTranslationBatchRecord]]:
+        """在 REPEATABLE READ 只读一致性快照内读取任务与批次列表，避免只读轮询持 FOR UPDATE 阻塞 Worker。"""
+
         with self.backend.connect() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT payload FROM document_jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+                cursor.execute("SELECT payload FROM document_jobs WHERE job_id = %s", (job_id,))
                 row = cursor.fetchone()
-                if row is None:
-                    raise FileNotFoundError(f"文档任务不存在: {job_id}")
-                return DocumentJobRecord.model_validate_json(row["payload"]), self._list_locked(connection, job_id, generation)
+            if row is None:
+                raise FileNotFoundError(f"文档任务不存在: {job_id}")
+            return DocumentJobRecord.model_validate_json(row["payload"]), self._list_unlocked(connection, job_id, generation)
 
     def enqueue_translation_batch(
         self,
@@ -1400,19 +1510,38 @@ class MysqlDocumentJobTranslationBatchRepository:
             rows = cursor.fetchall()
         return [DocumentJobTranslationBatchRecord.model_validate_json(row["payload"]) for row in rows]
 
+    def _list_unlocked(
+        self,
+        connection: Any,
+        job_id: str,
+        generation: int | None,
+    ) -> list[DocumentJobTranslationBatchRecord]:
+        """在只读一致快照内查询批次列表，不加行锁或间隙锁。"""
+
+        query = "SELECT payload FROM document_job_translation_batches WHERE job_id = %s"
+        params: list[Any] = [job_id]
+        if generation is not None:
+            query += " AND generation = %s"
+            params.append(generation)
+        query += " ORDER BY created_at, batch_id"
+        with connection.cursor() as cursor:
+            cursor.execute(query, tuple(params))
+            rows = cursor.fetchall()
+        return [DocumentJobTranslationBatchRecord.model_validate_json(row["payload"]) for row in rows]
+
     def _locate_batch_job_id(self, batch_id: str) -> str:
-        """在事务外读取批次归属，避免 RR 事务在锁 job 前建立旧一致性读视图。"""
+        """在事务外仅查 job_id 索引列，避免拉取整条 LONGTEXT payload 并反序列化。"""
 
         with self.backend.connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    "SELECT payload FROM document_job_translation_batches WHERE batch_id = %s",
+                    "SELECT job_id FROM document_job_translation_batches WHERE batch_id = %s",
                     (batch_id,),
                 )
                 row = cursor.fetchone()
         if row is None:
             raise FileNotFoundError(f"translation batch 不存在: {batch_id}")
-        return DocumentJobTranslationBatchRecord.model_validate_json(row["payload"]).job_id
+        return str(row["job_id"])
 
     @staticmethod
     def _updated_record(existing: DocumentJobTranslationBatchRecord, patch: dict[str, Any]) -> DocumentJobTranslationBatchRecord:

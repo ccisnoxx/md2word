@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -114,9 +116,35 @@ from app.domains.files.scheduled_cleanup import FileRetentionCleanupReadonlyRepo
 from app.core.runtime import AppRuntime
 
 
+class _KeyedLockPool:
+    """按 file_id 隔离进程内上传同步段，避免不同文件上传互相串行阻塞并在引用归零时回收锁对象。"""
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._entries: dict[str, tuple[Lock, int]] = {}
+
+    @contextmanager
+    def acquire(self, key: str) -> Iterator[None]:
+        with self._guard:
+            lock, refcount = self._entries.get(key, (None, 0))
+            if lock is None:
+                lock = Lock()
+            self._entries[key] = (lock, refcount + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                current_lock, current_refcount = self._entries[key]
+                if current_refcount <= 1:
+                    self._entries.pop(key, None)
+                else:
+                    self._entries[key] = (current_lock, current_refcount - 1)
+
+
 router = APIRouter(prefix="/files", tags=["files"])
-# 保留此路由原有的进程内同步段串行边界；工作线程等待锁，不阻塞事件循环，也不提供跨进程互斥。
-_upload_content_lock = Lock()
+# 按 file_id 保持单进程内上传与审计同步段串行边界；不同 file_id 可并行执行，不阻塞事件循环，不提供跨进程互斥。
+_upload_content_locks = _KeyedLockPool()
 
 
 @router.post("/upload-url", response_model=FileUploadUrlResponse, status_code=status.HTTP_201_CREATED)
@@ -800,7 +828,7 @@ async def upload_file_content(
     def upload_and_audit() -> FileUploadResponse:
         """同步上传和审计共用一次线程池调用，避免两者之间新增取消点。"""
 
-        with _upload_content_lock:
+        with _upload_content_locks.acquire(file_id):
             record = runtime.file_upload_service.upload_authorized_content(
                 file_id=file_id,
                 user=user,

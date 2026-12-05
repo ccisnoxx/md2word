@@ -19,6 +19,7 @@ from app.domains.document_jobs.preview_state import current_preview_ids
 from app.domains.document_jobs.repository import DocumentJobRepositoryProtocol
 from app.domains.files.models import DocumentFileRecord, DocumentFileStorageProvider
 from app.domains.files.repository import DocumentFileRepositoryProtocol
+from app.domains.files.result_registration import supports_keyword_argument
 from app.domains.files.service import FileUploadService, RETENTION_DELETE_SUPPORTED_LOCAL_PROVIDERS
 from app.domains.resources.models import utc_now
 
@@ -791,8 +792,16 @@ class OrphanReconciliationService:
         grace_seconds: int,
     ) -> OrphanReconcileItem:
         object_key = candidate.object_key or ""
-        # 执行前再次确认仍无元数据引用，防止竞态误删刚写入的对象。
-        for record in self.file_repository.list_document_files():
+        # 执行前再次确认仍无元数据引用，防止竞态误删刚写入的对象；优先走 normalized_object_key 索引窄查。
+        object_key_loader = getattr(self.file_repository, "list_document_files_by_normalized_object_keys", None)
+        if callable(object_key_loader):
+            if supports_keyword_argument(object_key_loader, "include_null_keys"):
+                candidate_records = object_key_loader([object_key], include_null_keys=True)
+            else:
+                candidate_records = object_key_loader([object_key])
+        else:
+            candidate_records = self.file_repository.list_document_files()
+        for record in candidate_records:
             if record.storage_provider == candidate.storage_provider and record.object_key == object_key:
                 if candidate.storage_provider != "s3" or record.bucket == (candidate.bucket or ""):
                     return OrphanReconcileItem(

@@ -6,6 +6,7 @@ import io
 import json
 from datetime import timedelta
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
@@ -202,6 +203,29 @@ class _FakeMysqlConnection:
         self.database.close_count += 1
 
 
+def _sql_like_match(text: str, pattern: str, escape: str = "!") -> bool:
+    """在 fake MySQL 游标中模拟单字符 ESCAPE 的 SQL LIKE 匹配行为。"""
+
+    regex_parts: list[str] = ["^"]
+    index = 0
+    length = len(pattern)
+    while index < length:
+        ch = pattern[index]
+        if ch == escape and index + 1 < length:
+            regex_parts.append(re.escape(pattern[index + 1]))
+            index += 2
+            continue
+        if ch == "%":
+            regex_parts.append(".*")
+        elif ch == "_":
+            regex_parts.append(".")
+        else:
+            regex_parts.append(re.escape(ch))
+        index += 1
+    regex_parts.append("$")
+    return re.match("".join(regex_parts), text, flags=re.DOTALL) is not None
+
+
 class _FakeMysqlCursor:
     def __init__(self, database: _FakeMysqlDatabase) -> None:
         self.database = database
@@ -223,6 +247,12 @@ class _FakeMysqlCursor:
             return
         if normalized.startswith("select release_lock("):
             self._rows = [{"lock_released": 1}]
+            return
+        if normalized in {
+            "set transaction isolation level repeatable read",
+            "start transaction with consistent snapshot, read only",
+        }:
+            self._rows = []
             return
         if normalized.startswith("savepoint "):
             name = normalized.split(" ", 1)[1].strip()
@@ -629,9 +659,107 @@ class _FakeMysqlCursor:
             }
             self._rows = []
             return
+        if normalized.startswith("insert into document_job_publications"):
+            (
+                publication_id, job_id, tenant_id, company_id, generation,
+                source_file_id, result_file_id, result_sha256, request_id,
+                published_at, protected_file_ids, payload,
+            ) = params
+            self.database.document_job_publications[publication_id] = {
+                "publication_id": publication_id,
+                "job_id": job_id,
+                "tenant_id": tenant_id,
+                "company_id": company_id,
+                "generation": generation,
+                "source_file_id": source_file_id,
+                "result_file_id": result_file_id,
+                "result_sha256": result_sha256,
+                "request_id": request_id,
+                "published_at": published_at,
+                "protected_file_ids": protected_file_ids,
+                "payload": payload,
+            }
+            self._rows = []
+            return
+        if normalized == "select publication_id, payload from document_job_publications where job_id = %s":
+            self._rows = [
+                {"publication_id": row["publication_id"], "payload": row["payload"]}
+                for row in self.database.document_job_publications.values()
+                if row.get("job_id") == params[0]
+            ]
+            return
+        if normalized == "select publication_id, payload from document_job_publications where result_file_id = %s":
+            self._rows = [
+                {"publication_id": row["publication_id"], "payload": row["payload"]}
+                for row in self.database.document_job_publications.values()
+                if row.get("result_file_id") == params[0]
+            ]
+            return
+        if normalized.startswith("select payload from document_job_publications where job_id = %s"):
+            rows = [
+                row
+                for row in self.database.document_job_publications.values()
+                if row.get("job_id") == params[0]
+            ]
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in sorted(rows, key=lambda item: (item["published_at"], item["publication_id"]))
+            ]
+            return
         if normalized == "select protected_file_ids from document_job_publications":
             self._rows = [{"protected_file_ids": row["protected_file_ids"]}
                           for row in self.database.document_job_publications.values()]
+            return
+        if normalized.startswith("select protected_file_ids from document_job_publications where result_file_id = %s"):
+            target_result_id = params[0]
+            target_source_id = params[1]
+            patterns = params[2:]
+            matched_rows = []
+            for row in self.database.document_job_publications.values():
+                if (
+                    row.get("result_file_id") == target_result_id
+                    or row.get("source_file_id") == target_source_id
+                    or any(_sql_like_match(str(row.get("protected_file_ids") or ""), str(pattern), "!") for pattern in patterns)
+                ):
+                    matched_rows.append({"protected_file_ids": row["protected_file_ids"]})
+            self._rows = matched_rows
+            return
+        if normalized.startswith("select protected_file_ids from document_job_publications where result_file_id in"):
+            in_clause = normalized.split("result_file_id in (", 1)[1].split(")", 1)[0]
+            chunk_len = in_clause.count("%s")
+            result_ids = set(params[:chunk_len])
+            source_ids = set(params[chunk_len : chunk_len * 2])
+            patterns = params[chunk_len * 2 :]
+            matched_rows = []
+            for row in self.database.document_job_publications.values():
+                if (
+                    row.get("result_file_id") in result_ids
+                    or row.get("source_file_id") in source_ids
+                    or any(_sql_like_match(str(row.get("protected_file_ids") or ""), str(pattern), "!") for pattern in patterns)
+                ):
+                    matched_rows.append({"protected_file_ids": row["protected_file_ids"]})
+            self._rows = matched_rows
+            return
+        if normalized.startswith("select payload from document_job_review_records where job_id = %s order by sequence"):
+            review_map = getattr(self.database, "review_records", {})
+            rows = [row for row in review_map.values() if row.get("job_id") == params[0]]
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in sorted(rows, key=lambda item: item["sequence"])
+            ]
+            return
+        if normalized.startswith("select coalesce(sum(") and "from document_files" in normalized:
+            total = 0
+            for row in self.database.document_files.values():
+                parsed = json.loads(row["payload"])
+                status = parsed.get("status")
+                if status is None:
+                    status = "pending_upload"
+                if status != "deleted":
+                    raw_size = parsed.get("size_bytes") or 0
+                    if int(raw_size) > 0:
+                        total += int(raw_size)
+            self._rows = [{"total_bytes": total}]
             return
         if (normalized.startswith("select case when json_valid(list_query_json)")
                 and normalized.endswith("from document_jobs where job_id = %s")):
@@ -670,14 +798,37 @@ class _FakeMysqlCursor:
             return
         if normalized.startswith("select payload from document_files where normalized_object_key in"):
             keys = set(params)
+            include_null = "or normalized_object_key is null" in normalized
             rows = [
                 row
                 for row in self.database.document_files.values()
                 if row.get("normalized_object_key") in keys
+                or (include_null and row.get("normalized_object_key") is None)
             ]
+            sort_key = (
+                (lambda item: item["file_id"])
+                if normalized.endswith("order by file_id")
+                else (lambda item: (item["created_at"], item["file_id"]))
+            )
             self._rows = [
                 {"payload": row["payload"]}
-                for row in sorted(rows, key=lambda item: (item["created_at"], item["file_id"]))
+                for row in sorted(rows, key=sort_key)
+            ]
+            return
+        if normalized.startswith("select payload from document_files where normalized_object_key is null"):
+            rows = [
+                row
+                for row in self.database.document_files.values()
+                if row.get("normalized_object_key") is None
+            ]
+            sort_key = (
+                (lambda item: item["file_id"])
+                if normalized.endswith("order by file_id")
+                else (lambda item: (item["created_at"], item["file_id"]))
+            )
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in sorted(rows, key=sort_key)
             ]
             return
         if normalized.startswith("select payload from document_files order by"):
@@ -838,16 +989,31 @@ class _FakeMysqlCursor:
             self._rows = [{"status": st, "count": cnt} for st, cnt in sorted(counts.items())]
             return
         if normalized.startswith("select payload from document_jobs where (archived = 0 and status in"):
+            require_pending_settlement = "pending_settlement" in normalized
             rows = [
                 row
                 for row in self.database.document_jobs.values()
                 if (int(row.get("archived") or 0) == 0 and row.get("status") in {"pending", "queued", "running"})
-                or row.get("status") == "canceled"
+                or (
+                    row.get("status") == "canceled"
+                    and (not require_pending_settlement or "pending_settlement" in str(row.get("payload") or ""))
+                )
             ]
             self._rows = [
                 {"payload": row["payload"]}
                 for row in sorted(rows, key=lambda item: (item["created_at"], item["job_id"]))
             ]
+            return
+        if normalized.startswith("select payload from document_jobs where job_id != %s and ("):
+            excluded_job_id = params[0]
+            patterns = params[1:]
+            rows = [
+                row
+                for row in self.database.document_jobs.values()
+                if row.get("job_id") != excluded_job_id
+                and any(_sql_like_match(str(row.get("payload") or ""), str(pattern), "!") for pattern in patterns)
+            ]
+            self._rows = [{"payload": row["payload"]} for row in rows]
             return
         if normalized.startswith("select payload from document_jobs where job_id"):
             row = self.database.document_jobs.get(params[0])
@@ -874,6 +1040,10 @@ class _FakeMysqlCursor:
                 "updated_at": updated_at,
             }
             self._rows = []
+            return
+        if normalized.startswith("select job_id from document_job_translation_batches where batch_id"):
+            row = self.database.document_job_translation_batches.get(params[0])
+            self._rows = [{"job_id": row["job_id"]}] if row is not None else []
             return
         if normalized.startswith("select payload from document_job_translation_batches where batch_id"):
             row = self.database.document_job_translation_batches.get(params[0])

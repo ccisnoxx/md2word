@@ -9,11 +9,12 @@ import os
 import tempfile
 from botocore.exceptions import ClientError
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -21,7 +22,12 @@ from uuid import uuid4
 from app.services.auth.models import AuthenticatedUser
 from app.core.config import Settings
 from app.core.errors import ApplicationError
-from app.domains.files.result_registration import is_result_candidate, is_preview_candidate
+from app.domains.files.result_registration import (
+    is_preview_candidate,
+    is_result_candidate,
+    supports_keyword_argument,
+    use_batch_protected_lookup,
+)
 from app.domains.files.models import DocumentFileRecord, DocumentFileStorageProvider, DocumentFileType, WORD_PREVIEW_FILE_TYPES
 from app.domains.files.repository import DocumentFileRepositoryProtocol
 from app.domains.files.s3_deletion import (
@@ -188,6 +194,9 @@ class FileUploadService:
         self.pdf_sandbox_client = (
             pdf_sandbox_client if pdf_sandbox_client is not None else build_pdf_sandbox_client(settings)
         )
+        self._s3_client_lock = Lock()
+        self._s3_client_cache_key: tuple[int, str, str, str, str] | None = None
+        self._s3_client_instance: Any = None
         self.s3_deleter = S3ObjectDeleter(settings, lambda: self._s3_client())
 
     def s3_deletion_mode(self) -> S3DeleteMode:
@@ -383,7 +392,12 @@ class FileUploadService:
         if record.storage_provider == "s3":
             response = self._s3_client().get_object(Bucket=record.bucket, Key=record.object_key)
             body = response["Body"]
-            return body.read()
+            try:
+                return body.read()
+            finally:
+                close = getattr(body, "close", None)
+                if callable(close):
+                    close()
         return self.resolve_file_object_path(record).read_bytes()
 
     @contextmanager
@@ -1532,7 +1546,19 @@ class FileUploadService:
             except (OSError, ValueError):
                 raise PublicationConflict("publication_object_identity_unverified") from None
 
-        inventory = self.repository.list_document_files()
+        # 仅全 S3 走 normalized_object_key 窄查；含任意本地存储文件时保留真实 .resolve() 全量防 symlink/双根别名校验。
+        if records and all(record.storage_provider == "s3" for record in records):
+            object_key_loader = getattr(self.repository, "list_document_files_by_normalized_object_keys", None)
+            if callable(object_key_loader):
+                keys = [record.object_key for record in records if record.object_key]
+                if supports_keyword_argument(object_key_loader, "include_null_keys"):
+                    inventory = object_key_loader(keys, include_null_keys=True)
+                else:
+                    inventory = object_key_loader(keys)
+            else:
+                inventory = self.repository.list_document_files()
+        else:
+            inventory = self.repository.list_document_files()
         identities = [(file.id, identity(file)) for file in inventory]
         for record in records:
             physical_identity(record)
@@ -1544,6 +1570,20 @@ class FileUploadService:
         """保留期只作为授权读取的例外，不修改原始 descriptor。"""
         return (record.status == "uploaded" and record.deletion_claim is None
                 and self.repository.is_document_file_protected(record.id))
+
+    def list_publication_retained_file_ids(self, records: Sequence[DocumentFileRecord]) -> set[str]:
+        """批量判断给定文件集合中处于发布保留态的子集，避免任务删除循环逐条查库。"""
+
+        eligible_ids = [
+            record.id
+            for record in records
+            if record.status == "uploaded" and record.deletion_claim is None
+        ]
+        if not eligible_ids:
+            return set()
+        if use_batch_protected_lookup(self.repository):
+            return set(self.repository.list_protected_file_ids(eligible_ids))
+        return {file_id for file_id in eligible_ids if self.repository.is_document_file_protected(file_id)}
 
     def _write_object(self, record: DocumentFileRecord, content: bytes) -> str | None:
         """创建后永不覆盖；迟到上传只能只读复用相同实物。"""
@@ -1639,21 +1679,39 @@ class FileUploadService:
         return self.settings.data_path / "document_file_objects"
 
     def _s3_client(self) -> Any:
-        try:
-            import boto3
-        except ModuleNotFoundError as exc:  # pragma: no cover - depends on deployment env
-            raise ApplicationError("service_unavailable", "S3 上传需要安装 boto3。") from exc
+        """在服务实例上按 (PID, S3 4 字段配置指纹) 加锁复用 boto3 client，避免每次重建连接池且保证 fork 安全。"""
 
-        kwargs: dict[str, str] = {}
-        if self.settings.jobs_artifact_s3_endpoint_url:
-            kwargs["endpoint_url"] = self.settings.jobs_artifact_s3_endpoint_url
-        if self.settings.jobs_artifact_s3_region:
-            kwargs["region_name"] = self.settings.jobs_artifact_s3_region
-        if self.settings.jobs_artifact_s3_access_key_id:
-            kwargs["aws_access_key_id"] = self.settings.jobs_artifact_s3_access_key_id
-        if self.settings.jobs_artifact_s3_secret_access_key:
-            kwargs["aws_secret_access_key"] = self.settings.jobs_artifact_s3_secret_access_key
-        return boto3.client("s3", **kwargs)
+        endpoint_url = self.settings.jobs_artifact_s3_endpoint_url or ""
+        region_name = self.settings.jobs_artifact_s3_region or ""
+        access_key_id = self.settings.jobs_artifact_s3_access_key_id or ""
+        secret_access_key = self.settings.jobs_artifact_s3_secret_access_key or ""
+        secret_digest = (
+            hashlib.sha256(secret_access_key.encode("utf-8")).hexdigest()
+            if secret_access_key
+            else ""
+        )
+        cache_key = (os.getpid(), endpoint_url, region_name, access_key_id, secret_digest)
+        with self._s3_client_lock:
+            if self._s3_client_instance is not None and self._s3_client_cache_key == cache_key:
+                return self._s3_client_instance
+            try:
+                import boto3
+            except ModuleNotFoundError as exc:  # pragma: no cover - depends on deployment env
+                raise ApplicationError("service_unavailable", "S3 上传需要安装 boto3。") from exc
+
+            kwargs: dict[str, str] = {}
+            if endpoint_url:
+                kwargs["endpoint_url"] = endpoint_url
+            if region_name:
+                kwargs["region_name"] = region_name
+            if access_key_id:
+                kwargs["aws_access_key_id"] = access_key_id
+            if secret_access_key:
+                kwargs["aws_secret_access_key"] = secret_access_key
+            client = boto3.client("s3", **kwargs)
+            self._s3_client_cache_key = cache_key
+            self._s3_client_instance = client
+            return client
 
     def _normalize_datetime(self, value: datetime) -> datetime:
         """把 naive datetime 视为 UTC，避免和 aware datetime 比较时报错。"""

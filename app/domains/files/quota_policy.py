@@ -1,5 +1,5 @@
-# File: app/domains/files/quota_policy.py
-# Purpose: Evaluate staged file upload quota policy for dry-run and guarded upload blocking.
+# 文件：app/domains/files/quota_policy.py
+# 用途：评估分阶段文件上传配额策略，支持 dry-run 与受控上传阻断。
 
 from __future__ import annotations
 
@@ -278,6 +278,58 @@ class FileQuotaPolicyDryRunService:
     ) -> FileQuotaPolicyEnforcementDecision:
         """评估真实上传授权是否应被 quota policy 阻断或允许 admin override。"""
 
+        policy = self._build_policy()
+        override_reason_text = _normalize_optional_text(override_reason)
+        override_confirmation_text = _normalize_optional_text(override_confirmation)
+        override_requested = override_reason_text is not None or override_confirmation_text is not None
+        # 配额未处于 ready 或 kill switch 开启时不会触发阻断或审计，前置短路避免热路径查库。
+        if policy.status != "ready" or self.settings.files_quota_policy_kill_switch:
+            generated_at = _normalize_datetime(now or utc_now())
+            proposed_size = max(0, size_bytes)
+            usage = self._build_usage(
+                current_used=0,
+                proposed_size=proposed_size,
+                projected_used=proposed_size,
+                quota_bytes=policy.quota_bytes,
+            )
+            if not policy.enabled:
+                short_reasons = ["quota_policy_disabled"]
+            elif not policy.configured:
+                short_reasons = ["quota_not_configured"]
+            elif policy.config_errors:
+                short_reasons = ["quota_policy_config_invalid", *policy.config_errors]
+            elif policy.dry_run:
+                short_reasons = ["quota_policy_dry_run_only"]
+            else:
+                short_reasons = ["quota_policy_kill_switch_enabled"]
+            would_block = proposed_size > policy.upload_max_bytes
+            if would_block:
+                short_reasons.append("upload_size_exceeds_max_bytes")
+            report = FileQuotaPolicyDryRunReport(
+                generated_at=generated_at,
+                action_mode="quota_policy_dry_run",
+                file_type=file_type,
+                filename=filename,
+                policy=policy,
+                usage=usage,
+                would_warn=False,
+                would_block=would_block,
+                reasons=short_reasons,
+                safety=FileQuotaPolicySafety(),
+            )
+            return self._build_enforcement_decision(
+                report=report,
+                actor_role=actor_role,
+                enforcement_required=False,
+                blocked=False,
+                override_requested=override_requested,
+                override_allowed=False,
+                override_applied=False,
+                audit_action=None,
+                message=None,
+                reasons=list(report.reasons),
+            )
+
         report = self.dry_run(
             size_bytes=size_bytes,
             file_type=file_type,
@@ -285,9 +337,6 @@ class FileQuotaPolicyDryRunService:
             now=now,
         )
         enforcement_required = self._should_enforce_block(report)
-        override_reason_text = _normalize_optional_text(override_reason)
-        override_confirmation_text = _normalize_optional_text(override_confirmation)
-        override_requested = override_reason_text is not None or override_confirmation_text is not None
         reasons = list(report.reasons)
         if not enforcement_required:
             return self._build_enforcement_decision(
@@ -388,6 +437,9 @@ class FileQuotaPolicyDryRunService:
     def _active_used_size_bytes(self) -> int:
         """累加非 deleted 的 document_files metadata bytes，保持与 storage usage 语义一致。"""
 
+        sum_loader = getattr(self.repository, "sum_active_document_file_bytes", None)
+        if callable(sum_loader):
+            return int(sum_loader())
         return sum(
             max(0, record.size_bytes)
             for record in self.repository.list_document_files()

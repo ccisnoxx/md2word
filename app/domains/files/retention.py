@@ -8,6 +8,7 @@ from typing import Any
 
 from app.domains.files.models import DocumentFileRecord
 from app.domains.files.repository import DocumentFileRepositoryProtocol
+from app.domains.files.result_registration import use_batch_protected_lookup
 from app.domains.resources.models import utc_now
 
 
@@ -84,12 +85,22 @@ class DocumentFileRetentionPlanner:
             "already_deleted_files": 0,
         }
         candidates: list[DocumentFileRetentionCandidate] = []
-        for record in self.repository.list_document_files():
+        records = self.repository.list_document_files()
+        protected_ids: set[str] | None = None
+        if use_batch_protected_lookup(self.repository):
+            non_deleted_ids = [record.id for record in records if record.status != "deleted"]
+            protected_ids = set(self.repository.list_protected_file_ids(non_deleted_ids))
+        for record in records:
             totals["files_seen"] += 1
             if record.status == "deleted":
                 totals["already_deleted_files"] += 1
                 continue
-            if self.repository.is_document_file_protected(record.id) or record.deletion_claim is not None:
+            is_protected = (
+                record.id in protected_ids
+                if protected_ids is not None
+                else self.repository.is_document_file_protected(record.id)
+            )
+            if is_protected or record.deletion_claim is not None:
                 continue
             if record.expires_at is None:
                 continue

@@ -289,3 +289,22 @@ with file_repository.read_session() as reader:
   - `document_job_periodic_recovery:sweep`：API 低频周期扫尾集群单活锁（`suppress_if_active_or_recent_lock_names=("document_job_startup_recovery:full",)`）。
   - `file_retention_cleanup:execute`：`POST /files/retention/mark-expired`、`POST /files/retention/delete-expired` 与 `POST /files/retention/cleanup-runs/execute` 共享的清理执行互斥锁；抢锁冲突直接返回 HTTP 409 且绝不覆写并发 `run_id` 历史。
   - `file_orphan_reconciliation:execute`：`POST /files/orphans/reconcile`（`dry_run=False`）与 CLI `scripts/ops/reconcile_orphan_artifacts.py --execute` 共享的孤儿对账执行锁；`dry_run=True` 保持只读无锁。测试：`tests/test_document_job_async_resilience_batch3a.py`。
+
+## 第三批 B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛（零 DDL）
+
+- **配额热路径短路、数据库端聚合与按 `file_id` 并发锁**：
+  - `FileQuotaPolicyDryRunService.evaluate_upload_authorization()` 在 `policy.status != "ready"` 或 `files_quota_policy_kill_switch=True` 时前置短路零查库（`dry_run()` 与 `ops_summary()` 保持真实用量统计不变）；三端 `DocumentFileRepository` 新增 `sum_active_document_file_bytes() -> int`（数据库端直接聚合 `status != 'deleted'` 活跃字节，严格对齐含 `expired`/`pending_upload`/`deletion_claim` 全局口径）。
+  - `app/domains/files/router.py` 以按 `file_id` 引用计数锁池 `_KeyedLockPool`（`_upload_content_locks`）替换全局 `_upload_content_lock`，同 `file_id` 串行、不同 `file_id` 并行且引用归零即回收。
+- **发布预检、保护关系、任务删除、恢复列表与孤儿对账窄查询（零 DDL）**：
+  - 三端 `list_document_files_by_normalized_object_keys(..., include_null_keys=False)` 支持 `OR normalized_object_key IS NULL` 兜底历史未回填行；`FileUploadService.ensure_publication_physical_exclusive()` 仅在全 S3 记录时走索引窄查，含任意本地存储时保留全量真实 `.resolve()` 防 symlink/双根别名安全防线；`publication_evidence.py` 与 `orphan_reconciliation.py` 同步走 `include_null_keys=True` 窄查；`execution.py::_get_mineru_raw_result_file()` 改用 `list_document_files_for_job(..., file_types=("mineru_raw_result",))`。
+  - MySQL/SQLite `publish_document_job` 锁内 `prior` 拆为两条稳定走唯一索引的等值查询（`WHERE job_id = ?` 与 `WHERE result_file_id = ?`）按 `publication_id` 去重，`all_files` 窄查 `normalized_object_key IN (...) OR normalized_object_key IS NULL`。
+  - MySQL/SQLite `is_document_file_protected` 与三端新增批量 `list_protected_file_ids(file_ids)` 统一使用跨库安全单字符 `ESCAPE '!'` + `json.dumps`（同时覆盖 `ensure_ascii=True/False`）预筛，且对所有命中行始终执行 `json.loads` 精确校验，保持损坏 JSON 必抛 `JSONDecodeError` 回滚契约。
+  - 三端 `DocumentJobRepository` 新增两步法 `find_shared_document_file_ids(files, exclude_job_id=...)`（非本任务 `file.job_id` 主键直查 + `ESCAPE '!'` 预筛 `source_file_id`），配合 `list_document_files_for_job` 与批量 `list_protected_file_ids` 消除任务删除与保留期计划中的 `O(F×J)` / `O(F×P)` 扫描。
+  - 三端 `list_active_or_unsettled_document_jobs()` 严格保留未归档 `pending`/`queued`/`running` 及所有 `canceled(pending_settlement)`（含已归档），剔除历史已结算 `canceled`，与 `recovery.py` 及 `HealthService` 对齐。
+- **只读快照去 `FOR UPDATE`、`_locate_batch_job_id` 列直查与 `_write_job` 单次读**：
+  - `MysqlDocumentJobTranslationBatchRepository.get_translation_batch_snapshot` 先执行 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` 再执行 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` 并走无锁读取（彻底移除 `FOR UPDATE`）；`_locate_batch_job_id` 改为 `SELECT job_id` 列直查；`get_document_job_generation_request` 与 `get_document_job_table_value_column_replay` 保持既有 `FOR UPDATE` 写序列化契约不动。
+  - MySQL/SQLite `_locked_job_with_payload` 透传锁内 `raw_payload` 给 `_write_job(..., raw_payload=...)` 执行整字典合并 `{**raw_payload, **record.model_dump(mode="json")}`（完整保留 `_generation_requests_v1` 等全部私有/未知顶层键），消除事务内二次 `SELECT payload` 与重复 JSON 解析。
+- **剩余 OOM 流式收敛与 S3 客户端复用**：
+  - `execution.py::_register_image_assets_archive` 优先在 `settings.tmp_dir` 创建 `md2word-img-archive-*` 临时目录（已纳入 `temp_cleanup.py::MANAGED_TEMP_DIR_PREFIXES`）落盘构建 ZIP 并经 `register_generated_content(source_path=...)` 流式登记；
+  - `preview.py` 在对象登记后立即释放 `output`，并仅在登记后 `artifact_evidence` 与完成后 `observe_current_preview` 切换为 `verify_page_images=False, verify_artifact_digests=True`；
+  - `FileUploadService._s3_client()` 在实例上按 `(os.getpid(), endpoint_url, region_name, access_key_id, sha256(secret_access_key))` 加锁缓存，且 `read_file_content()` 用 `try/finally: body.close()` 保证连接归还。测试：`tests/test_hotpath_scan_lock_oom_batch3b.py`、`tests/test_file_upload_async.py`。
