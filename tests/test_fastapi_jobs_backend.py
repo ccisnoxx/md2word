@@ -2379,6 +2379,8 @@ class FastAPIJobsBackendTests(TestCase):
             with TestClient(app) as client:
                 admin_headers = build_auth_header(client, username="admin", password="admin-pass")
                 operator_headers = build_auth_header(client)
+                # 清理登录留存的 operator Cookie，避免覆盖后续纯 X-Admin-Token 凭据路径。
+                client.cookies.clear()
                 audit_actions_before = [event.action for event in runtime.audit_event_repository.list_audit_events()]
                 admin_response = client.get("/api/v1/health/ops-alerts", headers=admin_headers)
                 legacy_admin_response = client.get("/api/v1/health/ops-alerts", headers={"X-Admin-Token": "secret-admin"})
@@ -4237,7 +4239,11 @@ class FastAPIJobsBackendTests(TestCase):
         self.assertEqual(execute_response.status_code, 200)
         execute_payload = execute_response.json()
         self.assertTrue(execute_payload["executed"])
-        self.assertEqual(execute_payload["queued_task_id"], f"eager:{job.id}")
+        queued_task_id = execute_payload["queued_task_id"]
+        self.assertRegex(
+            queued_task_id,
+            rf"^document-job-{job.id}-g{job.retry_count}-[0-9a-f]{{8}}$",
+        )
         self.assertEqual(execute_payload["replayable_callback_messages"], 1)
         self.assertEqual(execute_payload["ignored_callback_messages"], 0)
         self.assertEqual(execute_payload["audit_events_written"], 1)
@@ -4251,7 +4257,7 @@ class FastAPIJobsBackendTests(TestCase):
         replay_audit_events = [event for event in audit_events if event.action == "document_job.replay_execution"]
         self.assertEqual(len(replay_audit_events), 1)
         self.assertEqual(replay_audit_events[0].reason, "manual replay from ops test")
-        self.assertEqual(replay_audit_events[0].details["queued_task_id"], f"eager:{job.id}")
+        self.assertEqual(replay_audit_events[0].details["queued_task_id"], queued_task_id)
         self.assertEqual(unsupported_response.status_code, 409)
         self.assertEqual(operator_response.status_code, 403)
 
@@ -6864,6 +6870,8 @@ class FastAPIJobsBackendTests(TestCase):
 
             with TestClient(app) as client:
                 headers = build_auth_header(client)
+                # 清理登录留存的 HttpOnly Cookie，避免无 Authorization 请求误走 Cookie CSRF 分支。
+                client.cookies.clear()
                 missing_token = client.post(
                     "/api/v1/files/upload-url",
                     json={
@@ -10823,6 +10831,8 @@ class FastAPIJobsBackendTests(TestCase):
                     },
                 )
                 pending_file_id = authorize_response.json()["file_id"]
+                # 清理登录留存的 HttpOnly Cookie，确保无 Authorization 请求返回 401 unauthorized。
+                client.cookies.clear()
                 missing_token = client.post(
                     "/api/v1/document-jobs",
                     json={"source_file_id": pending_file_id},
@@ -15655,6 +15665,8 @@ class FastAPIJobsBackendTests(TestCase):
                     username="admin",
                     password="admin-pass",
                 )
+                # 清理登录留存的 admin Cookie，确保匿名访问按未认证场景校验 403。
+                client.cookies.clear()
                 anonymous_response = client.get(
                     "/api/v1/translation-profiles/electronics-en2zh/draft"
                 )

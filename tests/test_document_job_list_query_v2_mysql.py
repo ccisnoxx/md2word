@@ -156,6 +156,29 @@ class MysqlV2GuardTests(TestCase):
             case.query = DocumentJobListQuery("T", "C", as_of=NOW)
             case.test_receipt_error_prefixes_and_narrow_table_guard()
 
+    def test_normalize_expires_at_utc_us_handles_year_boundary_offsets_without_overflow(self):
+        """跨 MINYEAR/MAXYEAR 时区偏移的到期时间必须可无损规范化为 UTC 微秒整数而不触发 OverflowError。"""
+        from datetime import datetime, timedelta, timezone
+        from app.domains.files.result_registration import normalize_expires_at_utc_us
+
+        epoch_plus_8 = datetime(1970, 1, 1, 8, 0, 0, 123456, tzinfo=timezone(timedelta(hours=8)))
+        self.assertEqual(normalize_expires_at_utc_us(epoch_plus_8), 123456)
+        self.assertEqual(normalize_expires_at_utc_us("1970-01-01T00:00:01.000001Z"), 1_000_001)
+
+        upper_boundary = datetime(9999, 12, 31, 23, tzinfo=timezone(-timedelta(hours=14)))
+        expected_upper = (
+            (datetime(9999, 12, 31, 23, tzinfo=timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc))
+            + timedelta(hours=14)
+        ) // timedelta(microseconds=1)
+        self.assertEqual(normalize_expires_at_utc_us(upper_boundary), expected_upper)
+
+        lower_boundary = datetime(1, 1, 1, 1, tzinfo=timezone(timedelta(hours=14)))
+        expected_lower = (
+            (datetime(1, 1, 1, 1, tzinfo=timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc))
+            - timedelta(hours=14)
+        ) // timedelta(microseconds=1)
+        self.assertEqual(normalize_expires_at_utc_us(lower_boundary), expected_lower)
+
     def test_create_failure_never_drops_existing_database(self):
         env = dict(MD2WORD_TEST_MYSQL="1", MD2WORD_TEST_MYSQL_HOST="127.0.0.1", MD2WORD_TEST_MYSQL_PORT="33060",
                    MD2WORD_TEST_MYSQL_USER="test", MD2WORD_TEST_MYSQL_PASSWORD="placeholder")

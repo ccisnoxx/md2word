@@ -89,6 +89,8 @@ class AcceptanceCenterApiTests(TestCase):
                 admin_headers = build_auth_header(client, username="admin", password="admin-pass")
                 operator_headers = build_auth_header(client, username="operator", password="operator-pass")
 
+                # 清理登录留存的 HttpOnly Cookie，确保未认证请求按纯匿名场景校验 401。
+                client.cookies.clear()
                 unauthenticated_list = client.get("/api/v1/acceptance/runs")
                 operator_forbidden = client.get("/api/v1/acceptance/runs", headers=operator_headers)
                 list_response = client.get("/api/v1/acceptance/runs", headers=admin_headers)
@@ -235,6 +237,8 @@ class AcceptanceCenterApiTests(TestCase):
                 admin_headers = build_auth_header(client, username="admin", password="admin-pass")
                 operator_headers = build_auth_header(client, username="operator", password="operator-pass")
 
+                # 清理登录留存的 HttpOnly Cookie，确保未认证写入请求按纯匿名场景校验 401。
+                client.cookies.clear()
                 unauthenticated_upsert = client.post("/api/v1/acceptance/runs", json=create_payload)
                 operator_forbidden = client.post("/api/v1/acceptance/runs", headers=operator_headers, json=create_payload)
                 create_response = client.post("/api/v1/acceptance/runs", headers=admin_headers, json=create_payload)
