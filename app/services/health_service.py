@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections import Counter
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from pathlib import Path
 from threading import Lock
 import time
 from typing import Any, Literal
+from uuid import uuid4
 
 from app.api.v1.routers.health_schemas import (
     HealthDeploymentInfo,
@@ -103,18 +105,31 @@ class HealthService:
         self._pdf_sandbox_client = build_pdf_sandbox_client(settings)
         self._pdf_sandbox_health_lock = Lock()
         self._pdf_sandbox_health_cache: tuple[float, tuple[bool, str | None]] | None = None
+        self._write_probe_lock = Lock()
+        self._write_probe_cache: dict[Path, tuple[float, bool]] = {}
         self.started_at = utc_now()
 
     def _is_writable(self, path: Path | None = None) -> bool:
-        target = path or self.settings.data_path
-        target.mkdir(parents=True, exist_ok=True)
-        probe = target / ".write_probe"
+        target = (path or self.settings.data_path).resolve()
+        ttl = self.settings.health_write_probe_cache_ttl_seconds
+        now_mono = time.monotonic()
+        if ttl > 0:
+            with self._write_probe_lock:
+                cached = self._write_probe_cache.get(target)
+                if cached is not None and (now_mono - cached[0]) < ttl:
+                    return cached[1]
         try:
+            target.mkdir(parents=True, exist_ok=True)
+            probe = target / f".write_probe.{os.getpid()}.{uuid4().hex[:8]}"
             probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            writable = True
         except OSError:
-            return False
-        probe.unlink(missing_ok=True)
-        return True
+            writable = False
+        if ttl > 0:
+            with self._write_probe_lock:
+                self._write_probe_cache[target] = (time.monotonic(), writable)
+        return writable
 
     def build_dependency_checks(self) -> dict[str, Any]:
         template_path = self.settings.default_template_path
@@ -421,7 +436,9 @@ class HealthService:
                 "canceled_unsettled_count": canceled_unsettled_count,
             }
         settle_alert_threshold = self.settings.cancellation_settlement_alert_after_seconds
-        for job in self.document_job_repository.list_document_jobs():
+        narrow_loader = getattr(self.document_job_repository, "list_active_or_unsettled_document_jobs", None)
+        jobs = narrow_loader() if callable(narrow_loader) else self.document_job_repository.list_document_jobs()
+        for job in jobs:
             if job.is_deleting_or_deleted:
                 continue
             if (
@@ -778,9 +795,12 @@ class HealthService:
     def _build_document_job_status_counts(self) -> dict[str, int]:
         """统计未归档 document_jobs 的状态，匹配运维看板只读列表语义。"""
 
-        counts: Counter[str] = Counter()
         if self.document_job_repository is None:
             return {}
+        counter_fn = getattr(self.document_job_repository, "count_unarchived_document_jobs_by_status", None)
+        if callable(counter_fn):
+            return dict(sorted((str(k), int(v)) for k, v in counter_fn().items()))
+        counts: Counter[str] = Counter()
         for job in self.document_job_repository.list_document_jobs():
             if job.archived_at is None:
                 counts[job.status] += 1
@@ -789,6 +809,9 @@ class HealthService:
     def _count_audit_events(self) -> int:
         if self.audit_event_repository is None:
             return 0
+        counter_fn = getattr(self.audit_event_repository, "count_audit_events", None)
+        if callable(counter_fn):
+            return int(counter_fn())
         return len(self.audit_event_repository.list_audit_events())
 
     def _build_resource_version_counts(self) -> dict[str, int]:

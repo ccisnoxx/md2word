@@ -33,7 +33,7 @@ from app.domains.document_jobs.models import (
     DocumentJobTranslationBatchRecord,
 )
 from app.domains.document_jobs.delivery_state import (
-    backfill_document_job_state_payload, document_job_state_columns,
+    backfill_document_job_state_payload, document_job_index_columns, document_job_state_columns,
 )
 from app.domains.document_jobs.repository import (
     TranslationBatchTreeInvalidError,
@@ -65,10 +65,12 @@ class SqliteDocumentJobRepository:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "INSERT INTO document_jobs (job_id, payload, created_at, updated_at, "
+                "status, archived, mineru_data_id, mineru_batch_id, "
                 "quality_status, review_status, delivery_status, quality_summary_json, list_query_json, "
-                "list_descriptor_key, list_receipt_key, list_table_snapshot_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "list_descriptor_key, list_receipt_key, list_table_snapshot_key) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(),
-                 *document_job_state_columns(record), *projection),
+                 *document_job_index_columns(record), *document_job_state_columns(record), *projection),
             )
         return record
 
@@ -87,10 +89,11 @@ class SqliteDocumentJobRepository:
         projection = document_job_list_storage_from_raw(serialized)
         connection.execute(
             "UPDATE document_jobs SET payload = ?, created_at = ?, updated_at = ?, "
+            "status = ?, archived = ?, mineru_data_id = ?, mineru_batch_id = ?, "
             "quality_status = ?, review_status = ?, delivery_status = ?, quality_summary_json = ?, list_query_json = ?, "
             "list_descriptor_key = ?, list_receipt_key = ?, list_table_snapshot_key = ? WHERE job_id = ?",
             (serialized, record.created_at.isoformat(), record.updated_at.isoformat(),
-             *document_job_state_columns(record), *projection, record.id),
+             *document_job_index_columns(record), *document_job_state_columns(record), *projection, record.id),
         )
 
     @contextmanager
@@ -116,6 +119,68 @@ class SqliteDocumentJobRepository:
         if row is None:
             return None
         return hydrate_job_from_payload(row["payload"])
+
+    def find_document_job_by_mineru_reference(
+        self,
+        *,
+        data_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> DocumentJobRecord | None:
+        """按索引列查找 MinerU 回调目标任务，避免验签前全表扫描。"""
+
+        normalized_data_id = (data_id or "").strip()
+        normalized_batch_id = (batch_id or "").strip()
+        if not normalized_data_id and not normalized_batch_id:
+            return None
+        with self.backend.connect() as connection:
+            if normalized_data_id:
+                candidates = []
+                by_data_id = connection.execute(
+                    "SELECT payload, created_at, job_id FROM document_jobs "
+                    "WHERE mineru_data_id = ? ORDER BY created_at, job_id LIMIT 1",
+                    (normalized_data_id,),
+                ).fetchone()
+                if by_data_id is not None:
+                    candidates.append(by_data_id)
+                by_job_id = connection.execute(
+                    "SELECT payload, created_at, job_id FROM document_jobs WHERE job_id = ?",
+                    (normalized_data_id,),
+                ).fetchone()
+                if by_job_id is not None:
+                    candidates.append(by_job_id)
+                if candidates:
+                    best = min(candidates, key=lambda row: (row["created_at"], row["job_id"]))
+                    return hydrate_job_from_payload(best["payload"])
+            if normalized_batch_id:
+                by_batch_id = connection.execute(
+                    "SELECT payload FROM document_jobs "
+                    "WHERE mineru_batch_id = ? ORDER BY created_at, job_id LIMIT 1",
+                    (normalized_batch_id,),
+                ).fetchone()
+                if by_batch_id is not None:
+                    return hydrate_job_from_payload(by_batch_id["payload"])
+        return None
+
+    def count_unarchived_document_jobs_by_status(self) -> dict[str, int]:
+        """利用 (archived, status) 索引聚合未归档任务状态数。"""
+
+        with self.backend.connect() as connection:
+            rows = connection.execute(
+                "SELECT status, COUNT(*) AS count FROM document_jobs "
+                "WHERE archived = 0 GROUP BY status ORDER BY status"
+            ).fetchall()
+        return {str(row["status"]): int(row["count"]) for row in rows if row["status"]}
+
+    def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
+        """仅查询活跃（pending/queued/running 未归档）或 canceled 任务。"""
+
+        with self.backend.connect() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM document_jobs "
+                "WHERE (archived = 0 AND status IN ('pending', 'queued', 'running')) OR status = 'canceled' "
+                "ORDER BY created_at, job_id"
+            ).fetchall()
+        return [hydrate_job_from_payload(row["payload"]) for row in rows]
 
     def list_document_jobs(self) -> list[DocumentJobRecord]:
         with self.backend.connect() as connection:
@@ -244,12 +309,14 @@ class SqliteDocumentJobRepository:
             except DocumentJobListProjectionUnstable:
                 # 状态回填保留原始缺键；不能把模型生成的 now 冻结成查询事实。
                 projection = (None, None, None, None)
+            validated = DocumentJobRecord.model_validate(updated)
             connection.execute(
-                "UPDATE document_jobs SET payload = ?, quality_status = ?, review_status = ?, "
+                "UPDATE document_jobs SET payload = ?, status = ?, archived = ?, "
+                "mineru_data_id = ?, mineru_batch_id = ?, quality_status = ?, review_status = ?, "
                 "delivery_status = ?, quality_summary_json = ?, list_query_json = ?, "
                 "list_descriptor_key = ?, list_receipt_key = ?, list_table_snapshot_key = ? WHERE job_id = ?",
-                (serialized,
-                 *document_job_state_columns(DocumentJobRecord.model_validate(updated)), *projection, job_id),
+                (serialized, *document_job_index_columns(validated),
+                 *document_job_state_columns(validated), *projection, job_id),
             )
             return updated != payload
 

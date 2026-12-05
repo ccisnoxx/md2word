@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import PurePosixPath
+import posixpath
 import re
 from typing import Any
 
@@ -14,6 +15,30 @@ REVIEW_SOURCE_FIELDS = (
     "tenant_id", "company_id", "job_id", "file_type", "mime_type", "storage_provider",
     "bucket", "object_key", "size_bytes", "checksum_sha256", "etag", "status", "expires_at", "metadata",
 )
+
+
+MAX_INDEXED_OBJECT_KEY_LENGTH = 768
+
+
+def normalize_document_file_object_key(object_key: str) -> str:
+    """将对象键规范化为与发布身份查重一致的 POSIX 路径格式，用于二级索引查找。"""
+
+    return posixpath.normpath(object_key) if object_key else ""
+
+
+def document_file_index_columns(record: DocumentFileRecord) -> tuple[str | None, str, str]:
+    """返回 document_files 索引投影列：(job_id, file_type, normalized_object_key)。"""
+
+    normalized_key = normalize_document_file_object_key(record.object_key)
+    if len(normalized_key) > MAX_INDEXED_OBJECT_KEY_LENGTH:
+        raise ValueError(
+            f"document_file 规范化 object_key 长度超过索引上限 {MAX_INDEXED_OBJECT_KEY_LENGTH} 字符。"
+        )
+    return (
+        record.job_id,
+        record.file_type,
+        normalized_key,
+    )
 
 
 def review_source_descriptor(file: DocumentFileRecord) -> dict[str, Any]:

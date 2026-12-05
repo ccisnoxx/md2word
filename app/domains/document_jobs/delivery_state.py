@@ -93,3 +93,13 @@ def document_job_state_columns(job: DocumentJobRecord) -> tuple[str, str, str, s
     return (job.quality_status, job.review_status, job.delivery_status,
             json.dumps(job.quality_summary, ensure_ascii=False))
 
+
+def document_job_index_columns(job: DocumentJobRecord) -> tuple[str, int, str | None, str | None]:
+    """返回 document_jobs 索引投影列：(status, archived, mineru_data_id, mineru_batch_id)。"""
+    return (
+        job.status,
+        int(job.archived_at is not None),
+        job.mineru_data_id,
+        job.mineru_batch_id,
+    )
+

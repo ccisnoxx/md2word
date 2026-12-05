@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # app/infrastructure/persistence/file/files.py: file backend的正式文档文件仓储。
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from typing import Any
@@ -11,7 +11,7 @@ from app.domains.files.models import DocumentFileRecord
 from app.domains.files.repository import DocumentFileReaderProtocol
 from app.infrastructure.persistence.file.backend import FilePersistenceBackend
 from app.domains.files.result_registration import (
-    expired_file, materialized_file, patched_file, ensure_file_mutation_allowed,
+    expired_file, materialized_file, normalize_document_file_object_key, patched_file, ensure_file_mutation_allowed,
     reserved_file_deletion, reclaimed_file_deletion, finished_file_deletion,
     ensure_new_file_identity, ensure_result_descriptor_matches,
 )
@@ -66,6 +66,35 @@ class FileDocumentFileRepository:
         for path in sorted(self.backend.document_files_dir.glob("*.json")):
             records.append(DocumentFileRecord.model_validate(self.backend.read_json(path, {})))
         return sorted(records, key=lambda record: (record.created_at, record.id))
+
+    def list_document_files_for_job(
+        self,
+        job_id: str,
+        *,
+        include_file_ids: Sequence[str] = (),
+        file_types: Sequence[str] | None = None,
+    ) -> list[DocumentFileRecord]:
+        allowed_types = set(file_types) if file_types is not None else None
+        extra_ids = {fid for fid in include_file_ids if fid}
+        return [
+            record
+            for record in self.list_document_files()
+            if (record.job_id == job_id or record.id in extra_ids)
+            and (allowed_types is None or record.file_type in allowed_types)
+        ]
+
+    def list_document_files_by_normalized_object_keys(
+        self,
+        normalized_keys: Sequence[str],
+    ) -> list[DocumentFileRecord]:
+        key_set = {normalize_document_file_object_key(key) for key in normalized_keys if key}
+        if not key_set:
+            return []
+        return [
+            record
+            for record in self.list_document_files()
+            if normalize_document_file_object_key(record.object_key) in key_set
+        ]
 
     def update_document_file(self, file_id: str, **patch: Any) -> DocumentFileRecord:
         with self._locked_file(file_id) as (connection, existing):

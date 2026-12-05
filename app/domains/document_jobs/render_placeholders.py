@@ -178,9 +178,14 @@ class RenderPlaceholderSource:
 
     def build_image_loader(self, job: DocumentJobRecord, document_ir: DocumentIR) -> Callable[[DocumentIRAsset], bytes | None]:
         bindings = {item.asset_ref: item for item in decode_placeholders(document_ir, require_bound=True)}
+        job_files_loader = getattr(self.file_repository, "list_document_files_for_job", None)
+        if callable(job_files_loader):
+            candidate_files = job_files_loader(job.id, file_types=("image_asset",))
+        else:
+            candidate_files = self.file_repository.list_document_files()
         image_files = {
             file.id: file
-            for file in self.file_repository.list_document_files()
+            for file in candidate_files
             if file.job_id == job.id and file.file_type == "image_asset" and file.status == "uploaded"
         }
 
