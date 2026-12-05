@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/translation-batch-lifecycle.md", "reason": "校验翻译批次续租、分片失守隔离与三端锁序合规性"}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "校验所有新增告警日志严格脱敏且不泄露异常正文或连接串"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "校验最小有效测试范围、零无关改动与仓库卫生"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "校验零 DDL 边界与持久化向后兼容性"}

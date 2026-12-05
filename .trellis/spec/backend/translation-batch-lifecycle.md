@@ -34,6 +34,7 @@ validate_translation_batch_tree(
 - `ensure_translation_batch_roots(job_id, *, generation, expected_plans)`：完整根集合一次安装或返回原现态。
 - `get_translation_batch_snapshot(job_id, *, generation=None)`：同一边界读取 job 和该代批次；MySQL 实现显式开启 `REPEATABLE READ` + `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` 一致性只读快照，不施加 `FOR UPDATE` 写锁。
 - `enqueue_translation_batch(...)` / `claim_translation_batch(...)`：显式接收 expected generation、attempt、调用预算和权威 expected plans；claim 另接唯一 lease 与起止时间。
+- `renew_translation_batch_lease(...)`：零 DDL 条件续租端口，按同 job 锁序（MySQL 固定先 `document_jobs FOR UPDATE` 再 `document_job_translation_batches FOR UPDATE`）核对任务活跃态、代次、attempt 与 `lease_owner`，仅延长 `lease_expires_at` 与 `updated_at` 且不递增 `attempt_count`；配合 `translation_execution/lease.py::TranslationBatchLeaseGuard` 在后台心跳及超长单单元分片前后续租，失守时抛出独立 `TranslationLeaseLostError` 并静默让出，严禁调用 `failures.handle_failure` 或覆写新持有者租约。
 - `update_translation_batch_if_current(...)`：运行期提交接收 expected generation、attempt、lease、job 状态/阶段与 expected plans。
 - `release_translation_batch_lease(...)` / `split_translation_batch(...)`：显式接收 expected generation、attempt、lease 和 expected plans；前者比较观察到的到期 lease，后者原子登记父状态和两个孩子。
 

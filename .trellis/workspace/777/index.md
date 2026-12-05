@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 80
+- **Total Sessions**: 86
 - **Last Active**: 2026-12-06
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~656 | Active |
+| `journal-2.md` | ~782 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,12 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 86 | 2026-12-06 | 修复全仓测试 9 项既有失败并更新 PR #101 | `f0ffd626` | `main` |
+| 85 | 2026-12-06 | 统一 execution.py 快速路径两处 CAS 未命中回读 | `5ec6e6aa` | `main` |
+| 84 | 2026-12-06 | 统一 execution.py 两处 CAS 未命中后的安全回读 | `b4b71138` | `main` |
+| 83 | 2026-12-06 | 修复 resource_identity.py 渲染器指纹不稳定问题 | `4d4693bd` | `main` |
+| 82 | 2026-12-06 | 补齐 IR 转换租约让出时 get_document_job 异常兜底（零 DDL） | `1c05a747` | `main` |
+| 81 | 2026-12-06 | 第一批零 DDL 租约执行围栏、恢复锁续租与停机竞态修复 | `a3e8dfe6` | `main` |
 | 80 | 2026-12-06 | Schema S2 索引化扩容实施、独立审查修复与归档（V4 真实 MySQL 8.4 硬门禁待执行） | `82f231b`, `d5e7176` | `main` |
 | 79 | 2026-12-05 | Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零 | `004da59e` | `main` |
 | 78 | 2026-12-05 | Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛 | `b809fd89` | `main` |

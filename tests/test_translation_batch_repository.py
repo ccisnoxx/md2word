@@ -612,3 +612,153 @@ class TranslationBatchRepositoryTests(TestCase):
             expected_plans=plans, status="succeeded", result_file_id="must-not-promote",
         ))
         self.assertEqual(batch_repository.get_translation_batch(running.id).status, "running")
+
+    def test_renew_translation_batch_lease_file_and_sqlite_boundaries(self) -> None:
+        """File 与 SQLite 的 renew_translation_batch_lease 仅在归属完全匹配时延长租期且不递增 attempt。"""
+        for kind in self._paired_kinds():
+            with self.subTest(adapter=kind), self._paired_adapters(kind) as (job_a, batch_a, job_b, batch_b):
+                plans = self._plans()
+                job_a.create_document_job(self._job())
+                batch_a.ensure_translation_batch_roots("job_batch_repo", generation=0, expected_plans=plans)
+                self._queue(batch_a, plans[0], plans, budget=4)
+                base_now = utc_now()
+                claimed = batch_a.claim_translation_batch(
+                    plans[0].batch_id,
+                    expected_generation=0,
+                    expected_attempt_count=0,
+                    lease_owner="worker-alpha",
+                    leased_at=base_now,
+                    lease_expires_at=base_now + timedelta(seconds=60),
+                    provider_call_budget=4,
+                    expected_plans=plans,
+                )
+                assert claimed is not None
+
+                extended_at = base_now + timedelta(seconds=20)
+                extended_expires = base_now + timedelta(seconds=180)
+                renewed = batch_b.renew_translation_batch_lease(
+                    claimed.id,
+                    expected_generation=0,
+                    expected_attempt_count=1,
+                    expected_lease_owner="worker-alpha",
+                    lease_expires_at=extended_expires,
+                    now=extended_at,
+                )
+                self.assertIsNotNone(renewed)
+                assert renewed is not None
+                self.assertEqual(renewed.attempt_count, 1)
+                self.assertEqual(renewed.status, "running")
+                self.assertEqual(renewed.lease_owner, "worker-alpha")
+                self.assertEqual(renewed.lease_expires_at, extended_expires)
+
+                # owner / attempt / generation 失配必须被拒绝且不改写原租约
+                self.assertIsNone(
+                    batch_b.renew_translation_batch_lease(
+                        claimed.id,
+                        expected_generation=0,
+                        expected_attempt_count=1,
+                        expected_lease_owner="worker-other",
+                        lease_expires_at=base_now + timedelta(seconds=300),
+                        now=extended_at,
+                    )
+                )
+                self.assertIsNone(
+                    batch_b.renew_translation_batch_lease(
+                        claimed.id,
+                        expected_generation=0,
+                        expected_attempt_count=2,
+                        expected_lease_owner="worker-alpha",
+                        lease_expires_at=base_now + timedelta(seconds=300),
+                        now=extended_at,
+                    )
+                )
+                self.assertIsNone(
+                    batch_b.renew_translation_batch_lease(
+                        claimed.id,
+                        expected_generation=1,
+                        expected_attempt_count=1,
+                        expected_lease_owner="worker-alpha",
+                        lease_expires_at=base_now + timedelta(seconds=300),
+                        now=extended_at,
+                    )
+                )
+                persisted = batch_a.get_translation_batch(claimed.id)
+                assert persisted is not None
+                self.assertEqual(persisted.lease_expires_at, extended_expires)
+
+                # 父任务已取消或超时后禁止续租
+                job_a.update_document_job("job_batch_repo", status="canceled", stage="canceled")
+                self.assertIsNone(
+                    batch_b.renew_translation_batch_lease(
+                        claimed.id,
+                        expected_generation=0,
+                        expected_attempt_count=1,
+                        expected_lease_owner="worker-alpha",
+                        lease_expires_at=base_now + timedelta(seconds=360),
+                        now=extended_at,
+                    )
+                )
+
+    def test_fake_mysql_renew_translation_batch_lease_locks_job_before_batch(self) -> None:
+        """fake MySQL 的 renew_translation_batch_lease 必须同连接固定先锁 document_jobs 再锁 batch。"""
+        database = _RecordingMysqlDatabase()
+        backend = MysqlPersistenceBackend(
+            MysqlPersistenceConfig(host="127.0.0.1", port=3306, user="test", password="", database="test"),
+            connect_factory=database.connect,
+            initialize=False,
+        )
+        job_repository = MysqlDocumentJobRepository(backend)
+        batch_repository = MysqlDocumentJobTranslationBatchRepository(backend)
+        job_repository.create_document_job(self._job())
+        plans = self._plans()
+        batch_repository.ensure_translation_batch_roots("job_batch_repo", generation=0, expected_plans=plans)
+        self._queue(batch_repository, plans[0], plans, budget=4)
+        base_now = utc_now()
+        claimed = batch_repository.claim_translation_batch(
+            plans[0].batch_id,
+            expected_generation=0,
+            expected_attempt_count=0,
+            lease_owner="mysql-worker",
+            leased_at=base_now,
+            lease_expires_at=base_now + timedelta(seconds=60),
+            provider_call_budget=4,
+            expected_plans=plans,
+        )
+        assert claimed is not None
+
+        new_expires = base_now + timedelta(seconds=240)
+        renewed = batch_repository.renew_translation_batch_lease(
+            claimed.id,
+            expected_generation=0,
+            expected_attempt_count=1,
+            expected_lease_owner="mysql-worker",
+            lease_expires_at=new_expires,
+            now=base_now + timedelta(seconds=10),
+        )
+        self.assertIsNotNone(renewed)
+        assert renewed is not None
+        self.assertEqual(renewed.attempt_count, 1)
+        self.assertEqual(renewed.lease_expires_at, new_expires)
+
+        queries = database.connection_logs[-1]
+        job_lock_index = next(
+            idx for idx, sql in enumerate(queries) if "from document_jobs" in sql and "for update" in sql
+        )
+        batch_lock_index = next(
+            idx
+            for idx, sql in enumerate(queries)
+            if "from document_job_translation_batches" in sql and "for update" in sql
+        )
+        self.assertLess(job_lock_index, batch_lock_index)
+
+        # 失配 owner 返回 None
+        self.assertIsNone(
+            batch_repository.renew_translation_batch_lease(
+                claimed.id,
+                expected_generation=0,
+                expected_attempt_count=1,
+                expected_lease_owner="other-worker",
+                lease_expires_at=base_now + timedelta(seconds=360),
+                now=base_now + timedelta(seconds=15),
+            )
+        )

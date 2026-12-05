@@ -37,6 +37,7 @@ ApplicationErrorCode = Literal[
     "unauthorized",
     "forbidden",
     "role_forbidden",
+    "csrf_failed",
     "not_found",
     "conflict",
     "service_unavailable",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # app/domains/document_jobs/stage_lease.py: 主任务阶段执行租约纯状态机与受控心跳管理器。
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
@@ -9,10 +10,15 @@ import os
 from pathlib import Path
 import socket
 import tempfile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+import time
 from typing import Any
 from uuid import uuid4
 
+from app.core.coordination.distributed_lease import (
+    compute_lease_safety_margin,
+    is_non_recoverable_lease_error,
+)
 from app.domains.document_jobs.models import (
     DocumentJobRecord,
     DocumentJobStageLease,
@@ -262,16 +268,11 @@ def merge_stage_lease_payload(
 def _is_non_recoverable_heartbeat_error(exc: BaseException) -> bool:
     """识别连接池关闭或测试临时目录销毁等不可恢复关闭错误，避免心跳线程无意义空转。"""
 
-    if isinstance(exc, FileNotFoundError):
-        return True
-    if isinstance(exc, RuntimeError):
-        text = str(exc).lower()
-        return "连接池已关闭" in text or "closed" in text
-    return False
+    return is_non_recoverable_lease_error(exc)
 
 
 class StageLeaseGuard:
-    """受控阶段租约与后台心跳上下文管理器；退出必停线程并释放未自动清空的租约。"""
+    """受控阶段租约与后台心跳上下文管理器；维护单调时钟本地过期红线，退出必停线程并释放未自动清空的租约。"""
 
     def __init__(
         self,
@@ -284,6 +285,7 @@ class StageLeaseGuard:
         renew_interval_seconds: int,
         lease_owner: str | None = None,
         trace_id: str | None = None,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._job_repository = job_repository
         self._initial_job = job
@@ -293,9 +295,17 @@ class StageLeaseGuard:
         self._renew_interval_seconds = max(0, int(renew_interval_seconds))
         self._lease_owner = lease_owner or build_stage_lease_owner(subphase)
         self._trace_id = trace_id
+        self._monotonic = monotonic_fn
+        self._safety_margin_seconds = compute_lease_safety_margin(self._ttl_seconds)
+        # _state_lock 仅保护本地时钟与失败计数，_renew_lock 串行 DB 续租，避免慢 DB 阻塞 should_abort()。
+        self._state_lock = Lock()
+        self._renew_lock = Lock()
         self._stop_event = Event()
         self._thread: Thread | None = None
         self._released = False
+        self._last_renewed_mono: float | None = None
+        self._local_lease_deadline_mono: float | None = None
+        self._consecutive_renew_failures = 0
 
         self.acquired = False
         self.job: DocumentJobRecord = job
@@ -311,6 +321,20 @@ class StageLeaseGuard:
     def lease_token(self) -> str | None:
         return self.lease.lease_token if self.lease is not None else None
 
+    @property
+    def consecutive_renew_failures(self) -> int:
+        with self._state_lock:
+            return self._consecutive_renew_failures
+
+    def _is_locally_expired(self) -> bool:
+        """按单调时钟检查本地租约是否已越过安全截止线。"""
+
+        with self._state_lock:
+            deadline = self._local_lease_deadline_mono
+        if deadline is None:
+            return False
+        return self._monotonic() >= deadline
+
     def mark_released(self) -> None:
         """标记租约已由状态推进或结果选定 CAS 原子清空，退出时不再重复释放。"""
 
@@ -318,11 +342,96 @@ class StageLeaseGuard:
         self._stop_event.set()
 
     def should_abort(self) -> bool:
-        """判断当前阶段执行是否应协作中止（租约已失守或 Worker 进入优雅停机）。"""
+        """判断当前阶段执行是否应协作中止（本地超期/租约失守或 Worker 进入优雅停机）。"""
 
+        if self.acquired and not self._released and self._is_locally_expired():
+            self.lease_lost.set()
         return self.lease_lost.is_set() or is_worker_shutting_down()
 
+    def _attempt_renew(self, *, fail_closed_on_error: bool) -> bool:
+        """执行一次带单调时钟边界判定的续租；不可恢复错误、越线或 fail-closed 异常立即置位 lease_lost。"""
+
+        token = self.lease_token
+        if token is None or not self.acquired or self._released or self.should_abort():
+            return False
+        system_logger = logging.getLogger("system")
+        with self._renew_lock:
+            if self._released or self.should_abort():
+                return False
+            renew_started_mono = self._monotonic()
+            try:
+                renewed = self._job_repository.renew_document_job_stage_lease(
+                    self._initial_job.id,
+                    expected_generation=self._initial_job.retry_count,
+                    allowed_stages=self._allowed_stages,
+                    subphase=self._subphase,
+                    lease_owner=self._lease_owner,
+                    lease_token=token,
+                    ttl_seconds=self._ttl_seconds,
+                )
+            except Exception as exc:
+                with self._state_lock:
+                    self._consecutive_renew_failures += 1
+                    failures = self._consecutive_renew_failures
+                    deadline = self._local_lease_deadline_mono
+                now_mono = self._monotonic()
+                remaining = max(0.0, (deadline - now_mono) if deadline is not None else 0.0)
+                non_recoverable = _is_non_recoverable_heartbeat_error(exc)
+                locally_expired = deadline is not None and now_mono >= deadline
+                system_logger.warning(
+                    "[trace_id=%s job_id=%s subphase=%s error_type=%s consecutive_failures=%s remaining_seconds=%.1f] "
+                    "阶段租约心跳续租异常。",
+                    self._trace_id,
+                    self._initial_job.id,
+                    self._subphase,
+                    type(exc).__name__,
+                    failures,
+                    remaining,
+                )
+                if non_recoverable or locally_expired or fail_closed_on_error:
+                    self.lease_lost.set()
+                    return False
+                return True
+            if renewed is None:
+                self.lease_lost.set()
+                return False
+            with self._state_lock:
+                self._last_renewed_mono = renew_started_mono
+                self._local_lease_deadline_mono = (
+                    renew_started_mono + float(self._ttl_seconds) - self._safety_margin_seconds
+                )
+                self._consecutive_renew_failures = 0
+            return True
+
+    def ensure_lease_active(self, *, force_renew: bool = False) -> bool:
+        """在关键外部副作用前确认租约仍归属当前 Worker；force_renew=True 对 DB 异常采取 fail-closed。"""
+
+        if not self.acquired or self._released or self.should_abort():
+            return False
+        with self._state_lock:
+            failures = self._consecutive_renew_failures
+            last_renewed = self._last_renewed_mono
+            deadline = self._local_lease_deadline_mono
+        now_mono = self._monotonic()
+        sync_threshold = (
+            float(self._renew_interval_seconds)
+            if self._renew_interval_seconds > 0
+            else max(1.0, float(self._ttl_seconds) / 3.0)
+        )
+        elapsed = (now_mono - last_renewed) if last_renewed is not None else 0.0
+        remaining = (deadline - now_mono) if deadline is not None else float(self._ttl_seconds)
+        need_renew = (
+            force_renew
+            or failures > 0
+            or elapsed >= sync_threshold
+            or remaining <= float(self._ttl_seconds) / 3.0
+        )
+        if not need_renew:
+            return True
+        return self._attempt_renew(fail_closed_on_error=force_renew) and not self.should_abort()
+
     def __enter__(self) -> "StageLeaseGuard":
+        claim_started_mono = self._monotonic()
         result = self._job_repository.claim_document_job_stage_lease(
             self._initial_job.id,
             expected_generation=self._initial_job.retry_count,
@@ -335,46 +444,29 @@ class StageLeaseGuard:
         self.job = result.job
         self.lease = result.lease
         self.active_holder_expires_at = result.active_holder_expires_at
-        if self.acquired and self.lease is not None and self._renew_interval_seconds > 0:
-            self._thread = Thread(
-                target=self._heartbeat_loop,
-                name=f"md2word-stage-lease-{self._initial_job.id[:8]}",
-                daemon=True,
-            )
-            self._thread.start()
+        if self.acquired and self.lease is not None:
+            with self._state_lock:
+                self._last_renewed_mono = claim_started_mono
+                self._local_lease_deadline_mono = (
+                    claim_started_mono + float(self._ttl_seconds) - self._safety_margin_seconds
+                )
+                self._consecutive_renew_failures = 0
+            if self._renew_interval_seconds > 0:
+                self._thread = Thread(
+                    target=self._heartbeat_loop,
+                    name=f"md2word-stage-lease-{self._initial_job.id[:8]}",
+                    daemon=True,
+                )
+                self._thread.start()
         return self
 
     def _heartbeat_loop(self) -> None:
-        token = self.lease_token
-        if token is None:
+        if self.lease_token is None:
             return
-        system_logger = logging.getLogger("system")
         while not self._stop_event.wait(self._renew_interval_seconds):
-            if self._released or is_worker_shutting_down():
+            if self._released or self.should_abort():
                 return
-            try:
-                renewed = self._job_repository.renew_document_job_stage_lease(
-                    self._initial_job.id,
-                    expected_generation=self._initial_job.retry_count,
-                    allowed_stages=self._allowed_stages,
-                    subphase=self._subphase,
-                    lease_owner=self._lease_owner,
-                    lease_token=token,
-                    ttl_seconds=self._ttl_seconds,
-                )
-            except Exception as exc:
-                system_logger.warning(
-                    "[trace_id=%s job_id=%s subphase=%s error_type=%s] 阶段租约心跳续租异常。",
-                    self._trace_id,
-                    self._initial_job.id,
-                    self._subphase,
-                    type(exc).__name__,
-                )
-                if _is_non_recoverable_heartbeat_error(exc):
-                    return
-                continue
-            if renewed is None:
-                self.lease_lost.set()
+            if not self._attempt_renew(fail_closed_on_error=False):
                 return
 
     def close(self) -> None:

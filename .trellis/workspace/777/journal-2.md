@@ -654,3 +654,129 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 
 - 上线前硬门禁（V4）：在真实 MySQL 8.4 环境显式配置 MD2WORD_TEST_MYSQL=1 及 loopback 临时连接参数运行 tests/test_schema_s2_mysql_explain_and_concurrency.py 与 tests/test_document_file_read_session_mysql.py，确认 6 条 EXPLAIN 计划、并发无死锁与 v1->v2 四阶段演练全绿。
 - 按四阶段在线发布 Runbook 推进生产：Phase 1 --schema-only -> Phase 2 Dual-Write（开关关）-> Phase 3 无偏移 --backfill-only + --check-only --verify-backfill -> Phase 4 灰度开启 JOBS_MYSQL_INDEXED_READS_V2_ENABLED=true。
+
+
+## Session 81: 第一批零 DDL 租约执行围栏、恢复锁续租与停机竞态修复
+
+**Date**: 2026-12-06
+**Task**: 第一批零 DDL 租约执行围栏、恢复锁续租与停机竞态修复
+**Branch**: `main`
+
+### Summary
+
+完成静态复审第一批 4 项零 DDL 可靠性加固：1) StageLeaseGuard 引入单调时钟本地过期红线、锁分离、不可恢复异常即置 lease_lost 及外部副作用前 ensure_lease_active 校验（MinerU 上传前 fail-closed）；2) 三端持久化新增 renew_translation_batch_lease（MySQL 严守 job->batch 锁序），引入 TranslationBatchLeaseGuard 与 TranslationLeaseLostError 实现长分片片间续租与失守静默让出；3) 抽离 app/core/coordination/distributed_lease.py 解耦 document_jobs 与 files.cleanup_lock，启动/周期恢复主循环接入 refresh_lock 续租与失守即停，新增启动恢复单轮上限；4) 修复 app/main.py lifespan 关闭共享总超时并在仍有存活后台线程时跳过销毁共享 runtime。128 项定向单测、依赖/OpenAPI 门禁与仓库卫生全绿；真实 MySQL 8.4/Redis/Celery/远端外调留待远端准生产验收。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `a3e8dfe6` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 82: 补齐 IR 转换租约让出时 get_document_job 异常兜底（零 DDL）
+
+**Date**: 2026-12-06
+**Task**: 补齐 IR 转换租约让出时 get_document_job 异常兜底（零 DDL）
+**Branch**: `main`
+
+### Summary
+
+根据 diff 审查意见补齐 app/domains/document_jobs/execution.py 中 IR 转换阶段 5 处 ensure_lease_active() 与相邻 1 处 should_abort() 让出分支的 get_document_job() 异常兜底（复用局部 _latest_job_after_abort），防止 DB 断连二次异常落入 fail_stage_attempt 误标任务失败；补充定向回归单测 test_ir_conversion_lease_abort_db_read_error_does_not_fail_job。独立定向回归 15+26 项与仓库卫生检查全部通过（零 DDL）。验证中顺带实证发现一处无关既有缺陷：app/services/renderer/resource_identity.py 使用 marshal.dumps(fn.__code__) 在 CPython 3.11 中会随 document_ir_hash 首次执行改变字节码对象哈希，留待单独评估修复。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1c05a747` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 83: 修复 resource_identity.py 渲染器指纹不稳定问题
+
+**Date**: 2026-12-06
+**Task**: 修复 resource_identity.py 渲染器指纹不稳定问题
+**Branch**: `main`
+
+### Summary
+
+将 renderer_implementation_identity 从受 CPython marshal v4 FLAG_REF 引用计数、PYTHONHASHSEED（frozenset 顺序）和 co_filename 影响的哈希改为基于规范化 CodeType 结构的确定性 SHA-256，并在首次计算前预加载 app.services.renderer 与 app.conversion.docx_rules 全部子模块消除冷/热进程漂移；补充 tests/test_renderer_resource_identity.py（3/3 通过），同进程联合验证 test_lease_fencing_and_shutdown_hardening_batch1.py + test_document_job_stage_lease.py（41/41 通过）及发布/渲染证据测试（11/11 通过），不涉及 DDL，未 push。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `4d4693bd` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 84: 统一 execution.py 两处 CAS 未命中后的安全回读
+
+**Date**: 2026-12-06
+**Task**: 统一 execution.py 两处 CAS 未命中后的安全回读
+**Branch**: `main`
+
+### Summary
+
+将 app/domains/document_jobs/execution.py 中 _convert_and_save_document_ir 的翻译分支与直转分支 CAS 返回 None 后的两处 get_document_job 回读统一改为 _latest_job_after_abort()，避免 DB 断连二次异常误入 fail_stage_attempt；在 tests/test_lease_fencing_and_shutdown_hardening_batch1.py 补充两条路径的回归测试，验证 test_lease_fencing_and_shutdown_hardening_batch1.py + test_document_job_stage_lease.py（42/42 通过）及仓规校验通过，不涉及 DDL，未 push。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `b4b71138` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 85: 统一 execution.py 快速路径两处 CAS 未命中回读
+
+**Date**: 2026-12-06
+**Task**: 统一 execution.py 快速路径两处 CAS 未命中回读
+**Branch**: `main`
+
+### Summary
+
+将 app/domains/document_jobs/execution.py 中 _convert_and_save_document_ir 的 _latest_job_after_abort() 提升至方法顶部，统一覆盖租约前与租约后两处 document_ir_file_id 快速路径 CAS 返回 None 后的回读，避免 DB 断连二次异常误入外层 fail_stage_attempt（保留向 start_generation 正向移交的读取语义）；在 tests/test_lease_fencing_and_shutdown_hardening_batch1.py 补充两条快速路径回归测试，联合验证 43/43 通过且仓规校验 0 命中，不涉及 DDL，未 push。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `5ec6e6aa` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 86: 修复全仓测试 9 项既有失败并更新 PR #101
+
+**Date**: 2026-12-06
+**Task**: 修复全仓测试 9 项既有失败并更新 PR #101
+**Branch**: `main`
+
+### Summary
+
+修复全仓 unittest 9 项既有失败/报错（零 DDL）：1) app/domains/files/result_registration.py::normalize_expires_at_utc_us 改用 utcoffset 差值避免跨 MINYEAR/MAXYEAR 时区触发 OverflowError，并补充边界回归测试；2) app/core/errors.py 补齐 ApplicationErrorCode 缺失的 csrf_failed 并同步 test_application_errors.py 契约断言；3) tests/test_acceptance_center_api.py 与 tests/test_fastapi_jobs_backend.py 共 6 处在纯匿名/X-Admin-Token 请求前清理登录留存的 HttpOnly Cookie（保留 build_auth_header 与 test_s3_file_upload 的 CSRF 行为）；4) 同步 test_fastapi_jobs_backend.py:4240/4254 断言为代次唯一 document-job-*-g*-* 任务 ID。定向验证 22 项（跳过 2 项真 MySQL 用例）+ 16 项 Cookie/CSRF/S3 用例 + 仓规检查全部通过，并推送更新 fix/lease-fencing-batch1（PR #101）。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f0ffd626` | (see git log) |
+
+### Status
+
+[OK] **Completed**

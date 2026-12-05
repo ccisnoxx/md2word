@@ -15,10 +15,22 @@ from app.core.errors import (
 class ApplicationErrorContractTests(TestCase):
     def test_every_application_code_has_one_http_status(self):
         self.assertEqual(set(get_args(ApplicationErrorCode)), set(APPLICATION_ERROR_HTTP_STATUS))
-        expected = {"invalid_request": 400, "validation_error": 422, "unauthorized": 401, "forbidden": 403,
-                    "role_forbidden": 403, "not_found": 404, "conflict": 409, "service_unavailable": 503,
-                    "file_too_large": 413}
+        expected = {
+            "invalid_request": 400,
+            "validation_error": 422,
+            "unauthorized": 401,
+            "forbidden": 403,
+            "role_forbidden": 403,
+            "csrf_failed": 403,
+            "not_found": 404,
+            "conflict": 409,
+            "service_unavailable": 503,
+            "file_too_large": 413,
+            "rate_limited": 429,
+        }
         self.assertEqual(APPLICATION_ERROR_HTTP_STATUS, expected)
+        self.assertEqual(http_status_for(ApplicationError("csrf_failed", "CSRF 校验失败。")), 403)
+        self.assertEqual(http_status_for(ApplicationError("rate_limited", "请求过于频繁。")), 429)
 
     def test_application_error_carries_no_http_status(self):
         error = ApplicationError("conflict", "任务状态已变化。", reason_code="job_changed")

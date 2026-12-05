@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, suppress
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 from fastapi import FastAPI
@@ -219,23 +220,28 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
             if periodic_stop_event is not None:
                 periodic_stop_event.set()
             shutdown_timeout = recovery_settings.startup_recovery_shutdown_timeout_seconds
-            if recovery_thread is not None and recovery_thread.is_alive():
-                await asyncio.to_thread(recovery_thread.join, shutdown_timeout)
-                if recovery_thread.is_alive():
-                    logging.getLogger("system").warning(
-                        "[startup_recovery=shutdown status=timeout timeout_seconds=%s] "
-                        "后台启动恢复线程未在停机宽限期内退出，将继续释放运行时资源。",
-                        shutdown_timeout,
-                    )
-            if periodic_thread is not None and periodic_thread.is_alive():
-                await asyncio.to_thread(periodic_thread.join, shutdown_timeout)
-                if periodic_thread.is_alive():
-                    logging.getLogger("system").warning(
-                        "[periodic_recovery_sweep=shutdown status=timeout timeout_seconds=%s] "
-                        "后台周期扫尾线程未在停机宽限期内退出，将继续释放运行时资源。",
-                        shutdown_timeout,
-                    )
-            if owns_runtime:
+            # 共享单一停机截止时间并行收拢全部后台恢复线程，避免串行等待翻倍；仍有存活线程时不销毁共享 runtime。
+            deadline = time.monotonic() + shutdown_timeout
+            lingering_threads: list[str] = []
+            for thread_label, thread in (
+                ("startup_recovery", recovery_thread),
+                ("periodic_recovery_sweep", periodic_thread),
+            ):
+                if thread is None or not thread.is_alive():
+                    continue
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining > 0.0:
+                    await asyncio.to_thread(thread.join, remaining)
+                if thread.is_alive():
+                    lingering_threads.append(thread_label)
+            if lingering_threads:
+                logging.getLogger("system").warning(
+                    "[lifespan=shutdown status=timeout timeout_seconds=%s lingering_threads=%s] "
+                    "后台恢复线程未在停机宽限期内退出，已跳过强制关闭共享运行时资源以避免并发连接池失效。",
+                    shutdown_timeout,
+                    ",".join(lingering_threads),
+                )
+            elif owns_runtime:
                 app.state.runtime.close()
 
     docs_enabled = app_runtime.settings.effective_api_docs_enabled

@@ -90,6 +90,14 @@ class TranslationWorkerShutdownError(RuntimeError):
         self.provider_called = provider_called
 
 
+class TranslationLeaseLostError(RuntimeError):
+    """翻译批次租约续租被拒绝或超过本地截止线，协作静默让出且严禁覆写新持有者状态。"""
+
+    def __init__(self, message: str, *, provider_called: bool = False) -> None:
+        super().__init__(message)
+        self.provider_called = provider_called
+
+
 class DocumentIRTranslationError(RuntimeError):
     """翻译失败的安全领域错误；保留专用机器码与脱敏证据。"""
 
@@ -306,6 +314,7 @@ class DocumentIRTranslationService:
         normalize_provider_error: bool = False,
         should_cancel: Callable[[], bool] | None = None,
         should_abort: Callable[[], bool] | None = None,
+        check_lease: Callable[[bool], bool] | None = None,
     ) -> SingleItemChunkExecutionResult:
         """对单条超限逻辑单元执行内部安全分片翻译（或受控保留原文）并完成整项级完整性复核。"""
         max_chars = max_chars_per_request if max_chars_per_request is not None else self.max_chars_per_request
@@ -355,6 +364,11 @@ class DocumentIRTranslationService:
             if should_abort is not None and should_abort():
                 raise TranslationWorkerShutdownError(
                     "Worker 进入优雅停机，已于分片间协作中止翻译。",
+                    provider_called=any_provider_called,
+                )
+            if check_lease is not None and not check_lease(False):
+                raise TranslationLeaseLostError(
+                    "翻译批次租约已失守，已于分片调用前协作中止翻译。",
                     provider_called=any_provider_called,
                 )
             chunk_item = TranslationTextItem(id=chunk.chunk_id, text=chunk.text)
@@ -494,6 +508,12 @@ class DocumentIRTranslationService:
                 provenance_initialized = True
             elif consistent_provenance != chunk_result.publication_provenance:
                 consistent_provenance = None
+            # 单分片调用完成后强制同步续租并核验 owner，防止多片总耗时越过租约 TTL。
+            if check_lease is not None and not check_lease(True):
+                raise TranslationLeaseLostError(
+                    "翻译批次租约已失守，已于分片调用后协作中止翻译。",
+                    provider_called=True,
+                )
 
         if split_plan.mode == "chunked":
             restored_text = reassemble_item_chunks(split_plan, restored_by_chunk_id)

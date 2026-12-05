@@ -1424,6 +1424,75 @@ class MysqlDocumentJobTranslationBatchRepository:
             self._upsert_record(connection, updated)
             return updated
 
+    def renew_translation_batch_lease(
+        self,
+        batch_id: str,
+        *,
+        expected_generation: int,
+        expected_attempt_count: int,
+        expected_lease_owner: str,
+        lease_expires_at: datetime,
+        now: datetime | None = None,
+    ) -> DocumentJobTranslationBatchRecord | None:
+        """按固定 job->batch 锁序校验翻译批次租约归属并延长租期；不递增 attempt_count。"""
+
+        job_id = self._locate_batch_job_id(batch_id)
+        raw_now = now or utc_now()
+        checked_now = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=timezone.utc)
+        normalized_expires = (
+            lease_expires_at
+            if lease_expires_at.tzinfo is not None
+            else lease_expires_at.replace(tzinfo=timezone.utc)
+        )
+        with self.backend.connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT payload FROM document_jobs WHERE job_id = %s FOR UPDATE", (job_id,))
+                job_row = cursor.fetchone()
+                if job_row is None:
+                    raise FileNotFoundError(f"文档任务不存在: {job_id}")
+                cursor.execute(
+                    "SELECT payload FROM document_job_translation_batches WHERE batch_id = %s FOR UPDATE",
+                    (batch_id,),
+                )
+                row = cursor.fetchone()
+            if row is None:
+                raise FileNotFoundError(f"translation batch 不存在: {batch_id}")
+            current = DocumentJobTranslationBatchRecord.model_validate_json(row["payload"])
+            job = DocumentJobRecord.model_validate_json(job_row["payload"])
+            if (
+                job.retry_count != expected_generation
+                or job.status != "running"
+                or job.stage != "translating"
+                or job.is_deleting_or_deleted
+                or job.archived_at is not None
+                or (
+                    job.timeout_at is not None
+                    and (
+                        job.timeout_at
+                        if job.timeout_at.tzinfo is not None
+                        else job.timeout_at.replace(tzinfo=timezone.utc)
+                    )
+                    <= checked_now
+                )
+            ):
+                return None
+            if (
+                current.generation != expected_generation
+                or current.status != "running"
+                or current.attempt_count != expected_attempt_count
+                or current.lease_owner != expected_lease_owner
+            ):
+                return None
+            updated = self._updated_record(
+                current,
+                {
+                    "lease_expires_at": normalized_expires,
+                    "updated_at": checked_now,
+                },
+            )
+            self._upsert_record(connection, updated)
+            return updated
+
     def release_translation_batch_lease(
         self,
         batch_id: str,

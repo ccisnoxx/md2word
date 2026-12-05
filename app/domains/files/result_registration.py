@@ -40,10 +40,12 @@ def normalize_expires_at_utc_us(value: datetime | str | None) -> int | None:
     else:
         raise ValueError("expires_at 必须为 datetime、ISO 字符串或 None。")
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        offset = timedelta(0)
     else:
-        dt = dt.astimezone(timezone.utc)
-    return (dt - _UTC_EPOCH) // timedelta(microseconds=1)
+        offset = dt.utcoffset() or timedelta(0)
+    # 避免对靠近 MINYEAR/MAXYEAR 的跨时区时间调用 astimezone(timezone.utc) 触发 OverflowError。
+    utc_delta = (dt.replace(tzinfo=timezone.utc) - _UTC_EPOCH) - offset
+    return utc_delta // timedelta(microseconds=1)
 
 
 def normalize_document_file_object_key(object_key: str) -> str:

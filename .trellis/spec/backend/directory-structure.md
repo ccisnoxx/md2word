@@ -65,6 +65,7 @@ Examples:
 `app/core/` owns cross-cutting runtime primitives:
 
 - `config.py` defines `Settings` and path derivation.
+- `coordination/distributed_lease.py` 定义跨领域共享的分布式租约协议（`DistributedLeaseRepositoryProtocol`）、纯规则、`DistributedLeaseGuard` 及公共单调时钟失守辅助；`app/domains/files/cleanup_lock.py` 保留向后兼容别名导出，`document_jobs/recovery.py` 仅依赖该模块而不再跨域依赖 `files`。
 - `errors.py` defines `ApplicationError` (semantic business errors without HTTP status), `ApiError` (explicit-status subclass reserved for the HTTP layer), stable error codes, and `http_status_for` — the single code→HTTP-status mapping.
 - `logging.py` configures runtime logging.
 - `runtime.py` stores the process-wide `AppRuntime`.

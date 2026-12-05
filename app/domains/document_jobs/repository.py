@@ -498,6 +498,17 @@ class DocumentJobTranslationBatchRepositoryProtocol(Protocol):
         expected_plans: Sequence["TranslationRootPlan"],
     ) -> DocumentJobTranslationBatchRecord | None: ...
 
+    def renew_translation_batch_lease(
+        self,
+        batch_id: str,
+        *,
+        expected_generation: int,
+        expected_attempt_count: int,
+        expected_lease_owner: str,
+        lease_expires_at: datetime,
+        now: datetime | None = None,
+    ) -> DocumentJobTranslationBatchRecord | None: ...
+
     def release_translation_batch_lease(
         self,
         batch_id: str,
