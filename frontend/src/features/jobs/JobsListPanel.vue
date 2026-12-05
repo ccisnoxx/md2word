@@ -79,7 +79,7 @@
       <div class="download-link-notice">
         <strong v-if="lastDownloadLink.notice" class="download-policy-notice" role="status">{{ lastDownloadLink.notice }}</strong>
         <span>有效期至 {{ formatDateTime(lastDownloadLink.expiresAt) }}</span>
-        <a :href="lastDownloadLink.url" target="_blank" rel="noopener">打开下载链接</a>
+        <a :href="safeDownloadHref(lastDownloadLink.url)" target="_blank" rel="noopener noreferrer">打开下载链接</a>
         <el-button text size="small" @click="copyLastDownloadLink">复制链接</el-button>
       </div>
     </el-alert>
@@ -148,6 +148,7 @@ import { Files, Filter, Plus } from "@element-plus/icons-vue";
 import ApiErrorAlert from "@/components/ApiErrorAlert.vue";
 import BatchResultStrip from "@/components/BatchResultStrip.vue";
 import JobTable from "@/components/JobTable.vue";
+import { safeDownloadHref } from "@/utils/download";
 import WorkbenchEmptyState from "@/components/WorkbenchEmptyState.vue";
 import WorkbenchSectionHeader from "@/components/WorkbenchSectionHeader.vue";
 import { formatDateTime } from "@/utils/format";

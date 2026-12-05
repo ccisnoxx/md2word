@@ -204,4 +204,141 @@ describe("apiClient Cookie 会话、CSRF 注入与单飞刷新", () => {
     expect(calledUrls).toEqual(["/api/v1/auth/login", "/api/v1/auth/logout"]);
     expect(unauthorized).not.toHaveBeenCalled();
   });
+
+  it("跨标签页并发刷新遭遇 CSRF 轮换 403 时自动以新 Cookie 重试一次，避免误踢登出", async () => {
+    cookieJar.cookie = "md2word_csrf_token=csrf_tab_v1_1234";
+    const unauthorized = vi.fn();
+    setUnauthorizedHandler(unauthorized);
+
+    let refreshAttempts = 0;
+    const refreshHeadersSent: Array<string | undefined> = [];
+    let refreshed = false;
+
+    const adapter: AxiosAdapter = async (config) => {
+      if (config.url === "/api/v1/auth/refresh") {
+        refreshAttempts += 1;
+        const sent = headerValue(config, "X-CSRF-Token");
+        refreshHeadersSent.push(sent);
+        if (refreshAttempts === 1) {
+          // 模拟另一标签页抢先完成刷新并轮换了浏览器 Cookie，导致本次请求携带旧 CSRF 命中 403 csrf_failed。
+          cookieJar.cookie = "md2word_csrf_token=csrf_tab_v2_5678";
+          throw makeHttpError(config, 403, "csrf_failed", "CSRF token rotated by sibling tab.");
+        }
+        refreshed = true;
+        cookieJar.cookie = "md2word_csrf_token=csrf_tab_v3_9999";
+        return {
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config,
+          data: { id: "user_1" },
+        };
+      }
+
+      if (!refreshed) {
+        throw makeHttpError(config, 401, "token_expired", "Access cookie expired.");
+      }
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        config,
+        data: { ok: true },
+      };
+    };
+    apiClient.defaults.adapter = adapter;
+
+    const result = await apiClient.get("/api/v1/document-jobs");
+    expect(result).toEqual({ ok: true });
+    expect(refreshAttempts).toBe(2);
+    expect(refreshHeadersSent).toEqual(["csrf_tab_v1_1234", "csrf_tab_v2_5678"]);
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+
+  it("等跨标签页 Web Lock 期间 CSRF Cookie 已被轮换时直接复用新会话，不再重复调用 /refresh", async () => {
+    cookieJar.cookie = "md2word_csrf_token=csrf_before_lock_1111";
+    const unauthorized = vi.fn();
+    setUnauthorizedHandler(unauthorized);
+
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: async (_name: string, callback: () => Promise<unknown>) => {
+          // 模拟排在前面的标签页刚释放锁并把 CSRF Cookie 轮换为新值。
+          cookieJar.cookie = "md2word_csrf_token=csrf_after_lock_2222";
+          return callback();
+        },
+      },
+    });
+
+    let refreshCount = 0;
+    let getAttempts = 0;
+    const adapter: AxiosAdapter = async (config) => {
+      if (config.url === "/api/v1/auth/refresh") {
+        refreshCount += 1;
+        return { status: 200, statusText: "OK", headers: {}, config, data: {} };
+      }
+      getAttempts += 1;
+      if (getAttempts === 1) {
+        throw makeHttpError(config, 401, "token_expired", "Access cookie expired.");
+      }
+      return { status: 200, statusText: "OK", headers: {}, config, data: { reused: true } };
+    };
+    apiClient.defaults.adapter = adapter;
+
+    const result = await apiClient.get("/api/v1/auth/me");
+    expect(result).toEqual({ reused: true });
+    expect(refreshCount).toBe(0);
+    expect(getAttempts).toBe(2);
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+
+  it("普通写请求遇跨标签页 CSRF 轮换 403 时使用最新 Cookie 自动重试一次", async () => {
+    cookieJar.cookie = "md2word_csrf_token=csrf_write_old_1111";
+    const sentTokens: Array<string | undefined> = [];
+
+    const adapter: AxiosAdapter = async (config) => {
+      const sent = headerValue(config, "X-CSRF-Token");
+      sentTokens.push(sent);
+      if (sentTokens.length === 1) {
+        cookieJar.cookie = "md2word_csrf_token=csrf_write_new_2222";
+        throw makeHttpError(config, 403, "csrf_failed", "CSRF mismatch after sibling refresh.");
+      }
+      return { status: 200, statusText: "OK", headers: {}, config, data: { saved: true } };
+    };
+    apiClient.defaults.adapter = adapter;
+
+    const result = await apiClient.post("/api/v1/document-jobs", { source_file_id: "file_1" });
+    expect(result).toEqual({ saved: true });
+    expect(sentTokens).toEqual(["csrf_write_old_1111", "csrf_write_new_2222"]);
+  });
+
+  it("浏览器拒绝 navigator.locks.request 时降级直接刷新而不中断 401 恢复", async () => {
+    cookieJar.cookie = "md2word_csrf_token=csrf_lock_denied_1111";
+    const unauthorized = vi.fn();
+    setUnauthorizedHandler(unauthorized);
+
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn().mockRejectedValue(new DOMException("SecurityError", "SecurityError")),
+      },
+    });
+
+    let refreshed = false;
+    const adapter: AxiosAdapter = async (config) => {
+      if (config.url === "/api/v1/auth/refresh") {
+        refreshed = true;
+        cookieJar.cookie = "md2word_csrf_token=csrf_lock_denied_2222";
+        return { status: 200, statusText: "OK", headers: {}, config, data: {} };
+      }
+      if (!refreshed) {
+        throw makeHttpError(config, 401, "token_expired", "Access cookie expired.");
+      }
+      return { status: 200, statusText: "OK", headers: {}, config, data: { recovered: true } };
+    };
+    apiClient.defaults.adapter = adapter;
+
+    const result = await apiClient.get("/api/v1/auth/me");
+    expect(result).toEqual({ recovered: true });
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
 });

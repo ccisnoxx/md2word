@@ -43,12 +43,13 @@ import { useRoute, useRouter } from "vue-router";
 
 import { getDefaultProtectedRoute } from "@/navigation/appShell";
 import { useAuthStore } from "@/stores/auth";
+import { sanitizeInternalRedirect } from "@/utils/redirect";
 
 const auth = useAuthStore();
 const route = useRoute();
 const router = useRouter();
 
-const fromPath = computed(() => (typeof route.query.from === "string" ? route.query.from : ""));
+const fromPath = computed(() => sanitizeInternalRedirect(route.query.from) ?? "");
 const requiredPermissions = computed(() => (typeof route.query.required === "string" ? route.query.required : ""));
 const defaultRoute = computed(() =>
   getDefaultProtectedRoute({

@@ -300,4 +300,78 @@ describe("按需加载的页面路由", () => {
       showClose: true,
     });
   });
+
+  it("stale-chunk 重载拒绝协议相对外部路径 //evil.com，防止开放重定向", async () => {
+    signIn();
+    await router.push("/cockpit");
+    const record = router.getRoutes().find((route) => route.name === "job-detail")!;
+    const failure = new TypeError("Failed to fetch dynamically imported module");
+    record.components!.default = failingChunkLoader(failure);
+    vi.spyOn(router, "resolve").mockReturnValueOnce({ href: "//evil.com/phish" } as ReturnType<Router["resolve"]>);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(router.push("/jobs/job_42")).rejects.toBe(failure);
+    expect(browser.location.assign).not.toHaveBeenCalled();
+    expect(ElMessage.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("收到其他标签页登出广播时立即清空本地会话并跳回登录页", async () => {
+    signIn();
+    await router.push("/jobs/job_42?tab=events");
+    const completed = new Promise<void>((resolve) => {
+      const remove = router.afterEach(() => {
+        remove();
+        resolve();
+      });
+    });
+
+    const storageEvent = new Event("storage");
+    Object.assign(storageEvent, {
+      key: "md2word.auth.session_event",
+      newValue: JSON.stringify({ type: "logout", userId: null, at: Date.now(), sender: "remote-tab" }),
+    });
+    browser.dispatchEvent(storageEvent);
+    await completed;
+
+    expect(auth.isAuthenticated).toBe(false);
+    expect(auth.user).toBeNull();
+    expect(router.currentRoute.value.path).toBe("/login");
+    expect(router.currentRoute.value.query).toEqual({ redirect: "/jobs/job_42?tab=events" });
+  });
+
+  it("跨标签页从管理员切换为低权限账号后，当前管理员页立即重定向至 /forbidden", async () => {
+    signIn("admin", ["users:manage", "document_jobs:read"]);
+    await router.push("/system-status/users");
+    expect(router.currentRoute.value.path).toBe("/system-status/users");
+
+    vi.mocked(authApi.me).mockResolvedValueOnce({
+      id: "user_operator_2",
+      username: "op2",
+      role: "operator",
+      roles: ["operator"],
+      permissions: ["document_jobs:read"],
+      tenant_id: "tenant_test",
+      company_id: "company_test",
+      display_name: null,
+    });
+
+    const completed = new Promise<void>((resolve) => {
+      const remove = router.afterEach(() => {
+        remove();
+        resolve();
+      });
+    });
+
+    const storageEvent = new Event("storage");
+    Object.assign(storageEvent, {
+      key: "md2word.auth.session_event",
+      newValue: JSON.stringify({ type: "login", userId: "user_operator_2", at: Date.now(), sender: "remote-tab" }),
+    });
+    browser.dispatchEvent(storageEvent);
+    await completed;
+
+    expect(auth.user?.id).toBe("user_operator_2");
+    expect(router.currentRoute.value.path).toBe("/forbidden");
+    expect(router.currentRoute.value.query).toEqual({ from: "/system-status/users", required: "admin" });
+  });
 });

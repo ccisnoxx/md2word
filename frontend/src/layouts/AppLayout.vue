@@ -148,6 +148,7 @@ import AppThemeToggle from "@/components/AppThemeToggle.vue";
 import OperatorCommandPalette from "@/components/OperatorCommandPalette.vue";
 import { getAppNavigationGroups, getAppRouteContext, getDefaultProtectedRoute, type AppAccessContext } from "@/navigation/appShell";
 import { useAuthStore } from "@/stores/auth";
+import { broadcastAuthSessionEvent } from "@/utils/authSessionSync";
 import { useWorkbenchBadgesStore } from "@/stores/workbenchBadges";
 import { normalizeApiError, type ApiClientError } from "@/utils/errors";
 import { getStoredSidebarCollapsed, persistSidebarCollapsed } from "@/utils/sidebarState";
@@ -276,6 +277,7 @@ async function submitChangePassword(): Promise<void> {
     ElMessage.success("密码已修改，请重新登录。");
     changePasswordDialogVisible.value = false;
     auth.clearSession();
+    broadcastAuthSessionEvent({ type: "logout" });
     void router.push({ path: "/login", query: { auth: "password_changed" } });
   } catch (caught) {
     changePasswordError.value = normalizeApiError(caught);
