@@ -654,3 +654,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 
 - 上线前硬门禁（V4）：在真实 MySQL 8.4 环境显式配置 MD2WORD_TEST_MYSQL=1 及 loopback 临时连接参数运行 tests/test_schema_s2_mysql_explain_and_concurrency.py 与 tests/test_document_file_read_session_mysql.py，确认 6 条 EXPLAIN 计划、并发无死锁与 v1->v2 四阶段演练全绿。
 - 按四阶段在线发布 Runbook 推进生产：Phase 1 --schema-only -> Phase 2 Dual-Write（开关关）-> Phase 3 无偏移 --backfill-only + --check-only --verify-backfill -> Phase 4 灰度开启 JOBS_MYSQL_INDEXED_READS_V2_ENABLED=true。
+
+
+## Session 81: 第一批零 DDL 租约执行围栏、恢复锁续租与停机竞态修复
+
+**Date**: 2026-12-06
+**Task**: 第一批零 DDL 租约执行围栏、恢复锁续租与停机竞态修复
+**Branch**: `main`
+
+### Summary
+
+完成静态复审第一批 4 项零 DDL 可靠性加固：1) StageLeaseGuard 引入单调时钟本地过期红线、锁分离、不可恢复异常即置 lease_lost 及外部副作用前 ensure_lease_active 校验（MinerU 上传前 fail-closed）；2) 三端持久化新增 renew_translation_batch_lease（MySQL 严守 job->batch 锁序），引入 TranslationBatchLeaseGuard 与 TranslationLeaseLostError 实现长分片片间续租与失守静默让出；3) 抽离 app/core/coordination/distributed_lease.py 解耦 document_jobs 与 files.cleanup_lock，启动/周期恢复主循环接入 refresh_lock 续租与失守即停，新增启动恢复单轮上限；4) 修复 app/main.py lifespan 关闭共享总超时并在仍有存活后台线程时跳过销毁共享 runtime。128 项定向单测、依赖/OpenAPI 门禁与仓库卫生全绿；真实 MySQL 8.4/Redis/Celery/远端外调留待远端准生产验收。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `a3e8dfe6` | (see git log) |
+
+### Status
+
+[OK] **Completed**
