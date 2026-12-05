@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import hashlib
+import ipaddress
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.core.config import Settings
 
@@ -144,6 +146,21 @@ def validate_runtime_guardrails(settings: Settings) -> None:
         )
     if settings.auth_cookie_enabled and not settings.effective_auth_cookie_secure:
         violations.append("生产严格模式下启用认证 Cookie 时不能关闭 AUTH_COOKIE_SECURE")
+    for origin in settings.cors_origins:
+        parsed_origin = urlsplit(origin)
+        host = (parsed_origin.hostname or "").lower().rstrip(".")
+        is_local_host = host == "localhost" or host.endswith(".localhost")
+        if not is_local_host:
+            try:
+                parsed_ip = ipaddress.ip_address(host)
+            except ValueError:
+                parsed_ip = None
+            if parsed_ip is not None and (parsed_ip.is_loopback or parsed_ip.is_unspecified):
+                is_local_host = True
+        if parsed_origin.scheme != "https" or is_local_host:
+            violations.append(
+                f"生产严格模式下 APP_CORS_ORIGINS 仅允许 HTTPS 非本地源，检测到不合规项：{origin}"
+            )
     if settings.pdf_sandbox_backend == "remote" and len(settings.pdf_sandbox_token.strip()) < 16:
         violations.append("PDF_SANDBOX_BACKEND=remote 时必须配置 PDF_SANDBOX_TOKEN（至少 16 位 ASCII 字符）")
 
@@ -180,6 +197,8 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "public_deployment_mode": settings.public_deployment_mode,
         "production_like": settings.production_like,
         "production_strict_config_guard": settings.production_strict_config_guard,
+        "api_docs_enabled": settings.effective_api_docs_enabled,
+        "app_max_request_body_bytes": settings.app_max_request_body_bytes,
         "repository_backend": settings.jobs_repository_backend,
         "artifact_backend": settings.jobs_artifact_storage_backend,
         "worker_backend": settings.document_jobs_worker_backend,

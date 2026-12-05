@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     deployment_id: str = ""
     log_format: Literal["text", "json"] = "text"
     app_cors_origins: str = "http://127.0.0.1:3000,http://localhost:3000"
+    # 生产环境默认关闭 Swagger/OpenAPI 文档端点，None 表示自动跟随 not production_like。
+    app_enable_api_docs: bool | None = None
+    # 非文件上传路由的全局请求体上限（默认 2 MiB）；MinerU 回调单独限制（默认 1 MiB）。
+    app_max_request_body_bytes: int = Field(default=2 * 1024 * 1024, ge=65_536, le=67_108_864)
+    mineru_callback_max_body_bytes: int = Field(default=1 * 1024 * 1024, ge=16_384, le=16_777_216)
     data_dir: str = "var"
     # file 保持本地开发默认值；database 表示 sqlite，mysql 需显式配置。
     jobs_repository_backend: Literal["file", "database", "mysql"] = "file"
@@ -382,8 +387,23 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
-        values = [item.strip() for item in self.app_cors_origins.split(",")]
-        return [item for item in values if item]
+        origins: list[str] = []
+        for raw_item in self.app_cors_origins.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            parsed = urlsplit(item)
+            normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            if normalized not in origins:
+                origins.append(normalized)
+        return origins
+
+    @property
+    def effective_api_docs_enabled(self) -> bool:
+        """生产或公开部署默认关闭 /docs、/redoc 与 /openapi.json，本地 dev/test 默认开启。"""
+        if self.app_enable_api_docs is not None:
+            return self.app_enable_api_docs
+        return not self.production_like
 
     @property
     def bundled_template_seed(self) -> BundledTemplateSeed | None:
@@ -575,6 +595,37 @@ class Settings(BaseSettings):
         if self.auth_refresh_token_expire_minutes < self.auth_cookie_access_token_expire_minutes:
             raise ValueError("AUTH_REFRESH_TOKEN_EXPIRE_MINUTES 不能小于 AUTH_COOKIE_ACCESS_TOKEN_EXPIRE_MINUTES。")
         return self
+
+    @field_validator("app_cors_origins")
+    @classmethod
+    def _validate_app_cors_origins(cls, value: str) -> str:
+        for raw_item in value.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            if "*" in item:
+                raise ValueError(
+                    "APP_CORS_ORIGINS 不允许包含通配符 *（服务已启用 allow_credentials=True）。"
+                )
+            if any(ch.isspace() for ch in item):
+                raise ValueError(f"APP_CORS_ORIGINS 包含空白字符：{item!r}。")
+            parsed = urlsplit(item)
+            try:
+                _ = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"APP_CORS_ORIGINS 包含非法端口：{item!r}。") from exc
+            if (
+                parsed.scheme.lower() not in {"http", "https"}
+                or not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path != ""
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(f"APP_CORS_ORIGINS 包含非法 Origin（不可含路径、尾斜杠或查询参数）：{item!r}。")
+        return value
 
     @field_validator("auth_jwt_issuer", "auth_jwt_audience")
     @classmethod

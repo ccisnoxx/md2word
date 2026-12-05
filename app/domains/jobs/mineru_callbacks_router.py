@@ -31,7 +31,10 @@ async def receive_mineru_callback(
     runtime: AppRuntime = Depends(get_runtime),
     trace_id: str = Depends(get_trace_id),
 ) -> DocumentJobResponse:
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise bad_request_http_exception(ValueError("MinerU callback 请求体必须是合法 JSON。")) from exc
     try:
         verify_mineru_callback_identity(request, runtime)
         normalized_payload = verify_mineru_callback_request(payload)

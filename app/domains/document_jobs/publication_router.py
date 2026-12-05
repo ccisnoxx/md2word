@@ -77,5 +77,13 @@ def download_document_publication_result(job_id: str, publication_id: str, token
     """能力取件重验记录、descriptor、真实字节和安全路径，不伪造 JWT 审计。"""
     file, path = runtime.document_job_use_cases.publication.resolve_publication_download(
         job_id, publication_id, token=token)
-    return FileResponse(path, media_type=file.mime_type, filename=file.original_filename,
-        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    return FileResponse(
+        path,
+        media_type=file.mime_type,
+        filename=file.original_filename,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )

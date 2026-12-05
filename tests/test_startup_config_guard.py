@@ -41,6 +41,7 @@ class StartupConfigGuardTests(unittest.TestCase):
             "mineru_uid": "mineru-uid-prod-1",
             "auth_login_rate_limit_enabled": True,
             "auth_login_trusted_proxies": "127.0.0.1",
+            "app_cors_origins": "https://md2word.example.com",
         }
         kwargs.update(overrides)
         return Settings(**kwargs)

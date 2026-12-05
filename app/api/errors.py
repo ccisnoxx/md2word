@@ -2,13 +2,21 @@ from __future__ import annotations
 
 # app/api/errors.py: 统一维护 API 边界的领域异常到 HTTP 响应映射。
 
+import logging
+import re
+
 from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.api.middleware import RequestBodyTooLargeError, apply_security_headers, resolve_valid_trace_id
 from app.core.errors import APPLICATION_ERROR_HTTP_STATUS, ApiErrorCode, ApplicationError, http_status_for
 from app.domains.jobs.resource_snapshots import JobResourceSnapshotError
 from app.domains.mineru.config import MinerUConfigError, MinerUConfigWriteError
+
+_SYSTEM_LOGGER = logging.getLogger("system")
+_OS_PATH_LEAK_RE = re.compile(r"(?:\[Errno \d+\]|(?:^|[\s'\":(\[])(?:/[^\s'\":)\]]+){2,}|[A-Za-z]:\\)")
 
 
 _STATUS_ERROR_CODES: dict[int, ApiErrorCode] = {
@@ -17,8 +25,8 @@ _STATUS_ERROR_CODES: dict[int, ApiErrorCode] = {
     status.HTTP_403_FORBIDDEN: "forbidden",
     status.HTTP_404_NOT_FOUND: "not_found",
     status.HTTP_409_CONFLICT: "conflict",
-    status.HTTP_413_REQUEST_ENTITY_TOO_LARGE: "file_too_large",
-    status.HTTP_422_UNPROCESSABLE_ENTITY: "validation_error",
+    status.HTTP_413_CONTENT_TOO_LARGE: "file_too_large",
+    status.HTTP_422_UNPROCESSABLE_CONTENT: "validation_error",
     status.HTTP_429_TOO_MANY_REQUESTS: "rate_limited",
     status.HTTP_500_INTERNAL_SERVER_ERROR: "internal_error",
     status.HTTP_503_SERVICE_UNAVAILABLE: "service_unavailable",
@@ -26,9 +34,12 @@ _STATUS_ERROR_CODES: dict[int, ApiErrorCode] = {
 
 
 def not_found_http_exception(exc: FileNotFoundError) -> HTTPException:
-    """把资源缺失异常映射为稳定的 404 响应。"""
+    """把资源缺失异常映射为稳定的 404 响应，避免泄露底层操作系统绝对路径。"""
 
-    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    detail = str(exc).strip()
+    if not detail or _OS_PATH_LEAK_RE.search(detail):
+        detail = "请求的资源不存在。"
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
 
 def bad_request_http_exception(exc: ValueError) -> HTTPException:
@@ -96,10 +107,10 @@ async def _request_validation_exception_handler(request: Request, exc: RequestVa
     """把 FastAPI 请求校验错误纳入统一错误结构。"""
 
     return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content=_build_error_content(
             request,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
             "validation_error",
             "请求参数校验失败。",
             detail=_validation_errors_for_response(request, exc),
@@ -109,15 +120,69 @@ async def _request_validation_exception_handler(request: Request, exc: RequestVa
 
 
 def _validation_errors_for_response(
-    request: Request,
+    _request: Request,
     exc: RequestValidationError,
 ) -> list[dict[str, object]]:
-    """MinerU 密钥接口移除原始输入，其余接口保持现有 422 合同。"""
+    """全站 422 响应统一移除原始 input 字段，并安全序列化 ctx 中的异常对象防止 500。"""
 
-    errors = exc.errors()
-    if request.url.path.rstrip("/") != "/api/v1/mineru-config":
-        return errors
-    return [{key: value for key, value in error.items() if key != "input"} for error in errors]
+    sanitized: list[dict[str, object]] = []
+    for error in exc.errors():
+        cleaned: dict[str, object] = {}
+        for key, value in error.items():
+            if key == "input":
+                continue
+            if key == "ctx" and isinstance(value, dict):
+                cleaned[key] = {
+                    ctx_key: str(ctx_value) if isinstance(ctx_value, BaseException) else ctx_value
+                    for ctx_key, ctx_value in value.items()
+                }
+            else:
+                cleaned[key] = value
+        sanitized.append(cleaned)
+    return jsonable_encoder(sanitized)
+
+
+async def _request_body_too_large_handler(request: Request, exc: RequestBodyTooLargeError) -> JSONResponse:
+    """把流式读取计数超限异常统一转为 413 响应，避免被内层 ExceptionMiddleware 误报 500。"""
+
+    trace_id = str(getattr(request.state, "trace_id", "") or "").strip()
+    if not trace_id:
+        trace_id = resolve_valid_trace_id(request.headers.get("X-Trace-Id"))
+        request.state.trace_id = trace_id
+    response = api_error_response(
+        request,
+        status.HTTP_413_CONTENT_TOO_LARGE,
+        "file_too_large",
+        f"请求体超过允许上限（{exc.limit_bytes} 字节）。",
+        headers={"X-Trace-Id": trace_id},
+    )
+    apply_security_headers(response.headers, path=request.url.path)
+    return response
+
+
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """兜底未捕获异常，返回脱敏统一 500 JSON 并确保携带合法 X-Trace-Id 与安全头。"""
+
+    trace_id = str(getattr(request.state, "trace_id", "") or "").strip()
+    if not trace_id:
+        trace_id = resolve_valid_trace_id(request.headers.get("X-Trace-Id"))
+        request.state.trace_id = trace_id
+        _SYSTEM_LOGGER.exception(
+            "[trace_id=%s method=%s path=%s status=unhandled_exception]",
+            trace_id,
+            request.method,
+            request.url.path,
+            exc_info=exc,
+        )
+    response = api_error_response(
+        request,
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "服务器内部错误，请稍后重试。",
+        headers={"X-Trace-Id": trace_id},
+    )
+    apply_security_headers(response.headers, path=request.url.path)
+    return response
 
 
 def api_error_response(
@@ -160,7 +225,10 @@ def _build_error_content(
     detail: object | None = None,
     reason_code: str | None = None,
 ) -> dict[str, object]:
-    trace_id = str(getattr(request.state, "trace_id", ""))
+    trace_id = str(getattr(request.state, "trace_id", "") or "").strip()
+    if not trace_id:
+        trace_id = resolve_valid_trace_id(request.headers.get("X-Trace-Id"))
+        request.state.trace_id = trace_id
     error = {
         "code": code,
         "message": message,
@@ -197,3 +265,5 @@ def register_api_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(HTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError, _request_validation_exception_handler)
     app.add_exception_handler(JobResourceSnapshotError, _job_resource_snapshot_error_handler)
+    app.add_exception_handler(RequestBodyTooLargeError, _request_body_too_large_handler)
+    app.add_exception_handler(Exception, _unhandled_exception_handler)
