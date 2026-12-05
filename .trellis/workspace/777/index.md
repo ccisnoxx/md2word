@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 74
+- **Total Sessions**: 75
 - **Last Active**: 2026-12-05
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~434 | Active |
+| `journal-2.md` | ~469 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 75 | 2026-12-05 | 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离 | `d4b75e9` | `main` |
 | 74 | 2026-12-05 | 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏 | `fb68218d` | `main` |
 | 73 | 2026-12-05 | 第四批安全与稳定性加固（Batch 4A + Batch 4B）合入、hostdzire 上线与端到端验收 | `657d66fc`, `00db293c` | `main` |
 | 72 | 2026-12-02 | 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09） | `efc30c9b`, `f994d9b1` | `main` |

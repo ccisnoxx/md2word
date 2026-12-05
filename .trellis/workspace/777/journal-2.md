@@ -432,3 +432,38 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 75: 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离
+
+**Date**: 2026-12-05
+**Task**: 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离
+**Branch**: `main`
+
+### Summary
+
+落地 E1 零 DDL 同事务 SAVEPOINT 事件写入、全量关键跃迁接入、8 处反杀分支清理、零重依赖失败跟踪器与健康告警，并通过独立风险审查与定向回归验证。
+
+### Main Changes
+
+- 新增 app/domains/document_jobs/event_telemetry.py，三后端仓储接入 pending_events（MySQL/SQLite 同事务 SAVEPOINT 隔离、File 锁内顺序隔离）
+- 全量关键跃迁接入同事务事件并清理 8 处事件反杀 fail_stage_attempt 分支，外围 record_event 统一异常隔离返回 bool
+- HealthService 与 frontend displayText 补齐非阻断告警映射，同步更新 3 份后端 Spec 与契约测试
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d4b75e9` | (see git log) |
+
+### Testing
+
+- [OK] V1/V2/V3 定向单测全过（test_document_job_event_consistency 9/9、V1 28/28、V2a 50/50、V2b 61/61、test_openapi_export 10/10）与 33 项文件卫生检查 0 命中
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 按计划启动 Batch 2B（12-05-document-job-stage-lease-idempotency-batch2b）实施与验证
