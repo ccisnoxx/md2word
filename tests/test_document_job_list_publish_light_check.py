@@ -13,6 +13,7 @@ from docx import Document
 
 from app.domains.document_jobs.publication import observed_publication_source
 from app.domains.document_jobs.publication_evidence import prepare_publication_evidence
+from app.domains.files.service import FileContentMeasurement
 from app.domains.document_jobs.publication_provenance import capture_render_publication_provenance
 from app.domains.document_jobs.review import observed_review_source
 from app.domains.resources.models import utc_now
@@ -331,7 +332,15 @@ class DocumentJobListPublishLightCheckTests(V2PublicationFixture, TestCase):
                 (OSError("测试存储不可用"), "publication_storage_unavailable", 503),
                 (None, "publication_hash_mismatch", 409),
             ):
+                measure_return = FileContentMeasurement(
+                    size_bytes=len(b"invalid-publication-content"),
+                    checksum_sha256="sha256:" + "0" * 64,
+                    prefix=b"",
+                )
                 with self.subTest(reason=reason), patch.object(
+                    runtime.file_upload_service, "measure_file_content", side_effect=failure,
+                    return_value=measure_return,
+                ) as measure, patch.object(
                     runtime.file_upload_service, "read_file_content", side_effect=failure,
                     return_value=b"invalid-publication-content",
                 ) as read, patch_publication_evidence(wraps=prepare_publication_evidence) as prepare:
@@ -341,17 +350,23 @@ class DocumentJobListPublishLightCheckTests(V2PublicationFixture, TestCase):
                     self.assertTrue(list_actions["publish"]["enabled"])
                     self.assertEqual(listed.json()["items"][0]["delivery_status"], "ready_to_publish")
                     read.assert_not_called()
+                    measure.assert_not_called()
                     prepare.assert_not_called()
+                    # Batch 4B D2：详情接口默认走轻检查，不触发发布证据重读；/publications 与 POST /publish 强验完整证据。
                     detail = client.get(f"/api/v1/document-jobs/{job.id}", headers=admin_headers)
+                    self.assertEqual(detail.status_code, 200, detail.text)
+                    self.assertEqual(detail.json()["delivery_status"], "ready_to_publish")
+                    self.assertTrue(detail.json()["available_actions"]["publish"]["enabled"])
+                    prepare.assert_not_called()
+                    read.assert_not_called()
+                    measure.assert_not_called()
                     preflight = client.get(f"/api/v1/document-jobs/{job.id}/publications", headers=admin_headers)
-                    self.assertEqual(detail.json()["delivery_status"], job.delivery_status)
-                    for response in (detail, preflight):
-                        self.assertEqual(response.status_code, 200, response.text)
-                        actions = response.json()["available_actions"]
-                        self.assertFalse(actions["publish"]["enabled"])
-                        self.assertEqual(actions["publish"]["disabled_reason_code"], reason)
-                        self.assertEqual({key: value for key, value in actions.items() if key != "publish"},
-                            {key: value for key, value in list_actions.items() if key != "publish"})
+                    self.assertEqual(preflight.status_code, 200, preflight.text)
+                    actions = preflight.json()["available_actions"]
+                    self.assertFalse(actions["publish"]["enabled"])
+                    self.assertEqual(actions["publish"]["disabled_reason_code"], reason)
+                    self.assertEqual({key: value for key, value in actions.items() if key != "publish"},
+                        {key: value for key, value in list_actions.items() if key != "publish"})
                     evidence = next(check for check in preflight.json()["preflight_checks"]
                         if check["code"] == "publication_evidence")
                     self.assertEqual((evidence["status"], evidence["reason_code"]), ("blocked", reason))
@@ -360,8 +375,9 @@ class DocumentJobListPublishLightCheckTests(V2PublicationFixture, TestCase):
                     self.assertEqual(published.status_code, status_code, published.text)
                     self.assertEqual(published.json()["error_code"], "conflict" if status_code == 409 else "service_unavailable")
                     self.assertEqual(published.json()["error"]["reason_code"], reason)
-                    self.assertEqual(prepare.call_count, 3)
-                    self.assertEqual(read.call_count, 3)
+                    self.assertEqual(prepare.call_count, 2)
+                    self.assertEqual(measure.call_count, 2)
+                    read.assert_not_called()
                 self.assertEqual(runtime.document_job_repository.get_document_job(job.id), job)
                 self.assertEqual(runtime.document_job_repository.list_document_job_publications(job.id), [])
 

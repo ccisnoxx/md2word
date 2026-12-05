@@ -13,6 +13,7 @@ from app.domains.document_jobs.publication_provenance import actual_call_fact, r
 from app.domains.document_jobs.review import digest, quality_snapshot
 from app.domains.document_jobs.table_evidence import verify_report
 from app.domains.files.models import DocumentFileRecord
+from app.domains.files.service import FileContentMeasurement
 from app.domains.jobs.models import JobResourceSnapshot
 from app.domains.resources.models import utc_now
 from app.domains.templates.layout_config_schema import TemplateConfigPackage
@@ -29,9 +30,94 @@ class PublicationEvidence:
     configuration: dict
 
 
+class _PublicationFileServiceProxy:
+    """单次发布预检请求级只读代理：复用同次已读字节与流式摘要，退出预检立即释放；含 deletion_claim 时永不走缓存。"""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._content_cache: dict[tuple[object, ...], bytes] = {}
+        self._measure_cache: dict[tuple[object, ...], FileContentMeasurement] = {}
+
+    @staticmethod
+    def _cache_key(record: DocumentFileRecord) -> tuple[object, ...]:
+        return (
+            record.id,
+            record.storage_provider,
+            record.bucket,
+            record.object_key,
+            record.size_bytes,
+            record.checksum_sha256,
+            record.etag,
+            record.deletion_claim,
+        )
+
+    def read_file_content(self, record: DocumentFileRecord) -> bytes:
+        if record.deletion_claim is not None:
+            return self._inner.read_file_content(record)
+        key = self._cache_key(record)
+        cached = self._content_cache.get(key)
+        if cached is not None:
+            return cached
+        content = self._inner.read_file_content(record)
+        self._content_cache[key] = content
+        self._measure_cache[(*key, 0)] = FileContentMeasurement(
+            size_bytes=len(content),
+            checksum_sha256="sha256:" + hashlib.sha256(content).hexdigest(),
+            prefix=b"",
+        )
+        return content
+
+    def measure_file_content(
+        self,
+        record: DocumentFileRecord,
+        *,
+        prefix_length: int = 0,
+    ) -> FileContentMeasurement:
+        if record.deletion_claim is not None:
+            measure_fn = getattr(self._inner, "measure_file_content", None)
+            if callable(measure_fn):
+                return measure_fn(record, prefix_length=prefix_length)
+            content = self._inner.read_file_content(record)
+            return FileContentMeasurement(
+                size_bytes=len(content),
+                checksum_sha256="sha256:" + hashlib.sha256(content).hexdigest(),
+                prefix=content[:prefix_length] if prefix_length > 0 else b"",
+            )
+        key = self._cache_key(record)
+        mkey = (*key, prefix_length)
+        cached_measure = self._measure_cache.get(mkey)
+        if cached_measure is not None:
+            return cached_measure
+        cached_bytes = self._content_cache.get(key)
+        if cached_bytes is not None:
+            measured = FileContentMeasurement(
+                size_bytes=len(cached_bytes),
+                checksum_sha256="sha256:" + hashlib.sha256(cached_bytes).hexdigest(),
+                prefix=cached_bytes[:prefix_length] if prefix_length > 0 else b"",
+            )
+            self._measure_cache[mkey] = measured
+            return measured
+        measure_fn = getattr(self._inner, "measure_file_content", None)
+        if callable(measure_fn):
+            measured = measure_fn(record, prefix_length=prefix_length)
+        else:
+            content = self.read_file_content(record)
+            measured = FileContentMeasurement(
+                size_bytes=len(content),
+                checksum_sha256="sha256:" + hashlib.sha256(content).hexdigest(),
+                prefix=content[:prefix_length] if prefix_length > 0 else b"",
+            )
+        self._measure_cache[mkey] = measured
+        return measured
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
 def prepare_publication_evidence(job, *, file_repository, file_service, job_repository) -> PublicationEvidence:
     now = utc_now()
     files = {}
+    cached_file_service = _PublicationFileServiceProxy(file_service)
 
     def require(file_id, kind, *, same_job=True):
         file = file_repository.get_document_file(file_id)
@@ -40,10 +126,10 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
                 or same_job and file.job_id != job.id):
             raise PublicationConflict("publication_result_unavailable")
         try:
-            content = file_service.read_file_content(file)
+            measured = cached_file_service.measure_file_content(file)
         except FileNotFoundError:
             raise PublicationConflict("publication_result_unavailable") from None
-        if len(content) != file.size_bytes or "sha256:" + hashlib.sha256(content).hexdigest() != file.checksum_sha256:
+        if measured.size_bytes != file.size_bytes or measured.checksum_sha256 != file.checksum_sha256:
             raise PublicationConflict("publication_hash_mismatch")
         files[file.id] = file
         return file
@@ -62,8 +148,15 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
             or state.current_run.confirmed_attempt != state.current_run.attempt_count):
         raise PublicationConflict("publication_preview_unavailable")
     try:
-        preview = read_current_preview_evidence(job, file_repository, file_service,
-            include_page_quality=True, include_render=True)
+        preview = read_current_preview_evidence(
+            job,
+            file_repository,
+            cached_file_service,
+            include_page_quality=True,
+            include_render=True,
+            verify_page_images=False,
+            verify_artifact_digests=True,
+        )
     except ValueError:
         raise PublicationConflict("publication_preview_unavailable") from None
     if not preview.observation.available or preview.render_plan is None:
@@ -73,7 +166,7 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
     if job.document_ir_file_id not in {file.id for file in preview.authentication_files}:
         raise PublicationConflict("publication_snapshot_unavailable")
     try:
-        verified = verify_report(job, result, file_repository=file_repository, file_service=file_service,
+        verified = verify_report(job, result, file_repository=file_repository, file_service=cached_file_service,
                                  job_repository=job_repository)
     except FileNotFoundError:
         raise PublicationConflict("publication_result_unavailable") from None
@@ -86,7 +179,7 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
     if not isinstance(provenance_id, str):
         raise PublicationConflict("publication_snapshot_unavailable")
     provenance_file, provenance = read_private_provenance(provenance_id, job,
-        file_repository=file_repository, file_service=file_service)
+        file_repository=file_repository, file_service=cached_file_service)
     files[provenance_file.id] = provenance_file
     if provenance.get("result_sha256") != result.checksum_sha256:
         raise PublicationConflict("publication_snapshot_mismatch")
@@ -135,7 +228,7 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
         if not isinstance(translation_id, str):
             raise PublicationConflict("publication_snapshot_unavailable")
         translation_file, translation = read_private_provenance(translation_id, job,
-            file_repository=file_repository, file_service=file_service)
+            file_repository=file_repository, file_service=cached_file_service)
         files[translation_file.id] = translation_file
         if (translation.get("schema_version") != "publication-translation/v1" or translation.get("status") != "complete"
                 or translation.get("source_document_ir_file_id") != job.source_document_ir_file_id
@@ -156,7 +249,12 @@ def prepare_publication_evidence(job, *, file_repository, file_service, job_repo
                 raise PublicationConflict("publication_snapshot_mismatch") from None
         # 有效成功批次的调用事实已在 fan-in 汇总到独立不可变报告，不永久保留批次正文。
     file_service.ensure_publication_physical_exclusive(tuple(files.values()))
-    ensure_publication_object_identities(list(files.values()), file_repository.list_document_files())
+    object_key_loader = getattr(file_repository, "list_document_files_by_normalized_object_keys", None)
+    if callable(object_key_loader):
+        candidate_files = object_key_loader([file.object_key for file in files.values() if file.object_key])
+    else:
+        candidate_files = file_repository.list_document_files()
+    ensure_publication_object_identities(list(files.values()), candidate_files)
     quality = quality_snapshot(job).model_dump(mode="json")
     quality["table_report"] = ({"file_id": verified.files[0].id, "sha256": verified.files[0].checksum_sha256,
         "report_sha256": verified.envelope.report.report_sha256} if verified is not None else None)

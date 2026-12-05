@@ -206,12 +206,23 @@ def current_page_mapping(job, file_repository, file_service):
     return _mapping_from_current_evidence(job, records, body, file_repository, file_service)
 
 
-def _mapping_from_current_evidence(job, records, body, file_repository, file_service):
-    """复用同次已认证的 manifest/预览集合，避免内容读取再次下载预览 PDF。"""
+def _mapping_from_current_evidence(
+    job,
+    records,
+    body,
+    file_repository,
+    file_service,
+    *,
+    source_content: bytes | None = None,
+):
+    """复用同次已认证的 manifest/预览集合与已读主件字节，避免重复下载 DOCX 或预览 PDF。"""
     state, run = job.word_preview_state, job.word_preview_state.current_run
     source = records[0]
-    with preview_storage_io():
-        content = file_service.read_file_content(source)
+    if source_content is None:
+        with preview_storage_io():
+            content = file_service.read_file_content(source)
+    else:
+        content = source_content
     selected_source = job.prepared_result.file
     plan, _, _ = mapping_source(selected_source, content, file_repository, file_service) if body["status"] == "succeeded" else (None, None, None)
     pdf = next((record for record in records if record.file_type == "word_preview_pdf"), None)
@@ -221,6 +232,43 @@ def _mapping_from_current_evidence(job, records, body, file_repository, file_ser
 
 class PreviewUnavailable(Exception):
     """仅表示预览件已确定过期、删除或不存在，不能代表未知存储错误。"""
+
+
+def _measure_file_integrity(file, file_service) -> tuple[int, str]:
+    """优先走零缓冲流式 measure_file_content 计算真实体积与 SHA-256；桩对象降级 read_file_content。"""
+    measure = getattr(file_service, "measure_file_content", None)
+    if callable(measure):
+        measured = measure(file)
+        return measured.size_bytes, measured.checksum_sha256
+    content = file_service.read_file_content(file)
+    return len(content), sha256(content)
+
+
+def _measure_artifact(file, file_service) -> None:
+    """流式校验预览 Artifact 的存在性、体积与 SHA-256，不将完整 PDF/PNG 读入内存。"""
+    try:
+        size_bytes, digest_value = _measure_file_integrity(file, file_service)
+    except FileNotFoundError:
+        raise PreviewUnavailable() from None
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404", "NotFound"}:
+            raise PreviewUnavailable() from None
+        raise PreviewStorageError() from None
+    except Exception as error:
+        if is_preview_storage_error(error):
+            raise PreviewStorageError() from None
+        raise
+    if size_bytes != file.size_bytes or digest_value != file.checksum_sha256:
+        raise ValueError("预览Artifact字节与描述符不一致。")
+
+
+def _read_verified_source(source, expected_sha256: str, file_service) -> bytes:
+    """读取主 DOCX 字节并校验体积与凭据摘要（主件缺失按 FileNotFoundError 传播，不视为预览失效）。"""
+    with preview_storage_io():
+        content = file_service.read_file_content(source)
+    if len(content) != source.size_bytes or sha256(content) != expected_sha256:
+        raise ValueError("预览主件字节与凭据不一致。")
+    return content
 
 
 def read_artifact(file, file_service):
@@ -252,8 +300,10 @@ def artifact_evidence(
     expected_status=None,
     expected_error_code=None,
     verify_page_images: bool = True,
+    verify_artifact_digests: bool = False,
+    source_bytes_out: list[bytes] | None = None,
 ):
-    """一次完整读取manifest与所有必需输出；复核读路径可传 verify_page_images=False 避免翻页重读全部预览 PNG。"""
+    """校验 manifest 与必需输出；始终先核验主件再验预览，仅需摘要时走流式度量，传入 source_bytes_out 时单次读并回传主 DOCX。"""
     from app.services.preview.models import PreviewPage
 
     state, receipt = job.word_preview_state, job.prepared_result
@@ -270,14 +320,17 @@ def artifact_evidence(
             or (state.profile_id, state.profile_sha256) != (policy.profile_id, policy.profile_sha256)):
         raise ValueError("预览主件身份或有效期无法确认。")
     ensure_result_descriptor_matches(source, receipt.file)
-    # 主件缺失不能作为预览失效再生成的理由。
-    with preview_storage_io():
-        source_bytes = file_service.read_file_content(source)
-    if len(source_bytes) != source.size_bytes or sha256(source_bytes) != state.source_docx_sha256:
-        raise ValueError("预览主件字节与凭据不一致。")
+    # 主件缺失/损坏必须先于预览产物暴露，绝不能被后续 PreviewUnavailable 掩盖为普通预览失效。
+    if source_bytes_out is not None:
+        source_bytes_out.append(_read_verified_source(source, state.source_docx_sha256, file_service))
+    else:
+        with preview_storage_io():
+            source_size, source_digest = _measure_file_integrity(source, file_service)
+        if source_size != source.size_bytes or source_digest != state.source_docx_sha256:
+            raise ValueError("预览主件字节与凭据不一致。")
     records = [source]
 
-    def artifact(file_id, file_type, mime, descriptor=None, *, read_bytes: bool = True):
+    def artifact(file_id, file_type, mime, descriptor=None, *, read_bytes: bool = True, stream_verify: bool = False):
         if not isinstance(file_id, str) or not file_id:
             raise ValueError("预览Artifact描述符缺少文件身份。")
         with preview_storage_io():
@@ -301,7 +354,12 @@ def artifact_evidence(
             expected = artifact_descriptor(record)
             if not isinstance(descriptor, dict) or any(descriptor.get(key) != value for key, value in expected.items()):
                 raise ValueError("预览manifest与Artifact描述符不一致。")
-        content = read_artifact(record, file_service) if read_bytes else b""
+        if read_bytes:
+            content = read_artifact(record, file_service)
+        else:
+            if stream_verify:
+                _measure_artifact(record, file_service)
+            content = b""
         records.append(record)
         return record, content
 
@@ -325,8 +383,10 @@ def artifact_evidence(
         pdf, pdf_bytes = artifact(
             pdf_desc.get("file_id"), "word_preview_pdf", "application/pdf", pdf_desc,
             read_bytes=verify_page_images,
+            stream_verify=(not verify_page_images and verify_artifact_digests),
         )
         pages = []
+        page_records = []
         if len(pages_desc) > policy.max_pages:
             raise ValueError("预览manifest页数超出预算。")
         for descriptor in pages_desc:
@@ -335,7 +395,9 @@ def artifact_evidence(
             page, content = artifact(
                 descriptor.get("file_id"), "word_preview_page", "image/png", descriptor,
                 read_bytes=verify_page_images,
+                stream_verify=(not verify_page_images and verify_artifact_digests),
             )
+            page_records.append(page)
             if verify_page_images:
                 try:
                     pages.append(PreviewPage(page_index=descriptor.get("page_index"), content=content,
@@ -350,14 +412,30 @@ def artifact_evidence(
             except (ValidationError, PreviewFailure):
                 raise ValueError("预览manifest的输出或预算校验失败。") from None
         else:
+            # 零额外 I/O 完整对齐 validate_result 的元数据与预算不变量（render_pages、max_output_bytes、provider 字段）。
+            try:
+                PreviewResult(
+                    pdf=b"%PDF-\n%%EOF",
+                    page_count=body.get("page_count"),
+                    pages=(),
+                    provider_id=body.get("provider_id"),
+                    provider_version=body.get("provider_version"),
+                    profile_sha256=state.profile_sha256,
+                )
+            except ValidationError:
+                raise ValueError("预览manifest的输出元数据无效。") from None
             page_count = body.get("page_count")
             if type(page_count) is not int or not 1 <= page_count <= policy.max_pages:
                 raise ValueError("预览manifest页数无效。")
-            if pages_desc and len(pages_desc) != page_count:
-                raise ValueError("预览manifest页数与页面描述符数量不一致。")
+            if (len(pages_desc) != page_count) if policy.render_pages else bool(pages_desc):
+                raise ValueError("预览manifest页数与页面渲染策略不一致。")
+            total_output_bytes = pdf.size_bytes + sum(item.size_bytes for item in page_records)
+            if total_output_bytes > policy.max_output_bytes:
+                raise ValueError("预览manifest累计输出体积超出预算。")
             for expected_idx, descriptor in enumerate(pages_desc):
                 width, height = descriptor.get("width"), descriptor.get("height")
-                if (descriptor.get("page_index") != expected_idx
+                page_idx = descriptor.get("page_index")
+                if (type(page_idx) is not int or page_idx != expected_idx
                         or type(width) is not int or type(height) is not int
                         or width <= 0 or height <= 0 or width * height > policy.max_page_pixels):
                     raise ValueError("预览页面描述符无效。")
@@ -391,8 +469,9 @@ def read_current_preview_evidence(
     include_mapping=False,
     include_render=False,
     verify_page_images: bool = True,
+    verify_artifact_digests: bool = False,
 ) -> CurrentPreviewEvidence:
-    """复用原 Artifact/policy/context 认证，一次读取供预览与页级 API 使用。"""
+    """复用原 Artifact/policy/context 认证，一次读取供预览与页级 API 使用，避免主 DOCX 重复读取。"""
     state = job.word_preview_state
     run = state.current_run
     quality_policy = frozen_page_policy(job) if include_page_quality else None
@@ -401,18 +480,35 @@ def read_current_preview_evidence(
     body = None
     authentication_files = {}
     authenticated_plan = None
+    needs_source_bytes = bool(include_render or include_mapping)
+    captured_source: list[bytes] | None = [] if needs_source_bytes else None
     try:
         records, body = artifact_evidence(
-            job, run, file_repository, file_service, verify_page_images=verify_page_images,
+            job,
+            run,
+            file_repository,
+            file_service,
+            verify_page_images=verify_page_images,
+            verify_artifact_digests=verify_artifact_digests,
+            source_bytes_out=captured_source,
         )
+        source_bytes = captured_source[0] if captured_source else None
         if include_render:
             source = records[0]
-            authenticated_plan, _, _ = mapping_source(source, read_artifact(source, file_service),
+            authenticated_plan, _, _ = mapping_source(source, source_bytes,
                 file_repository, file_service, authentication_files=authentication_files)
         if include_mapping:
-            mapping = _mapping_from_current_evidence(job, records, body, file_repository, file_service)
+            mapping = _mapping_from_current_evidence(
+                job, records, body, file_repository, file_service, source_content=source_bytes,
+            )
         if include_page_quality:
-            quality_report = read_page_quality(job, run, records, body, file_repository, file_service)
+            if include_render and authenticated_plan is not None:
+                quality_report = read_page_quality(
+                    job, run, records, body, file_repository, file_service,
+                    authenticated_plan=authenticated_plan,
+                )
+            else:
+                quality_report = read_page_quality(job, run, records, body, file_repository, file_service)
         summary = job.quality_summary.get("checks_v1", {}).get("word_preview", {})
         expected = {"manifest_file_id": run.manifest_file_id, "run_id": run.run_id,
                     "profile_sha256": state.profile_sha256}
@@ -441,19 +537,39 @@ def read_current_preview_evidence(
     return CurrentPreviewEvidence(observation, body, quality_report, mapping, tuple(authentication_files.values()), authenticated_plan)
 
 
-def observe_current_preview(job, file_repository, file_service, *, check_page_quality=False) -> PreviewArtifactObservation:
+def observe_current_preview(
+    job,
+    file_repository,
+    file_service,
+    *,
+    check_page_quality=False,
+    verify_page_images: bool = True,
+    verify_artifact_digests: bool = False,
+) -> PreviewArtifactObservation:
     """保留原预览状态机的观察接口，认证事实与新读取入口共用同一 owner。"""
-    return read_current_preview_evidence(job, file_repository, file_service,
-        include_page_quality=check_page_quality).observation
+    return read_current_preview_evidence(
+        job,
+        file_repository,
+        file_service,
+        include_page_quality=check_page_quality,
+        verify_page_images=verify_page_images,
+        verify_artifact_digests=verify_artifact_digests,
+    ).observation
 
 
 def verified_current_preview_files(job, file_repository, file_service) -> dict[str, DocumentFileRecord]:
-    """一次观测产生本次调用可见的完整预览集合；列表和单件授权不共享缓存。"""
+    """一次观测产生本次调用可见的完整预览集合；采用流式摘要校验避免全页 PNG 驻留内存。"""
     current_ids = current_preview_ids(job)
     if not current_ids or file_service is None:
         return {}
     try:
-        observation = observe_current_preview(job, file_repository, file_service)
+        observation = observe_current_preview(
+            job,
+            file_repository,
+            file_service,
+            verify_page_images=False,
+            verify_artifact_digests=True,
+        )
         if not observation.available or observation.earliest_expires_at <= utc_now():
             return {}
         return {record.id: record for record in observation.files if record.id in current_ids}
@@ -462,8 +578,14 @@ def verified_current_preview_files(job, file_repository, file_service) -> dict[s
 
 
 def preview_download_ttl(job, record, file_repository, file_service, *, expires_seconds: int) -> int:
-    """签发时以完整当前预览的最早期限截断，直连URL仍不承诺即时撤销。"""
-    observation = observe_current_preview(job, file_repository, file_service)
+    """签发时以流式摘要核验完整当前预览并以最早期限截断，避免整包 PNG/PDF 入内存。"""
+    observation = observe_current_preview(
+        job,
+        file_repository,
+        file_service,
+        verify_page_images=False,
+        verify_artifact_digests=True,
+    )
     if (not observation.available or record.id not in current_preview_ids(job) or record not in observation.files):
         raise ApplicationError("conflict", "当前预览引用已失效。")
     with preview_storage_io():
