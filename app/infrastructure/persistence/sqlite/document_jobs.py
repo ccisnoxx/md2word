@@ -68,10 +68,7 @@ from app.domains.document_jobs.repository import (
 from app.infrastructure.persistence.sqlite.backend import SqlitePersistenceBackend
 from app.domains.document_jobs.result_state import lifecycle_job, matches_current, patched_job, prepare_result, retry_job
 from app.domains.files.models import DocumentFileRecord
-from app.domains.files.result_registration import (
-    json_string_like_patterns,
-    normalize_document_file_object_key,
-)
+from app.domains.files.result_registration import normalize_document_file_object_key
 from app.domains.resources.models import utc_now
 from app.domains.document_jobs.preview_state import (
     PreviewArtifactObservation, PreviewClaim, PreviewClaimRequest, begin_preview_registration, claim_preview, finish_preview,
@@ -254,17 +251,23 @@ class SqliteDocumentJobRepository:
         return {str(row["status"]): int(row["count"]) for row in rows if row["status"]}
 
     def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
-        """仅查询未归档活跃（pending/queued/running）与待结算 canceled（含已归档）任务，剔除历史已结算 canceled。"""
+        """在一致只读事务内拆为两条索引查询，返回未归档活跃任务与待结算 canceled 任务，按 UTC 时间升序。"""
 
         with self.backend.connect() as connection:
-            rows = connection.execute(
-                "SELECT payload FROM document_jobs "
-                "WHERE (archived = 0 AND status IN ('pending', 'queued', 'running')) "
-                "OR (archived IN (0, 1) AND status = 'canceled' AND payload LIKE '%pending_settlement%') "
-                "ORDER BY created_at, job_id"
+            connection.execute("BEGIN")
+            active_rows = connection.execute(
+                "SELECT job_id, created_at, payload FROM document_jobs "
+                "WHERE archived = 0 AND status IN ('pending', 'queued', 'running')"
             ).fetchall()
-        jobs = [hydrate_job_from_payload(row["payload"]) for row in rows]
-        return [
+            unsettled_rows = connection.execute(
+                "SELECT job_id, created_at, payload FROM document_jobs "
+                "WHERE status = 'canceled' AND cancellation_settlement_state = 'pending_settlement'"
+            ).fetchall()
+        rows_by_id: dict[str, Any] = {}
+        for row in (*active_rows, *unsettled_rows):
+            rows_by_id[str(row["job_id"])] = row["payload"]
+        jobs = [hydrate_job_from_payload(raw) for raw in rows_by_id.values()]
+        filtered = [
             job
             for job in jobs
             if (job.archived_at is None and job.status in {"pending", "queued", "running"})
@@ -274,6 +277,7 @@ class SqliteDocumentJobRepository:
                 and job.cancellation_settlement.state == "pending_settlement"
             )
         ]
+        return sorted(filtered, key=lambda job: (to_utc(job.created_at), job.id))
 
     def find_shared_document_file_ids(
         self,
@@ -281,7 +285,7 @@ class SqliteDocumentJobRepository:
         *,
         exclude_job_id: str,
     ) -> set[str]:
-        """两步法窄查仍被其他未删除任务引用的文件集合：先主键查 file.job_id，再按 ESCAPE '!' 预筛 source_file_id。"""
+        """两步法窄查仍被其他未删除任务引用的文件集合：先主键查 file.job_id，再按 source_file_id 索引批查。"""
 
         if not files:
             return set()
@@ -299,14 +303,14 @@ class SqliteDocumentJobRepository:
                 if row is not None and hydrate_job_from_payload(row["payload"]).effective_deletion_state != "deleted":
                     shared.update(file_ids)
             candidate_ids = tuple(dict.fromkeys(file.id for file in files if file.id not in shared))
-            for offset in range(0, len(candidate_ids), 50):
-                chunk = candidate_ids[offset : offset + 50]
+            for offset in range(0, len(candidate_ids), 100):
+                chunk = candidate_ids[offset : offset + 100]
                 chunk_set = set(chunk)
-                patterns = tuple(dict.fromkeys(p for fid in chunk for p in json_string_like_patterns(fid)))
-                like_clause = " OR ".join("payload LIKE ? ESCAPE '!'" for _ in patterns)
+                placeholders = ", ".join(["?"] * len(chunk))
                 rows = connection.execute(
-                    f"SELECT payload FROM document_jobs WHERE job_id != ? AND ({like_clause})",
-                    (exclude_job_id, *patterns),
+                    f"SELECT payload FROM document_jobs "
+                    f"WHERE source_file_id IN ({placeholders}) AND job_id != ?",
+                    (*chunk, exclude_job_id),
                 ).fetchall()
                 for row in rows:
                     other_job = hydrate_job_from_payload(row["payload"])
@@ -665,15 +669,13 @@ class SqliteDocumentJobRepository:
         return [PublicationRecord.model_validate_json(row["payload"]) for row in rows]
 
     def is_document_file_protected(self, file_id: str) -> bool:
-        patterns = json_string_like_patterns(file_id)
-        like_clause = " OR ".join("protected_file_ids LIKE ? ESCAPE '!'" for _ in patterns)
         with self.backend.connect() as connection:
-            rows = connection.execute(
-                f"SELECT protected_file_ids FROM document_job_publications "
-                f"WHERE result_file_id = ? OR source_file_id = ? OR {like_clause}",
-                (file_id, file_id, *patterns),
-            ).fetchall()
-        return any(file_id in json.loads(row["protected_file_ids"]) for row in rows)
+            row = connection.execute(
+                "SELECT 1 AS protected FROM document_job_publication_protected_files "
+                "WHERE file_id = ? LIMIT 1",
+                (file_id,),
+            ).fetchone()
+        return row is not None
 
     def _read_file_records(self, connection: sqlite3.Connection, file_ids: Sequence[str]) -> list[DocumentFileRecord]:
         records = []

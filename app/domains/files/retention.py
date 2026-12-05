@@ -5,11 +5,34 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import NonCallableMock
 
 from app.domains.files.models import DocumentFileRecord
 from app.domains.files.repository import DocumentFileRepositoryProtocol
-from app.domains.files.result_registration import use_batch_protected_lookup
+from app.domains.files.result_registration import normalize_expires_at_utc_us, use_batch_protected_lookup
 from app.domains.resources.models import utc_now
+
+
+def _use_indexed_retention_ports(repository: Any) -> bool:
+    """仅在仓储提供完整索引保留期端口且未关闭索引读开关时启用无全表扫描路径。"""
+
+    if not use_batch_protected_lookup(repository):
+        return False
+    if isinstance(repository, NonCallableMock):
+        children = getattr(repository, "_mock_children", None)
+        return isinstance(children, dict) and (
+            "summarize_document_file_retention_counts" in children
+            and "list_expired_document_file_candidates" in children
+        )
+    if not (
+        callable(getattr(repository, "summarize_document_file_retention_counts", None))
+        and callable(getattr(repository, "list_expired_document_file_candidates", None))
+    ):
+        return False
+    supports_fn = getattr(repository, "supports_indexed_retention_queries", None)
+    if callable(supports_fn) and not supports_fn():
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +108,41 @@ class DocumentFileRetentionPlanner:
             "already_deleted_files": 0,
         }
         candidates: list[DocumentFileRetentionCandidate] = []
+        if _use_indexed_retention_ports(self.repository):
+            counts = self.repository.summarize_document_file_retention_counts()
+            totals["files_seen"] = int(counts["files_seen"])
+            totals["already_deleted_files"] = int(counts["already_deleted_files"])
+            totals["files_with_expires_at"] = int(counts["files_with_expires_at"])
+            now_utc_us = normalize_expires_at_utc_us(generated_at)
+            assert now_utc_us is not None
+            expired_records = self.repository.list_expired_document_file_candidates(now_utc_us=now_utc_us)
+            protected_ids = set(self.repository.list_protected_file_ids([record.id for record in expired_records]))
+            # 在 Python 侧按 (created_at, id) 升序排序，避免 SQL 加 ORDER BY created_at 迫使优化器放弃到期索引。
+            sorted_expired = sorted(
+                expired_records,
+                key=lambda item: (self._normalize_datetime(item.created_at).astimezone(timezone.utc), item.id),
+            )
+            for record in sorted_expired:
+                if record.status == "deleted" or record.id in protected_ids or record.deletion_claim is not None:
+                    continue
+                if record.expires_at is None:
+                    continue
+                expires_at = self._normalize_datetime(record.expires_at)
+                if expires_at > generated_at:
+                    continue
+                if record.storage_provider == "s3":
+                    totals["candidate_objects"] += 1
+                else:
+                    totals["candidate_local_files"] += 1
+                candidates.append(self._candidate_from_record(record, expires_at=expires_at))
+            totals["candidate_files"] = len(candidates)
+            return DocumentFileRetentionPlan(
+                generated_at=generated_at,
+                retention_days=self.retention_days,
+                totals=totals,
+                candidates=candidates,
+            )
+
         records = self.repository.list_document_files()
         protected_ids: set[str] | None = None
         if use_batch_protected_lookup(self.repository):

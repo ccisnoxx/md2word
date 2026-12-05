@@ -1021,18 +1021,116 @@ class _FakeMysqlCursor:
                 for row in sorted(rows, key=lambda item: item["sequence"])
             ]
             return
+        if normalized == (
+            "select 1 as protected from document_job_publication_protected_files where file_id = %s limit 1"
+        ):
+            target_file_id = str(params[0])
+            hit = any(file_id == target_file_id for file_id, _ in self.database.document_job_publication_protected_files)
+            self._rows = [{"protected": 1}] if hit else []
+            return
+        if normalized.startswith(
+            "select distinct file_id from document_job_publication_protected_files where file_id in ("
+        ):
+            requested_files = {str(fid) for fid in params}
+            matched = sorted(
+                {
+                    file_id
+                    for file_id, _ in self.database.document_job_publication_protected_files
+                    if file_id in requested_files
+                }
+            )
+            self._rows = [{"file_id": fid} for fid in matched]
+            return
+        if normalized in {
+            "select distinct file_id from document_job_publication_protected_files order by file_id limit %s",
+            "select distinct file_id from document_job_publication_protected_files where file_id > %s order by file_id limit %s",
+        }:
+            if " where file_id > %s " in normalized:
+                after_file_id, limit = str(params[0]), int(params[1])
+            else:
+                after_file_id, limit = None, int(params[0])
+            distinct_files = sorted({file_id for file_id, _ in self.database.document_job_publication_protected_files})
+            candidates = [
+                {"file_id": fid}
+                for fid in distinct_files
+                if after_file_id is None or fid > after_file_id
+            ]
+            self._rows = candidates[:limit]
+            return
         if normalized.startswith("select coalesce(sum(") and "from document_files" in normalized:
             total = 0
-            for row in self.database.document_files.values():
-                parsed = json.loads(row["payload"])
-                status = parsed.get("status")
-                if status is None:
-                    status = "pending_upload"
-                if status != "deleted":
-                    raw_size = parsed.get("size_bytes") or 0
-                    if int(raw_size) > 0:
-                        total += int(raw_size)
+            if "where status in (" in normalized:
+                allowed_statuses = set(params)
+                for row in self.database.document_files.values():
+                    if row.get("status") in allowed_statuses:
+                        size_bytes = int(row.get("size_bytes") or 0)
+                        if size_bytes > 0:
+                            total += size_bytes
+            else:
+                for row in self.database.document_files.values():
+                    parsed = json.loads(row["payload"])
+                    status = parsed.get("status")
+                    if status is None:
+                        status = "pending_upload"
+                    if status != "deleted":
+                        raw_size = parsed.get("size_bytes") or 0
+                        if int(raw_size) > 0:
+                            total += int(raw_size)
             self._rows = [{"total_bytes": total}]
+            return
+        if normalized == "select status, count(*) as cnt from document_files group by status":
+            counts: dict[str, int] = {}
+            for row in self.database.document_files.values():
+                st = str(row.get("status") or "")
+                counts[st] = counts.get(st, 0) + 1
+            self._rows = [{"status": st, "cnt": cnt} for st, cnt in sorted(counts.items())]
+            return
+        if (
+            normalized.startswith("select count(*) as cnt from document_files where status in (")
+            and "and has_deletion_claim = 0 and expires_at_utc_us is not null" in normalized
+        ):
+            allowed_statuses = set(params)
+            cnt = sum(
+                1
+                for row in self.database.document_files.values()
+                if row.get("status") in allowed_statuses
+                and int(row.get("has_deletion_claim") or 0) == 0
+                and row.get("expires_at_utc_us") is not None
+            )
+            self._rows = [{"cnt": cnt}]
+            return
+        if (
+            normalized.startswith("select file_id from document_files where file_id in (")
+            and "and has_deletion_claim = 0 and expires_at_utc_us is not null" in normalized
+        ):
+            in_clause = normalized.split("file_id in (", 1)[1].split(")", 1)[0]
+            id_count = in_clause.count("%s")
+            # 模拟 MySQL document_files 默认 _ci 主键匹配，检验 Python 侧精确大小写核对。
+            requested_ci = {str(fid).lower() for fid in params[:id_count]}
+            allowed_statuses = set(params[id_count:])
+            self._rows = [
+                {"file_id": row["file_id"]}
+                for row in self.database.document_files.values()
+                if str(row["file_id"]).lower() in requested_ci
+                and row.get("status") in allowed_statuses
+                and int(row.get("has_deletion_claim") or 0) == 0
+                and row.get("expires_at_utc_us") is not None
+            ]
+            return
+        if (
+            normalized.startswith("select payload from document_files where status in (")
+            and "and has_deletion_claim = 0 and expires_at_utc_us is not null and expires_at_utc_us <= %s" in normalized
+        ):
+            allowed_statuses = set(params[:-1])
+            cutoff = int(params[-1])
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in self.database.document_files.values()
+                if row.get("status") in allowed_statuses
+                and int(row.get("has_deletion_claim") or 0) == 0
+                and row.get("expires_at_utc_us") is not None
+                and int(row["expires_at_utc_us"]) <= cutoff
+            ]
             return
         if (normalized.startswith("select case when json_valid(list_query_json)")
                 and normalized.endswith("from document_jobs where job_id = %s")):
@@ -1261,6 +1359,37 @@ class _FakeMysqlCursor:
                     st = str(row.get("status") or "")
                     counts[st] = counts.get(st, 0) + 1
             self._rows = [{"status": st, "count": cnt} for st, cnt in sorted(counts.items())]
+            return
+        if normalized == (
+            "select job_id, created_at, payload from document_jobs "
+            "where archived = 0 and status in ('pending', 'queued', 'running')"
+        ):
+            self._rows = [
+                {"job_id": row["job_id"], "created_at": row["created_at"], "payload": row["payload"]}
+                for row in self.database.document_jobs.values()
+                if int(row.get("archived") or 0) == 0 and row.get("status") in {"pending", "queued", "running"}
+            ]
+            return
+        if normalized == (
+            "select job_id, created_at, payload from document_jobs "
+            "where status = 'canceled' and cancellation_settlement_state = 'pending_settlement'"
+        ):
+            self._rows = [
+                {"job_id": row["job_id"], "created_at": row["created_at"], "payload": row["payload"]}
+                for row in self.database.document_jobs.values()
+                if row.get("status") == "canceled" and row.get("cancellation_settlement_state") == "pending_settlement"
+            ]
+            return
+        if normalized.startswith("select payload from document_jobs where source_file_id in (") and normalized.endswith(
+            "and job_id != %s"
+        ):
+            source_ids = set(params[:-1])
+            excluded_job_id = params[-1]
+            self._rows = [
+                {"payload": row["payload"]}
+                for row in self.database.document_jobs.values()
+                if row.get("job_id") != excluded_job_id and row.get("source_file_id") in source_ids
+            ]
             return
         if normalized.startswith("select payload from document_jobs where (archived = 0 and status in"):
             require_pending_settlement = "pending_settlement" in normalized

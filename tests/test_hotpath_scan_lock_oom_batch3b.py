@@ -55,6 +55,7 @@ from app.infrastructure.persistence.mysql.document_jobs import (
 )
 from app.services.health_service import HealthService
 from app.services.preview.models import PreviewPage, PreviewResult
+from app.infrastructure.persistence.mysql import MysqlPersistenceConfig
 from tests.test_database_job_repository import (
     _FakeMysqlDatabase,
     _mysql_config,
@@ -148,6 +149,7 @@ def _insert_raw_publication_sqlite(
     request_id: str = "req-1",
     generation: int = 0,
     payload: str = "{}",
+    populate_mapping: bool = True,
 ) -> None:
     conn.execute(
         "INSERT INTO document_job_publications "
@@ -166,6 +168,19 @@ def _insert_raw_publication_sqlite(
             payload,
         ),
     )
+    if populate_mapping:
+        try:
+            parsed = json.loads(protected_file_ids_json)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            pairs = [(fid, publication_id) for fid in dict.fromkeys(parsed) if isinstance(fid, str) and fid]
+            if pairs:
+                conn.executemany(
+                    "INSERT INTO document_job_publication_protected_files (file_id, publication_id) "
+                    "VALUES (?, ?) ON CONFLICT(file_id, publication_id) DO NOTHING",
+                    pairs,
+                )
 
 
 def _insert_raw_publication_fake_mysql(
@@ -179,6 +194,7 @@ def _insert_raw_publication_fake_mysql(
     request_id: str = "req-1",
     generation: int = 0,
     payload: str = "{}",
+    populate_mapping: bool = True,
 ) -> None:
     db.document_job_publications[publication_id] = {
         "publication_id": publication_id,
@@ -194,6 +210,15 @@ def _insert_raw_publication_fake_mysql(
         "protected_file_ids": protected_file_ids_json,
         "payload": payload,
     }
+    if populate_mapping:
+        try:
+            parsed = json.loads(protected_file_ids_json)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            for fid in dict.fromkeys(parsed):
+                if isinstance(fid, str) and fid:
+                    db.document_job_publication_protected_files.add((fid, publication_id))
 
 
 class Batch3BHotpathScanLockOomTests(unittest.TestCase):
@@ -499,7 +524,7 @@ class Batch3BHotpathScanLockOomTests(unittest.TestCase):
             "fid_other",
             "文件X100XYZ中文",
         ]
-        for backend_name in ("sqlite", "mysql"):
+        for backend_name in ("sqlite", "mysql_v2_off", "mysql_v2_on"):
             with self.subTest(backend=backend_name), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 if backend_name == "sqlite":
@@ -525,7 +550,16 @@ class Batch3BHotpathScanLockOomTests(unittest.TestCase):
                         )
                 else:
                     fake_db = _FakeMysqlDatabase()
-                    adapters = build_mysql_persistence_adapters(_mysql_config(), connect_factory=fake_db.connect)
+                    base_cfg = _mysql_config()
+                    cfg = MysqlPersistenceConfig(
+                        host=base_cfg.host,
+                        port=base_cfg.port,
+                        user=base_cfg.user,
+                        password=base_cfg.password,
+                        database=base_cfg.database,
+                        indexed_reads_v2_enabled=(backend_name == "mysql_v2_on"),
+                    )
+                    adapters = build_mysql_persistence_adapters(cfg, connect_factory=fake_db.connect)
                     _insert_raw_publication_fake_mysql(
                         fake_db,
                         publication_id="pub_special",
@@ -557,7 +591,9 @@ class Batch3BHotpathScanLockOomTests(unittest.TestCase):
                 batch_result = file_repo.list_protected_file_ids([*special_ids, *decoys, "中文直存_id"])
                 self.assertEqual(batch_result, set(special_ids) | {"中文直存_id"})
 
-                # 损坏的 protected_file_ids 在命中 result_file_id 时绝不可短路跳过 json.loads，必须抛 JSONDecodeError。
+                # 损坏的 protected_file_ids 契约双模式验证：
+                # - mysql_v2_off（旧读路径）：运行时必执行 json.loads 并抛 JSONDecodeError；
+                # - sqlite / mysql_v2_on（S2 纯索引映射表读路径）：热读零 JSON 解析，损坏行由迁移/校验门禁前置阻断。
                 if backend_name == "sqlite":
                     with sqlite_backend.connect() as conn:
                         _insert_raw_publication_sqlite(
@@ -568,8 +604,12 @@ class Batch3BHotpathScanLockOomTests(unittest.TestCase):
                             result_file_id="res_broken",
                             protected_file_ids_json="{broken",
                             request_id="req-3",
+                            populate_mapping=False,
                         )
-                else:
+                    self.assertFalse(file_repo.is_document_file_protected("res_broken"))
+                    with self.assertRaises(ValueError):
+                        sqlite_backend.initialize_schema()
+                elif backend_name == "mysql_v2_off":
                     _insert_raw_publication_fake_mysql(
                         fake_db,
                         publication_id="pub_broken",
@@ -578,11 +618,35 @@ class Batch3BHotpathScanLockOomTests(unittest.TestCase):
                         result_file_id="res_broken",
                         protected_file_ids_json="{broken",
                         request_id="req-3",
+                        populate_mapping=False,
                     )
-                with self.assertRaises(json.JSONDecodeError):
-                    file_repo.is_document_file_protected("res_broken")
-                with self.assertRaises(json.JSONDecodeError):
-                    file_repo.list_protected_file_ids(["res_broken"])
+                    with self.assertRaises(json.JSONDecodeError):
+                        file_repo.is_document_file_protected("res_broken")
+                    with self.assertRaises(json.JSONDecodeError):
+                        file_repo.list_protected_file_ids(["res_broken"])
+                else:
+                    from app.infrastructure.persistence.mysql.schema import (
+                        MysqlIndexBackfillError,
+                        backfill_mysql_publication_protected_files,
+                        verify_mysql_backfill_zero_drift,
+                    )
+
+                    _insert_raw_publication_fake_mysql(
+                        fake_db,
+                        publication_id="pub_broken",
+                        job_id="job_broken",
+                        source_file_id="src_broken",
+                        result_file_id="res_broken",
+                        protected_file_ids_json="{broken",
+                        request_id="req-3",
+                        populate_mapping=False,
+                    )
+                    self.assertFalse(file_repo.is_document_file_protected("res_broken"))
+                    with self.assertRaises(MysqlIndexBackfillError):
+                        backfill_mysql_publication_protected_files(adapters.document_file_repository.backend.connect)
+                    drift = verify_mysql_backfill_zero_drift(adapters.document_file_repository.backend.connect)
+                    self.assertFalse(drift["ok"])
+                    self.assertEqual(drift["publication_corrupt_json"], 1)
 
     def test_retention_and_job_deletion_avoid_full_scans_and_detect_shared_files(self) -> None:
         with TemporaryDirectory() as tmp:

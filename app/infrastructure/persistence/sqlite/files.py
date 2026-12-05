@@ -5,15 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
-import json
 from typing import Any
 
-from app.domains.files.models import DocumentFileRecord
+from app.domains.files.models import ACTIVE_DOCUMENT_FILE_STATUSES, DocumentFileRecord
 from app.domains.files.repository import DocumentFileReaderProtocol
 from app.domains.document_jobs.list_query import document_file_review_storage_from_raw
 from app.infrastructure.persistence.sqlite.backend import SqlitePersistenceBackend
 from app.domains.files.result_registration import (
-    document_file_index_columns, expired_file, json_string_like_patterns, materialized_file,
+    document_file_index_columns, expired_file, materialized_file,
     normalize_document_file_object_key,
     patched_file, ensure_file_mutation_allowed,
     reserved_file_deletion, reclaimed_file_deletion, finished_file_deletion,
@@ -73,18 +72,15 @@ class SqliteDocumentFileRepository:
             return self._is_protected(connection, file_id)
 
     def _is_protected(self, connection: Any, file_id: str) -> bool:
-        # 使用单字符 ESCAPE '!' 预筛并始终对命中行执行 json.loads 校验，保留损坏 JSON 必抛异常回滚契约。
-        patterns = json_string_like_patterns(file_id)
-        like_clause = " OR ".join("protected_file_ids LIKE ? ESCAPE '!'" for _ in patterns)
-        rows = connection.execute(
-            f"SELECT protected_file_ids FROM document_job_publications "
-            f"WHERE result_file_id = ? OR source_file_id = ? OR {like_clause}",
-            (file_id, file_id, *patterns),
-        ).fetchall()
-        return any(file_id in json.loads(row["protected_file_ids"]) for row in rows)
+        row = connection.execute(
+            "SELECT 1 AS protected FROM document_job_publication_protected_files "
+            "WHERE file_id = ? LIMIT 1",
+            (file_id,),
+        ).fetchone()
+        return row is not None
 
     def list_protected_file_ids(self, file_ids: Sequence[str]) -> set[str]:
-        """分批窄查受不可变发布保护的 file_id 子集，消除保留期与任务删除循环中的 O(F×P) 扫描。"""
+        """分批窄查发布保护映射表，消除保留期与任务删除循环中的全表扫与 JSON 反序列化。"""
 
         unique_ids = tuple(dict.fromkeys(fid for fid in file_ids if fid))
         if not unique_ids:
@@ -93,20 +89,14 @@ class SqliteDocumentFileRepository:
         with self.backend.connect() as connection:
             for offset in range(0, len(unique_ids), 100):
                 chunk = unique_ids[offset : offset + 100]
-                chunk_set = set(chunk)
                 placeholders = ", ".join(["?"] * len(chunk))
-                patterns = tuple(dict.fromkeys(p for fid in chunk for p in json_string_like_patterns(fid)))
-                like_clause = " OR ".join("protected_file_ids LIKE ? ESCAPE '!'" for _ in patterns)
                 rows = connection.execute(
-                    f"SELECT protected_file_ids FROM document_job_publications "
-                    f"WHERE result_file_id IN ({placeholders}) "
-                    f"OR source_file_id IN ({placeholders}) "
-                    f"OR {like_clause}",
-                    (*chunk, *chunk, *patterns),
+                    f"SELECT DISTINCT file_id FROM document_job_publication_protected_files "
+                    f"WHERE file_id IN ({placeholders})",
+                    chunk,
                 ).fetchall()
                 for row in rows:
-                    protected_ids = json.loads(row["protected_file_ids"])
-                    protected.update(chunk_set.intersection(protected_ids))
+                    protected.add(str(row["file_id"]))
         return protected
 
     def create_document_file(self, record: DocumentFileRecord) -> DocumentFileRecord:
@@ -141,18 +131,89 @@ class SqliteDocumentFileRepository:
         return [DocumentFileRecord.model_validate_json(row["payload"]) for row in rows]
 
     def sum_active_document_file_bytes(self) -> int:
-        """数据库端直接聚合非 deleted 文件元数据字节数，避免全表反序列化 DocumentFileRecord。"""
+        """通过覆盖索引 idx_document_files_status_size 直接聚合非 deleted 文件字节数。"""
 
+        placeholders = ", ".join(["?"] * len(ACTIVE_DOCUMENT_FILE_STATUSES))
         with self.backend.connect() as connection:
             row = connection.execute(
-                "SELECT COALESCE(SUM("
-                "CASE WHEN CAST(json_extract(payload, '$.size_bytes') AS INTEGER) > 0 "
-                "THEN CAST(json_extract(payload, '$.size_bytes') AS INTEGER) ELSE 0 END"
-                "), 0) AS total_bytes "
-                "FROM document_files "
-                "WHERE COALESCE(json_extract(payload, '$.status'), 'pending_upload') != 'deleted'"
+                "SELECT COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END), 0) AS total_bytes "
+                f"FROM document_files WHERE status IN ({placeholders})",
+                ACTIVE_DOCUMENT_FILE_STATUSES,
             ).fetchone()
         return int(row["total_bytes"]) if row is not None and row["total_bytes"] is not None else 0
+
+    def summarize_document_file_retention_counts(self) -> dict[str, int]:
+        """在单一只读事务快照内利用覆盖索引汇总保留期计数，零 payload 反序列化。"""
+
+        active_placeholders = ", ".join(["?"] * len(ACTIVE_DOCUMENT_FILE_STATUSES))
+        with self.backend.connect() as connection:
+            connection.execute("BEGIN")
+            files_seen = 0
+            already_deleted = 0
+            for row in connection.execute("SELECT status, COUNT(*) AS cnt FROM document_files GROUP BY status").fetchall():
+                cnt = int(row["cnt"] or 0)
+                files_seen += cnt
+                if row["status"] == "deleted":
+                    already_deleted += cnt
+            expirable_row = connection.execute(
+                f"SELECT COUNT(*) AS cnt FROM document_files "
+                f"WHERE status IN ({active_placeholders}) "
+                f"AND has_deletion_claim = 0 AND expires_at_utc_us IS NOT NULL",
+                ACTIVE_DOCUMENT_FILE_STATUSES,
+            ).fetchone()
+            total_expirable = int(expirable_row["cnt"] or 0) if expirable_row is not None else 0
+            protected_expirable = 0
+            file_cursor: str | None = None
+            batch_size = 500
+            while True:
+                if file_cursor is not None:
+                    mapped_rows = connection.execute(
+                        "SELECT DISTINCT file_id FROM document_job_publication_protected_files "
+                        "WHERE file_id > ? ORDER BY file_id LIMIT ?",
+                        (file_cursor, batch_size),
+                    ).fetchall()
+                else:
+                    mapped_rows = connection.execute(
+                        "SELECT DISTINCT file_id FROM document_job_publication_protected_files "
+                        "ORDER BY file_id LIMIT ?",
+                        (batch_size,),
+                    ).fetchall()
+                if not mapped_rows:
+                    break
+                batch_ids = [str(r["file_id"]) for r in mapped_rows]
+                file_cursor = batch_ids[-1]
+                id_placeholders = ", ".join(["?"] * len(batch_ids))
+                matched_rows = connection.execute(
+                    f"SELECT file_id FROM document_files "
+                    f"WHERE file_id IN ({id_placeholders}) "
+                    f"AND status IN ({active_placeholders}) "
+                    f"AND has_deletion_claim = 0 AND expires_at_utc_us IS NOT NULL",
+                    (*batch_ids, *ACTIVE_DOCUMENT_FILE_STATUSES),
+                ).fetchall()
+                batch_set = set(batch_ids)
+                protected_expirable += sum(1 for row in matched_rows if str(row["file_id"]) in batch_set)
+                if len(batch_ids) < batch_size:
+                    break
+        return {
+            "files_seen": files_seen,
+            "already_deleted_files": already_deleted,
+            "files_with_expires_at": max(0, total_expirable - protected_expirable),
+        }
+
+    def list_expired_document_file_candidates(self, *, now_utc_us: int) -> list[DocumentFileRecord]:
+        """仅按到期索引加载已到期文件候选（不带 ORDER BY created_at，由服务层排序）。"""
+
+        active_placeholders = ", ".join(["?"] * len(ACTIVE_DOCUMENT_FILE_STATUSES))
+        with self.backend.connect() as connection:
+            rows = connection.execute(
+                f"SELECT payload FROM document_files "
+                f"WHERE status IN ({active_placeholders}) "
+                f"AND has_deletion_claim = 0 "
+                f"AND expires_at_utc_us IS NOT NULL "
+                f"AND expires_at_utc_us <= ?",
+                (*ACTIVE_DOCUMENT_FILE_STATUSES, int(now_utc_us)),
+            ).fetchall()
+        return [DocumentFileRecord.model_validate_json(row["payload"]) for row in rows]
 
     def list_document_files_for_job(
         self,

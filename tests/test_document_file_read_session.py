@@ -20,10 +20,11 @@ from tests.document_job_use_case_support import build_incident_service, patch_us
 
 
 class ReadConnection(FakeMysqlConnection):
-    """记录真实仓储调用顺序；不模拟数据库隔离。"""
-    def __init__(self, payload=None, protected="[]"):
+    """记录真实仓储调用顺序；按 SQL 区分 document_files 与保护映射表读取，不模拟数据库隔离。"""
+    def __init__(self, payload=None, protected="[]", *, protected_exists: bool = False):
         super().__init__(payload)
         self.protected = protected
+        self.protected_exists = protected_exists
         self.events = []
         self.owner = get_ident()
 
@@ -32,7 +33,14 @@ class ReadConnection(FakeMysqlConnection):
         self.events.append("execute")
         super().execute(sql, params)
 
+    def fetchone(self):
+        if self.sql and "document_job_publication_protected_files" in self.sql[-1][0].lower():
+            return {"protected": 1} if self.protected_exists else None
+        return super().fetchone()
+
     def fetchall(self):
+        if self.sql and "document_job_publication_protected_files" in self.sql[-1][0].lower():
+            return [{"file_id": "result"}] if self.protected_exists else []
         return [{"protected_file_ids": self.protected}]
 
     def commit(self):
@@ -48,27 +56,39 @@ class ReadConnection(FakeMysqlConnection):
         super().close()
 
 
-def backend(factory):
-    return MysqlPersistenceBackend(MysqlPersistenceConfig("unused", 3306, "unused", "", "unused"),
-                                   initialize=False, connect_factory=factory)
+def backend(factory, *, indexed_reads_v2_enabled: bool = False):
+    return MysqlPersistenceBackend(
+        MysqlPersistenceConfig(
+            "unused",
+            3306,
+            "unused",
+            "",
+            "unused",
+            indexed_reads_v2_enabled=indexed_reads_v2_enabled,
+        ),
+        initialize=False,
+        connect_factory=factory,
+    )
 
 
 class DocumentFileReadSessionTests(TestCase):
     def test_lazy_connection_and_68_gets_24_protection_reads_keep_each_commit(self):
-        connection = ReadConnection(fixtures.make_file().model_dump_json())
-        factory = Mock(return_value=connection)
-        files = MysqlDocumentFileRepository(backend(factory))
-        with files.read_session():
-            factory.assert_not_called()
-        with files.read_session() as reader:
-            self.assertIsNot(reader, files)
-            for _ in range(68):
-                self.assertEqual(reader.get_document_file("result").id, "result")
-            for _ in range(24):
-                self.assertFalse(reader.is_document_file_protected("result"))
-            self.assertEqual((connection.commits, connection.rollbacks, connection.closes), (92, 0, 0))
-        factory.assert_called_once_with()
-        self.assertEqual(connection.events, ["execute", "commit"] * 92 + ["close"])
+        for v2_enabled in (False, True):
+            with self.subTest(indexed_reads_v2_enabled=v2_enabled):
+                connection = ReadConnection(fixtures.make_file().model_dump_json(), protected_exists=False)
+                factory = Mock(return_value=connection)
+                files = MysqlDocumentFileRepository(backend(factory, indexed_reads_v2_enabled=v2_enabled))
+                with files.read_session():
+                    factory.assert_not_called()
+                with files.read_session() as reader:
+                    self.assertIsNot(reader, files)
+                    for _ in range(68):
+                        self.assertEqual(reader.get_document_file("result").id, "result")
+                    for _ in range(24):
+                        self.assertFalse(reader.is_document_file_protected("result"))
+                    self.assertEqual((connection.commits, connection.rollbacks, connection.closes), (92, 0, 0))
+                factory.assert_called_once_with()
+                self.assertEqual(connection.events, ["execute", "commit"] * 92 + ["close"])
 
     def test_file_payload_and_id_errors_remain_after_commit(self):
         for payload in ("{broken", "{}", fixtures.make_file(file_id="different").model_dump_json()):
@@ -81,11 +101,27 @@ class DocumentFileReadSessionTests(TestCase):
                 factory.assert_called_once()
 
     def test_protection_json_error_rolls_back_before_close(self):
+        # Dual-Write 过渡阶段（indexed_reads_v2_enabled=False）损坏 JSON 必须回滚并抛错。
         connection = ReadConnection(protected="{broken")
         with self.assertRaises(json.JSONDecodeError), MysqlDocumentFileRepository(
-                backend(lambda: connection)).read_session() as reader:
+                backend(lambda: connection, indexed_reads_v2_enabled=False)).read_session() as reader:
             reader.is_document_file_protected("result")
         self.assertEqual(connection.events, ["execute", "rollback", "close"])
+
+        # S2 纯索引模式（indexed_reads_v2_enabled=True）查询映射表并在 SQL 异常时同样回滚后关闭。
+        v2_ok = ReadConnection(protected_exists=True)
+        with MysqlDocumentFileRepository(
+                backend(lambda: v2_ok, indexed_reads_v2_enabled=True)).read_session() as reader:
+            self.assertTrue(reader.is_document_file_protected("result"))
+        self.assertEqual(v2_ok.events, ["execute", "commit", "close"])
+        self.assertIn("document_job_publication_protected_files", v2_ok.sql[0][0].lower())
+
+        v2_err = ReadConnection()
+        v2_err.execute = Mock(side_effect=RuntimeError("映射表查询故障"))
+        with self.assertRaisesRegex(RuntimeError, "映射表查询故障"), MysqlDocumentFileRepository(
+                backend(lambda: v2_err, indexed_reads_v2_enabled=True)).read_session() as reader:
+            reader.is_document_file_protected("result")
+        self.assertEqual((v2_err.commits, v2_err.rollbacks, v2_err.closes), (0, 1, 1))
 
     def test_sql_and_commit_failures_preserve_error_and_do_not_reconnect(self):
         for stage in ("execute", "commit"):
@@ -192,23 +228,25 @@ class IncidentReadSessionTests(TestCase):
         self.assertEqual(connection.events, ["execute", "commit", "close"])
 
     def test_same_singleton_concurrent_requests_use_separate_sessions(self):
-        file = fixtures.make_file().model_copy(update={"expires_at": fixtures.NOW - timedelta(seconds=1)})
-        barrier = Barrier(2)
-        connections = []
-        def connect():
-            connection = ReadConnection(file.model_dump_json())
-            connections.append(connection)
-            barrier.wait(timeout=5)
-            return connection
-        files = MysqlDocumentFileRepository(backend(connect))
-        job = fixtures.make_job(status="succeeded", stage="completed", result_file_id=file.id)
-        service = build_document_job_use_cases(Settings.model_construct(),
-            SimpleNamespace(list_document_jobs=lambda: [job]), SimpleNamespace(), files)
-        incidents = build_incident_service(service, files)
-        with patch_use_case_clock(return_value=fixtures.NOW), ThreadPoolExecutor(2) as pool:
-            futures = [pool.submit(incidents.list_incidents, **query_values()) for _ in range(2)]
-            self.assertEqual([future.result(timeout=10).total for future in futures], [0, 0])
-        self.assertEqual(len({c.owner for c in connections}), 2)
-        self.assertEqual([(c.commits, c.rollbacks, c.closes) for c in connections], [(2, 0, 1), (2, 0, 1)])
-        self.assertIs(service.access.file_repository, files)
-        self.assertIsNone(files._read_connect)
+        for v2_enabled in (False, True):
+            with self.subTest(indexed_reads_v2_enabled=v2_enabled):
+                file = fixtures.make_file().model_copy(update={"expires_at": fixtures.NOW - timedelta(seconds=1)})
+                barrier = Barrier(2)
+                connections = []
+                def connect():
+                    connection = ReadConnection(file.model_dump_json(), protected_exists=False)
+                    connections.append(connection)
+                    barrier.wait(timeout=5)
+                    return connection
+                files = MysqlDocumentFileRepository(backend(connect, indexed_reads_v2_enabled=v2_enabled))
+                job = fixtures.make_job(status="succeeded", stage="completed", result_file_id=file.id)
+                service = build_document_job_use_cases(Settings.model_construct(),
+                    SimpleNamespace(list_document_jobs=lambda: [job]), SimpleNamespace(), files)
+                incidents = build_incident_service(service, files)
+                with patch_use_case_clock(return_value=fixtures.NOW), ThreadPoolExecutor(2) as pool:
+                    futures = [pool.submit(incidents.list_incidents, **query_values()) for _ in range(2)]
+                    self.assertEqual([future.result(timeout=10).total for future in futures], [0, 0])
+                self.assertEqual(len({c.owner for c in connections}), 2)
+                self.assertEqual([(c.commits, c.rollbacks, c.closes) for c in connections], [(2, 0, 1), (2, 0, 1)])
+                self.assertIs(service.access.file_repository, files)
+                self.assertIsNone(files._read_connect)

@@ -260,20 +260,43 @@ class MysqlDocumentJobRepository:
                 rows = cursor.fetchall()
         return {str(row["status"]): int(row["count"]) for row in rows if row.get("status")}
 
-    def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
-        """仅查询未归档活跃（pending/queued/running）与待结算 canceled（含已归档）任务，剔除历史已结算 canceled。"""
+    def _indexed_reads_v2_enabled(self) -> bool:
+        return bool(self.backend.config.indexed_reads_v2_enabled)
 
-        with self.backend.connect() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT payload FROM document_jobs "
-                    "WHERE (archived = 0 AND status IN ('pending', 'queued', 'running')) "
-                    "OR (archived IN (0, 1) AND status = 'canceled' AND payload LIKE '%pending_settlement%') "
-                    "ORDER BY created_at, job_id"
-                )
-                rows = cursor.fetchall()
-        jobs = [hydrate_job_from_payload(row["payload"]) for row in rows]
-        return [
+    def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
+        """仅查询未归档活跃（pending/queued/running）与待结算 canceled（含已归档）任务；切流后走一致读快照双查。"""
+
+        if self._indexed_reads_v2_enabled():
+            with self.backend.connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+                    cursor.execute(
+                        "SELECT job_id, created_at, payload FROM document_jobs "
+                        "WHERE archived = 0 AND status IN ('pending', 'queued', 'running')"
+                    )
+                    active_rows = list(cursor.fetchall() or ())
+                    cursor.execute(
+                        "SELECT job_id, created_at, payload FROM document_jobs "
+                        "WHERE status = 'canceled' AND cancellation_settlement_state = 'pending_settlement'"
+                    )
+                    unsettled_rows = list(cursor.fetchall() or ())
+            rows_by_id: dict[str, Any] = {}
+            for row in (*active_rows, *unsettled_rows):
+                rows_by_id[str(row["job_id"])] = row["payload"]
+            jobs = [hydrate_job_from_payload(raw) for raw in rows_by_id.values()]
+        else:
+            with self.backend.connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT payload FROM document_jobs "
+                        "WHERE (archived = 0 AND status IN ('pending', 'queued', 'running')) "
+                        "OR (archived IN (0, 1) AND status = 'canceled' AND payload LIKE '%pending_settlement%') "
+                        "ORDER BY created_at, job_id"
+                    )
+                    rows = cursor.fetchall()
+            jobs = [hydrate_job_from_payload(row["payload"]) for row in rows]
+        filtered = [
             job
             for job in jobs
             if (job.archived_at is None and job.status in {"pending", "queued", "running"})
@@ -283,6 +306,7 @@ class MysqlDocumentJobRepository:
                 and job.cancellation_settlement.state == "pending_settlement"
             )
         ]
+        return sorted(filtered, key=lambda job: (to_utc(job.created_at), job.id))
 
     def find_shared_document_file_ids(
         self,
@@ -290,7 +314,7 @@ class MysqlDocumentJobRepository:
         *,
         exclude_job_id: str,
     ) -> set[str]:
-        """两步法窄查仍被其他未删除任务引用的文件集合：先主键查 file.job_id，再按 ESCAPE '!' 预筛 source_file_id。"""
+        """两步法窄查仍被其他未删除任务引用的文件集合；切流后 Step B 命中 idx_document_jobs_source_file_id。"""
 
         if not files:
             return set()
@@ -310,21 +334,38 @@ class MysqlDocumentJobRepository:
                     if row is not None and hydrate_job_from_payload(row["payload"]).effective_deletion_state != "deleted":
                         shared.update(file_ids)
                 candidate_ids = tuple(dict.fromkeys(file.id for file in files if file.id not in shared))
-                for offset in range(0, len(candidate_ids), 50):
-                    chunk = candidate_ids[offset : offset + 50]
-                    chunk_set = set(chunk)
-                    patterns = tuple(dict.fromkeys(p for fid in chunk for p in json_string_like_patterns(fid)))
-                    like_clause = " OR ".join("payload LIKE %s ESCAPE '!'" for _ in patterns)
-                    cursor.execute(
-                        f"SELECT payload FROM document_jobs WHERE job_id != %s AND ({like_clause})",
-                        (exclude_job_id, *patterns),
-                    )
-                    for row in cursor.fetchall():
-                        other_job = hydrate_job_from_payload(row["payload"])
-                        if other_job.id == exclude_job_id or other_job.effective_deletion_state == "deleted":
-                            continue
-                        if other_job.source_file_id in chunk_set:
-                            shared.add(other_job.source_file_id)
+                if self._indexed_reads_v2_enabled():
+                    for offset in range(0, len(candidate_ids), 100):
+                        chunk = candidate_ids[offset : offset + 100]
+                        chunk_set = set(chunk)
+                        placeholders = ", ".join(["%s"] * len(chunk))
+                        cursor.execute(
+                            f"SELECT payload FROM document_jobs "
+                            f"WHERE source_file_id IN ({placeholders}) AND job_id != %s",
+                            (*chunk, exclude_job_id),
+                        )
+                        for row in cursor.fetchall():
+                            other_job = hydrate_job_from_payload(row["payload"])
+                            if other_job.id == exclude_job_id or other_job.effective_deletion_state == "deleted":
+                                continue
+                            if other_job.source_file_id in chunk_set:
+                                shared.add(other_job.source_file_id)
+                else:
+                    for offset in range(0, len(candidate_ids), 50):
+                        chunk = candidate_ids[offset : offset + 50]
+                        chunk_set = set(chunk)
+                        patterns = tuple(dict.fromkeys(p for fid in chunk for p in json_string_like_patterns(fid)))
+                        like_clause = " OR ".join("payload LIKE %s ESCAPE '!'" for _ in patterns)
+                        cursor.execute(
+                            f"SELECT payload FROM document_jobs WHERE job_id != %s AND ({like_clause})",
+                            (exclude_job_id, *patterns),
+                        )
+                        for row in cursor.fetchall():
+                            other_job = hydrate_job_from_payload(row["payload"])
+                            if other_job.id == exclude_job_id or other_job.effective_deletion_state == "deleted":
+                                continue
+                            if other_job.source_file_id in chunk_set:
+                                shared.add(other_job.source_file_id)
         return shared
 
     def list_document_jobs(self) -> list[DocumentJobRecord]:
@@ -682,6 +723,15 @@ class MysqlDocumentJobRepository:
         return [PublicationRecord.model_validate_json(row["payload"]) for row in rows]
 
     def is_document_file_protected(self, file_id: str) -> bool:
+        if self._indexed_reads_v2_enabled():
+            with self.backend.connect() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT 1 AS protected FROM document_job_publication_protected_files "
+                        "WHERE file_id = %s LIMIT 1",
+                        (file_id,),
+                    )
+                    return cursor.fetchone() is not None
         patterns = json_string_like_patterns(file_id)
         like_clause = " OR ".join("protected_file_ids LIKE %s ESCAPE '!'" for _ in patterns)
         with self.backend.connect() as connection:
