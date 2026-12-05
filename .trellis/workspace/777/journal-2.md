@@ -613,3 +613,44 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 确认后启动 Schema S2（12-05-schema-indexed-scaleout-ddl-s2）高频热路径纯索引化 DDL 升级与真实 MySQL 8.4 EXPLAIN 门禁
+
+
+## Session 80: Schema S2 索引化扩容实施、独立审查修复与归档（V4 真实 MySQL 8.4 硬门禁待执行）
+
+**Date**: 2026-12-06
+**Task**: Schema S2 索引化扩容实施、独立审查修复与归档（V4 真实 MySQL 8.4 硬门禁待执行）
+**Branch**: `main`
+
+### Summary
+
+完成 Schema S2（12-05-schema-indexed-scaleout-ddl-s2）Phase 1–5 实施、V1/V2/V3/V5 本地全量回归、独立只读风险审查 5 项缺陷闭环修复、Spec 更新与本地归档；明确标注 V4 真实 MySQL 8.4 硬门禁为上线前待执行门禁（未推送）。
+
+### Main Changes
+
+- Phase 1-2（82f231b）：升级 MYSQL_SCHEMA_VERSION=2026.12.05-v2 与回填校验里程碑 2026.12.05-v2:backfill_verified（保留旧 v1 行），新增默认 False 灰度读开关 JOBS_MYSQL_INDEXED_READS_V2_ENABLED 与 API/Worker 双入口启动门禁，MySQL/SQLite 对称新增 utf8mb4_bin 发布保护映射表、6 索引列与 4 索引并全链路双写。
+- Phase 3（82f231b）：实现 document_jobs/document_files 两段定向索引游标回填与 document_job_publications 映射表回填、O(batch_size) 一致快照零漂移校验 verify_mysql_backfill_zero_drift()、--ddl-timeout 与防自锁/防偏移解锁 CLI 状态机。
+- Phase 4-5（d5e7176）：MySQL（受开关控制）与 SQLite 切换至纯索引读与一致快照保留期覆盖计数（零跨 _bin/_ci JOIN、Python 保序与时区显示保真），新增三后端等价测试与真实 MySQL 8.4 EXPLAIN/并发/四阶段演练门禁测试，更新 database-guidelines.md，并闭环修复独立风险审查 2 High / 1 Medium / 2 Low 缺陷。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `82f231b` | (see git log) |
+| `d5e7176` | (see git log) |
+
+### Testing
+
+- [OK] [OK] V1 核心单测（test_schema_s2_indexed_queries / test_mysql_pool_and_schema_gate / test_document_file_read_session）：29/29 PASS
+- [OK] [OK] V2 仓储/迁移/批处理回归（7 个测试文件）：111/111 PASS
+- [OK] [OK] V3 保留/结果/恢复回归（3 个测试文件）：36/36 PASS
+- [OK] [OK] V5 语法编译（27 个触及 Python 文件）+ V4 跳过守卫（skipped=4）+ git diff --check 零问题
+- [OK] [PENDING-HARD-GATE] V4 真实 MySQL 8.4 硬门禁（tests/test_schema_s2_mysql_explain_and_concurrency.py 与 tests/test_document_file_read_session_mysql.py）：因当前环境 DOCKER_NOT_RUNNING 且未配置 MD2WORD_TEST_MYSQL_* 尚未连库执行，列为上线前硬门禁（不以 fake/skip 替代）。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 上线前硬门禁（V4）：在真实 MySQL 8.4 环境显式配置 MD2WORD_TEST_MYSQL=1 及 loopback 临时连接参数运行 tests/test_schema_s2_mysql_explain_and_concurrency.py 与 tests/test_document_file_read_session_mysql.py，确认 6 条 EXPLAIN 计划、并发无死锁与 v1->v2 四阶段演练全绿。
+- 按四阶段在线发布 Runbook 推进生产：Phase 1 --schema-only -> Phase 2 Dual-Write（开关关）-> Phase 3 无偏移 --backfill-only + --check-only --verify-backfill -> Phase 4 灰度开启 JOBS_MYSQL_INDEXED_READS_V2_ENABLED=true。
