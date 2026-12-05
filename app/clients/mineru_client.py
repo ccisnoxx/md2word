@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
+import time
 from typing import Any
 
 import requests
@@ -30,6 +31,8 @@ class MinerUDownloadCanceledError(MinerUError):
 
 
 DEFAULT_MAX_RESULT_BYTES = 256 * 1024 * 1024
+DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 600.0
+_MAX_ERROR_BODY_SNIPPET_CHARS = 512
 
 
 def _parse_content_length(raw_value: str | None) -> int | None:
@@ -105,11 +108,14 @@ class MinerUClient:
         model_version: str = "vlm",
         user_token: str = "",
         max_result_bytes: int = DEFAULT_MAX_RESULT_BYTES,
+        download_total_timeout_seconds: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_SECONDS,
     ) -> None:
         if not api_token:
             raise ValueError("api_token 不能为空")
         if type(max_result_bytes) is not int or max_result_bytes <= 0:
             raise ValueError("max_result_bytes 必须为正整数")
+        if download_total_timeout_seconds <= 0:
+            raise ValueError("download_total_timeout_seconds 必须大于 0")
         self.api_token = api_token
         self.result_host_allowlist = tuple(result_host_allowlist)
         # 未显式传上传白名单时退回结果白名单，兼容旧单测构造；正式工厂始终独立注入。
@@ -120,6 +126,7 @@ class MinerUClient:
         self.host_ip_resolver = host_ip_resolver
         self.model_version = model_version
         self.max_result_bytes = max_result_bytes
+        self.download_total_timeout_seconds = float(download_total_timeout_seconds)
         self.logger = logging.getLogger("system")
         self.session = requests.Session()
         self.session.headers.update(
@@ -249,7 +256,10 @@ class MinerUClient:
                     return responses.enter_context(response)
 
                 session.hooks["response"].append(retain_response)
-                response = session.get(result_url, stream=True, timeout=300)
+                deadline = time.monotonic() + self.download_total_timeout_seconds
+                connect_timeout = min(10.0, self.download_total_timeout_seconds)
+                read_timeout = min(30.0, self.download_total_timeout_seconds)
+                response = session.get(result_url, stream=True, timeout=(connect_timeout, read_timeout))
                 if response.status_code != 200:
                     raise MinerUError(f"下载结果 zip 失败: HTTP {response.status_code}")
                 declared_length = _parse_content_length(response.headers.get("Content-Length"))
@@ -259,11 +269,15 @@ class MinerUClient:
                 downloaded_bytes = 0
                 exceeded = False
                 canceled = False
+                timed_out = False
                 chunk_size = min(1024 * 1024, self.max_result_bytes + 1)
                 with output_path.open("wb") as handle:
                     for chunk in response.iter_content(chunk_size=chunk_size):
                         if should_cancel is not None and should_cancel():
                             canceled = True
+                            break
+                        if time.monotonic() > deadline:
+                            timed_out = True
                             break
                         if not chunk:
                             continue
@@ -275,6 +289,9 @@ class MinerUClient:
                 if canceled:
                     output_path.unlink(missing_ok=True)
                     raise MinerUDownloadCanceledError("文档任务已取消，已中止 MinerU 结果包流式下载并清理临时文件。")
+                if timed_out:
+                    output_path.unlink(missing_ok=True)
+                    raise MinerUError("下载 MinerU 结果失败：总下载时长超过上限")
                 if exceeded:
                     output_path.unlink(missing_ok=True)
                     raise MinerUError(f"下载 MinerU 结果失败：结果包大小超过上限 {self.max_result_bytes} bytes")
@@ -313,7 +330,13 @@ class MinerUClient:
     @staticmethod
     def _check_response(response: requests.Response, action: str) -> dict[str, Any]:
         if response.status_code != 200:
-            raise MinerUError(f"{action}失败: HTTP {response.status_code}, body={response.text}")
+            raw_text = response.text or ""
+            snippet = (
+                raw_text[:_MAX_ERROR_BODY_SNIPPET_CHARS] + "..."
+                if len(raw_text) > _MAX_ERROR_BODY_SNIPPET_CHARS
+                else raw_text
+            )
+            raise MinerUError(f"{action}失败: HTTP {response.status_code}, body={snippet}")
         try:
             result = response.json()
         except ValueError as exc:

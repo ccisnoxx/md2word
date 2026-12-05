@@ -261,7 +261,7 @@ class MinerUDownloadBoundaryTests(unittest.TestCase):
                 self.assertNotIn(name, request.headers)
             self.assertEqual(options["verify"], "/synthetic/ca.pem")
             self.assertEqual(options["proxies"]["https"], "http://proxy.test:8080")
-            self.assertEqual(options["timeout"], 300)
+            self.assertEqual(options["timeout"], (10.0, 30.0))
             self.assertTrue(options["stream"])
         self.assertTrue(transport.closed_sessions[0].trust_env)
         self.assertNotIn(SECRET, "\n".join(logs.output))

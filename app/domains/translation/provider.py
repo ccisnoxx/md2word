@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import json
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import sys
 from typing import Any, Protocol
+import zlib
 
+from app.clients.mineru_result_url import (
+    HostIpResolver,
+    resolve_host_ips,
+    validate_outbound_https_url,
+)
 from app.core.config import Settings
 from app.domains.translation.provider_config import EffectiveAiProviderConfig
 from app.domains.translation.models import (
@@ -64,6 +71,120 @@ class DisabledTranslationProvider:
         raise RuntimeError("TRANSLATION_PROVIDER_BACKEND=disabled，翻译 provider 未启用。")
 
 
+def _resolve_openai_http_module(default_client_cls: type[Any]) -> Any:
+    """从 openai.DefaultHttpxClient 基类动态解析实际 HTTP 运行时（兼容 httpx 与 Linux 锁文件 httpx2）。"""
+
+    for base in default_client_cls.__mro__[1:]:
+        root_pkg = (base.__module__ or "").split(".", 1)[0]
+        if root_pkg and root_pkg in sys.modules:
+            module = sys.modules[root_pkg]
+            if hasattr(module, "HTTPTransport") and hasattr(module, "SyncByteStream"):
+                return module
+    raise RuntimeError("无法解析 openai SDK 底层 HTTP 客户端模块。")
+
+
+def _build_safe_http_transport(
+    http_module: Any,
+    *,
+    allowed_private_hosts: tuple[str, ...],
+    max_response_bytes: int,
+    ip_resolver: HostIpResolver,
+) -> Any:
+    """构造绑定到 openai 底层 HTTP 模块的出站安全 Transport（连接前校验目标 IP、禁压缩炸弹并约束响应体字节上限）。"""
+
+    base_stream_cls = http_module.SyncByteStream
+    base_transport_cls = http_module.HTTPTransport
+
+    class _BoundedByteStream(base_stream_cls):
+        def __init__(self, inner: Any, *, max_bytes: int) -> None:
+            self._inner = inner
+            self._max_bytes = max_bytes
+
+        def __iter__(self) -> Iterator[bytes]:
+            total = 0
+            for chunk in self._inner:
+                total += len(chunk)
+                if total > self._max_bytes:
+                    raise ValueError(f"翻译 Provider 响应体大小超过上限 {self._max_bytes} bytes")
+                yield chunk
+
+        def close(self) -> None:
+            self._inner.close()
+
+    class _BoundedZlibDecodedStream(base_stream_cls):
+        """对无视 Accept-Encoding: identity 仍返回 gzip/deflate 的上游流式有界解压，拦截压缩响应炸弹。"""
+
+        def __init__(self, inner: Any, *, max_bytes: int, wbits: int) -> None:
+            self._inner = inner
+            self._max_bytes = max_bytes
+            self._wbits = wbits
+
+        def __iter__(self) -> Iterator[bytes]:
+            decompressor = zlib.decompressobj(self._wbits)
+            wire_total = 0
+            decoded_total = 0
+            for chunk in self._inner:
+                wire_total += len(chunk)
+                if wire_total > self._max_bytes:
+                    raise ValueError(f"翻译 Provider 响应体大小超过上限 {self._max_bytes} bytes")
+                remaining = self._max_bytes - decoded_total
+                decoded = decompressor.decompress(chunk, remaining + 1)
+                decoded_total += len(decoded)
+                if decoded_total > self._max_bytes or decompressor.unconsumed_tail:
+                    raise ValueError(f"翻译 Provider 解压后响应体大小超过上限 {self._max_bytes} bytes")
+                if decoded:
+                    yield decoded
+            # zlib.flush() 的 length 参数表示初始分配缓冲区大小而非输出上限，传默认小缓冲区避免小响应按 max_bytes 产生大内存尖峰。
+            flushed = decompressor.flush()
+            decoded_total += len(flushed)
+            if decoded_total > self._max_bytes:
+                raise ValueError(f"翻译 Provider 解压后响应体大小超过上限 {self._max_bytes} bytes")
+            if flushed:
+                yield flushed
+
+        def close(self) -> None:
+            self._inner.close()
+
+    class _SafeOutboundTransport(base_transport_cls):
+        def handle_request(self, request: Any) -> Any:
+            validate_outbound_https_url(
+                str(request.url),
+                label="AI Provider 请求地址",
+                allowed_private_hosts=allowed_private_hosts,
+                ip_resolver=ip_resolver,
+                allow_http_for_allowed_private_hosts=True,
+            )
+            # 显式声明 identity 避免上游返回压缩响应炸弹绕过线缆字节上限。
+            request.headers["Accept-Encoding"] = "identity"
+            response = super().handle_request(request)
+            raw_length = response.headers.get("content-length")
+            if raw_length is not None and raw_length.strip().isdigit():
+                if int(raw_length.strip()) > max_response_bytes:
+                    response.close()
+                    raise ValueError(f"翻译 Provider 响应体大小超过上限 {max_response_bytes} bytes")
+            encoding = (response.headers.get("content-encoding") or "").strip().lower()
+            if encoding and encoding != "identity":
+                if encoding in {"gzip", "x-gzip"}:
+                    wbits = 16 + zlib.MAX_WBITS
+                elif encoding == "deflate":
+                    wbits = zlib.MAX_WBITS
+                else:
+                    response.close()
+                    raise ValueError(f"翻译 Provider 返回未请求且不受支持的压缩编码: {encoding}")
+                if isinstance(response.stream, base_stream_cls):
+                    del response.headers["content-encoding"]
+                    if "content-length" in response.headers:
+                        del response.headers["content-length"]
+                    response.stream = _BoundedZlibDecodedStream(
+                        response.stream, max_bytes=max_response_bytes, wbits=wbits,
+                    )
+            elif isinstance(response.stream, base_stream_cls):
+                response.stream = _BoundedByteStream(response.stream, max_bytes=max_response_bytes)
+            return response
+
+    return _SafeOutboundTransport()
+
+
 class OpenAICompatibleTranslationProvider:
     """OpenAI-compatible chat completion provider，后续可替换为私有化实现。"""
 
@@ -71,9 +192,12 @@ class OpenAICompatibleTranslationProvider:
         self,
         settings: Settings,
         config_resolver: Callable[[], EffectiveAiProviderConfig] | None = None,
+        *,
+        host_ip_resolver: HostIpResolver | None = None,
     ) -> None:
         self.settings = settings
         self.config_resolver = config_resolver
+        self.host_ip_resolver: HostIpResolver = host_ip_resolver or resolve_host_ips
 
     def translate(self, request: TranslationProviderRequest) -> TranslationProviderResult:
         """调用兼容 OpenAI SDK 的 chat completion 接口并解析 JSON 响应。"""
@@ -84,15 +208,10 @@ class OpenAICompatibleTranslationProvider:
         if not config.api_key:
             raise RuntimeError("OPENAI_API_KEY 未配置，无法调用翻译 provider。")
         try:
-            from openai import OpenAI
+            from openai import DefaultHttpxClient, OpenAI
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径由运行环境触发。
             raise RuntimeError("未安装 openai Python SDK，无法调用翻译 provider。") from exc
 
-        client = OpenAI(
-            api_key=config.api_key,
-            base_url=config.base_url or None,
-            timeout=config.timeout_seconds,
-        )
         messages = [
             {"role": "system", "content": self._system_prompt(request)},
             {"role": "user", "content": self._user_prompt(request)},
@@ -109,14 +228,49 @@ class OpenAICompatibleTranslationProvider:
                 "thinking": {"type": "disabled"},
             },
         }
+        allowed_private_hosts = self.settings.parsed_translation_provider_allowed_private_hosts
+        if config.base_url:
+            try:
+                validate_outbound_https_url(
+                    config.base_url,
+                    label="AI Provider base_url",
+                    allowed_private_hosts=allowed_private_hosts,
+                    ip_resolver=self.host_ip_resolver,
+                    allow_http_for_allowed_private_hosts=True,
+                )
+            except Exception:
+                raise TranslationProviderCallError(
+                    "翻译 Provider 地址不符合出站安全策略。",
+                    publication_provenance=publication_provenance,
+                ) from None
+
+        http_module = _resolve_openai_http_module(DefaultHttpxClient)
+        transport = _build_safe_http_transport(
+            http_module,
+            allowed_private_hosts=allowed_private_hosts,
+            max_response_bytes=self.settings.translation_provider_max_response_bytes,
+            ip_resolver=self.host_ip_resolver,
+        )
         try:
-            response = client.chat.completions.create(
-                model=config.model,
-                messages=messages,
-                stream=False,
-                max_tokens=config.max_output_tokens,
-                extra_body={"thinking": {"type": "disabled"}},
-            )
+            with DefaultHttpxClient(
+                transport=transport,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=config.timeout_seconds,
+            ) as http_client:
+                client = OpenAI(
+                    api_key=config.api_key,
+                    base_url=config.base_url or None,
+                    timeout=config.timeout_seconds,
+                    http_client=http_client,
+                )
+                response = client.chat.completions.create(
+                    model=config.model,
+                    messages=messages,
+                    stream=False,
+                    max_tokens=config.max_output_tokens,
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
             content = self._extract_content(response)
             finish_reason = self._extract_finish_reason(response)
             usage = self._extract_usage(response)
