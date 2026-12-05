@@ -542,3 +542,38 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 启动 Batch 3B（12-05-hotpath-scan-lock-oom-optimization-batch3b）热路径全表扫、只读锁降级、写放大与 OOM 流式收敛实施。
+
+
+## Session 78: Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛
+
+**Date**: 2026-12-05
+**Task**: Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛
+**Branch**: `main`
+
+### Summary
+
+完成 Batch 3B（12-05-hotpath-scan-lock-oom-optimization-batch3b）全量实施、独立只读风险审查 2 Medium + 2 Low 整改及 V1/V2/V3 验收（零 DDL）。
+
+### Main Changes
+
+- R-P0-4：配额热路径短路与三端 sum_active_document_file_bytes 聚合；S3 发布预检与 publish_document_job 锁内双索引 prior/含 NULL 窄查（保留本地 .resolve() 防线）；ESCAPE '!' 发布保护与批量 list_protected_file_ids；两步法 find_shared_document_file_ids；list_active_or_unsettled_document_jobs 补齐 archived IN (0, 1) 联合索引前导列。
+- R-P0-5 & R-P1-3：MySQL get_translation_batch_snapshot 切换为 REPEATABLE READ + READ ONLY 一致快照去 FOR UPDATE、_locate_batch_job_id 列直查；上传内容切至按 file_id 引用计数锁池；MySQL/SQLite _write_job 单次读整字典合并保留私有账本与未知键。
+- R-P1-1：_register_image_assets_archive 落盘临时 ZIP 流式登记（受管前缀纳入清理白名单）；preview.py 提前释放 output 并在登记与完成两处改走流式摘要校验；FileUploadService._s3_client 实例级 fork-safe 缓存与 read_file_content finally 关闭 Body。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `b809fd89` | (see git log) |
+
+### Testing
+
+- [OK] V1 76/76 PASS（1 skipped 实库）；V2 洁净域级 57/57 PASS；V2b+V2c Writers 与 FastAPI 配额/上传/保留 23/23 PASS；V3 OpenAPI 10/10 PASS、仓库卫生 24 文件 0 命中 PASS；SQLite EXPLAIN QUERY PLAN 验证走 idx_document_jobs_archived_status。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Batch 3A 与 Batch 3B 均已完成本地归档；历史基线测试失败（mysql/schema.py:554 等）留待后续 Schema 专项统一处理。

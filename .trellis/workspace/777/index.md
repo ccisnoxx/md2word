@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 77
+- **Total Sessions**: 78
 - **Last Active**: 2026-12-05
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~544 | Active |
+| `journal-2.md` | ~579 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 78 | 2026-12-05 | Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛 | `b809fd89` | `main` |
 | 77 | 2026-12-05 | Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁 | `f77a6e2d` | `main` |
 | 76 | 2026-12-05 | Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用 | `17d89a95` | `main` |
 | 75 | 2026-12-05 | 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离 | `d4b75e9` | `main` |
