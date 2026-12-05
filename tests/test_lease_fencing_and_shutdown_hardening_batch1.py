@@ -403,6 +403,106 @@ class StageLeaseExecutionFencingTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_ir_conversion_cas_miss_db_read_error_does_not_fail_job(self) -> None:
+        """IR 转换写回 CAS 返回 None 且紧随的 get_document_job 遭遇 DB 断连时，不应误入 fail_stage_attempt。"""
+        for mode in ("en2zh_pdf_to_word", "direct_pdf_to_word"):
+            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
+                runtime = _make_runtime(
+                    tmp,
+                    document_job_stage_lease_seconds=90,
+                    document_job_stage_lease_renew_interval_seconds=0,
+                )
+                try:
+                    job_id = f"docjob_ir_cas_{mode}"
+                    raw_file = runtime.file_upload_service.register_generated_content(
+                        tenant_id="tenant_default",
+                        company_id="company_default",
+                        job_id=job_id,
+                        created_by="user_1",
+                        file_type="mineru_raw_result",
+                        filename="mineru_raw_result.zip",
+                        mime_type="application/zip",
+                        content=b"PK\x05\x06" + b"\x00" * 18,
+                    )
+                    job = runtime.document_job_repository.create_document_job(
+                        _make_job(
+                            job_id=job_id,
+                            status="running",
+                            stage="ir_converting",
+                            mode=mode,
+                        ).model_copy(update={"mineru_raw_result_file_id": raw_file.id})
+                    )
+                    document_ir = DocumentIR(
+                        metadata=DocumentIRMetadata(
+                            job_id=job.id,
+                            source_file_id=job.source_file_id,
+                            document_language=job.document_language,
+                        ),
+                        pages=[DocumentIRPage(index=0, width=595.0, height=842.0)],
+                        blocks=[
+                            DocumentIRBlock(
+                                id="b1",
+                                type="paragraph",
+                                order=0,
+                                page_index=0,
+                                text="cas miss probe",
+                            )
+                        ],
+                    )
+                    fake_result = SimpleNamespace(
+                        document=document_ir,
+                        validation_report=None,
+                        image_assets=[],
+                        table_reference_assets=[],
+                        table_placeholder_assets=[],
+                    )
+
+                    db_down = False
+                    db_error_hits = 0
+                    orig_get_job = runtime.document_job_repository.get_document_job
+
+                    def _flaky_get_job(target_job_id: str):
+                        nonlocal db_error_hits
+                        if db_down:
+                            db_error_hits += 1
+                            raise ConnectionError("db unavailable after cas miss")
+                        return orig_get_job(target_job_id)
+
+                    def _cas_miss_and_drop_db(*args, **kwargs):
+                        nonlocal db_down
+                        db_down = True
+                        return None
+
+                    exec_service = runtime.document_job_execution_service
+                    cas_patch = (
+                        patch.object(exec_service, "_register_source_ir_record", side_effect=_cas_miss_and_drop_db)
+                        if mode == "en2zh_pdf_to_word"
+                        else patch.object(
+                            runtime.document_job_repository,
+                            "update_document_job_if_current",
+                            side_effect=_cas_miss_and_drop_db,
+                        )
+                    )
+                    with (
+                        patch.object(exec_service.document_ir_service, "convert_zip", return_value=fake_result),
+                        patch.object(runtime.document_job_repository, "get_document_job", side_effect=_flaky_get_job),
+                        patch.object(exec_service.lifecycle, "fail_stage_attempt") as mock_fail,
+                        cas_patch,
+                    ):
+                        returned = exec_service.execute_job(job.id, trace_id=f"trace-cas-{mode}")
+
+                    self.assertEqual(db_error_hits, 1)
+                    mock_fail.assert_not_called()
+                    self.assertEqual(returned.id, job.id)
+                    self.assertEqual(returned.status, "running")
+                    db_down = False
+                    persisted = runtime.document_job_repository.get_document_job(job.id)
+                    assert persisted is not None
+                    self.assertEqual(persisted.status, "running")
+                    self.assertEqual(persisted.stage, "ir_converting")
+                finally:
+                    runtime.close()
+
     def test_settings_validation_and_sanitized_summary_include_batch1_fields(self) -> None:
         with self.assertRaises(ValidationError):
             Settings(
