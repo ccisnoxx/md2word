@@ -675,3 +675,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 82: 补齐 IR 转换租约让出时 get_document_job 异常兜底（零 DDL）
+
+**Date**: 2026-12-06
+**Task**: 补齐 IR 转换租约让出时 get_document_job 异常兜底（零 DDL）
+**Branch**: `main`
+
+### Summary
+
+根据 diff 审查意见补齐 app/domains/document_jobs/execution.py 中 IR 转换阶段 5 处 ensure_lease_active() 与相邻 1 处 should_abort() 让出分支的 get_document_job() 异常兜底（复用局部 _latest_job_after_abort），防止 DB 断连二次异常落入 fail_stage_attempt 误标任务失败；补充定向回归单测 test_ir_conversion_lease_abort_db_read_error_does_not_fail_job。独立定向回归 15+26 项与仓库卫生检查全部通过（零 DDL）。验证中顺带实证发现一处无关既有缺陷：app/services/renderer/resource_identity.py 使用 marshal.dumps(fn.__code__) 在 CPython 3.11 中会随 document_ir_hash 首次执行改变字节码对象哈希，留待单独评估修复。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1c05a747` | (see git log) |
+
+### Status
+
+[OK] **Completed**
