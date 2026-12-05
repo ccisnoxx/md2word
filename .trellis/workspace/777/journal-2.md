@@ -738,3 +738,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Status
 
 [OK] **Completed**
+
+
+## Session 85: 统一 execution.py 快速路径两处 CAS 未命中回读
+
+**Date**: 2026-12-06
+**Task**: 统一 execution.py 快速路径两处 CAS 未命中回读
+**Branch**: `main`
+
+### Summary
+
+将 app/domains/document_jobs/execution.py 中 _convert_and_save_document_ir 的 _latest_job_after_abort() 提升至方法顶部，统一覆盖租约前与租约后两处 document_ir_file_id 快速路径 CAS 返回 None 后的回读，避免 DB 断连二次异常误入外层 fail_stage_attempt（保留向 start_generation 正向移交的读取语义）；在 tests/test_lease_fencing_and_shutdown_hardening_batch1.py 补充两条快速路径回归测试，联合验证 43/43 通过且仓规校验 0 命中，不涉及 DDL，未 push。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `5ec6e6aa` | (see git log) |
+
+### Status
+
+[OK] **Completed**
