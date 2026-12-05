@@ -411,3 +411,246 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 
 - 待一个完整 JWT 周期后将生产 AUTH_JWT_REQUIRE_ISS_AUD 切换为 true
 - 后续发布以 657d66fc-batch4-20261205T045537Z 的 .env 与 hostdzire.override.yml 为基线；更新默认模板前先在 MySQL 登记新版本再解除 a1088a3 只读绑定
+
+
+## Session 74: 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏
+
+**Date**: 2026-12-05
+**Task**: 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏
+**Branch**: `main`
+
+### Summary
+
+完成静态审查第一批 R1-R3（零 DDL）：补齐三后端 Callback 原子租约与终态 CAS（含异常回写 failed 与取消对账保护）；以窄查询与原子化 file_retention_cleanup_locks 消除启动恢复全表扫与多实例重复投递（含 InnoDB 1062/1213 重试、30s 冷却与 API 停机线程协作 join）；将 production_strict_config_guard 默认改为 True 并纳入 MySQL 自动 DDL 禁令及逃生告警；同步 Spec、完成独立只读风险审查与 118 项定向测试及 34 文件仓库卫生检查。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `fb68218d` | (see git log) |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 75: 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离
+
+**Date**: 2026-12-05
+**Task**: 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离
+**Branch**: `main`
+
+### Summary
+
+落地 E1 零 DDL 同事务 SAVEPOINT 事件写入、全量关键跃迁接入、8 处反杀分支清理、零重依赖失败跟踪器与健康告警，并通过独立风险审查与定向回归验证。
+
+### Main Changes
+
+- 新增 app/domains/document_jobs/event_telemetry.py，三后端仓储接入 pending_events（MySQL/SQLite 同事务 SAVEPOINT 隔离、File 锁内顺序隔离）
+- 全量关键跃迁接入同事务事件并清理 8 处事件反杀 fail_stage_attempt 分支，外围 record_event 统一异常隔离返回 bool
+- HealthService 与 frontend displayText 补齐非阻断告警映射，同步更新 3 份后端 Spec 与契约测试
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d4b75e9` | (see git log) |
+
+### Testing
+
+- [OK] V1/V2/V3 定向单测全过（test_document_job_event_consistency 9/9、V1 28/28、V2a 50/50、V2b 61/61、test_openapi_export 10/10）与 33 项文件卫生检查 0 命中
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 按计划启动 Batch 2B（12-05-document-job-stage-lease-idempotency-batch2b）实施与验证
+
+
+## Session 76: Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用
+
+**Date**: 2026-12-05
+**Task**: Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用
+**Branch**: `main`
+
+### Summary
+
+完成 Batch 2B（Q3=P1 零 DDL + 决策 2B-1）：补齐主任务四阶段执行租约与单调 Fencing、Callback 防毒化释放原语、Celery 防饿死续投与超时主动收口、R3 候选产物 6 步核验复用及三份后端 Spec，并通过独立只读风险审查与 V1/V2/V3 分层验证。
+
+### Main Changes
+
+- 零 DDL 内嵌 stage_lease 与单调 stage_lease_sequence，新增 stage_lease.py 纯状态机与 StageLeaseGuard；MySQL/SQLite/File 原地仅更新 payload 两键完整保留 _generation_requests_v1 账本与 list_query_v2 投影。
+- 接入 mineru_upload / mineru_download / ir_converting / rendering 阶段租约与全链路失败 Fencing，新增 release_callback_message_lease 防止回调毒化为终态 ignored，并支持 Celery 防饿死续投、代次核对超时主动收口及 recovery 联动。
+- 按决策 2B-1 演进 CON-102 point=object：新增 verify_result_candidate_object 与 build_result_artifact_identity_key 6 步核验复用，失败/临期 fail-closed 回退重渲染；render_result legacy 扫描切为单任务窄查询。
+- 修复独立只读审查确认的 1 High（Callback 失锁回退 pending 防 ignored 毒化）、3 Medium（ir_converting 二次检查先释锁再 start_generation、R3 复用 prepare 临期回退、轮询查询异常防误杀活跃下载）及 5 Low 边界细节，并更新 3 份后端 Spec。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `17d89a95` | (see git log) |
+
+### Testing
+
+- [OK] tests.test_document_job_stage_lease: 26/26 OK
+- [OK] V1 (stage_lease/database_job_repository/list_query_v2_writers/result_persistence/callback_message_lease_concurrency): 88/89 通过；唯一失败为历史基线测试 MysqlV2WriterShapeTests.test_schema_adds_missing_keys_without_rewriting_job_or_file_data（由历史提交 e7aaa747 的 mysql/schema.py:554 引起，未触碰并按规则保留记录）
+- [OK] V2 (execution_stages/generated_artifact_identity/worker_template_bootstrap/startup_recovery_readiness/fault_injection_regression_matrix/translation_integrity_execution/delivery_state_api/startup_config_guard): 88/88 OK
+- [OK] V3: tests.test_openapi_export 10/10 OK；check_repository_hygiene.py 27/27 文件 0 命中
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 上线前在隔离环境补充真实 MySQL 8.4 InnoDB 行锁并发及真实 Redis + Celery 多 Worker SIGKILL 防饿死压测。
+- 按需另立任务决定是否同步维护历史测试 test_schema_adds_missing_keys_without_rewriting_job_or_file_data。
+
+
+## Session 77: Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁
+
+**Date**: 2026-12-05
+**Task**: Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁
+**Branch**: `main`
+
+### Summary
+
+完成 Batch 3A（12-05-document-job-async-resilience-sweeper-batch3a）全量实施、独立只读风险审查 12 项整改及 V1/V2/V3 验收（零 DDL）。
+
+### Main Changes
+
+- R-P0-1：翻译批次投递失败回退与 queued 超时 ABA CAS 回收（三端适配器补齐 expected_dispatched_task_id 与 require_updated_before）。
+- R-P0-2/R-P0-3：Preview busy 按 job.timeout_at 封顶延迟重试；Celery prefork 跨进程停机标志文件、SoftTimeLimitExceeded 闭环与全 6 处投递 task_id 唯一化。
+- 集群锁低频 Periodic Sweeper（-sweep-epoch 节流不改 updated_at、活跃租约防饿死）与 R-P1-2a 保留清理/孤儿对账分布式锁。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f77a6e2d` | (see git log) |
+
+### Testing
+
+- [OK] V1 核心单测 133/133 PASS；V2 域级回归 70/70 PASS；V3 OpenAPI 10/10 PASS、recovery 导入隔离 PASS、仓库卫生 42 文件 0 命中 PASS。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 启动 Batch 3B（12-05-hotpath-scan-lock-oom-optimization-batch3b）热路径全表扫、只读锁降级、写放大与 OOM 流式收敛实施。
+
+
+## Session 78: Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛
+
+**Date**: 2026-12-05
+**Task**: Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛
+**Branch**: `main`
+
+### Summary
+
+完成 Batch 3B（12-05-hotpath-scan-lock-oom-optimization-batch3b）全量实施、独立只读风险审查 2 Medium + 2 Low 整改及 V1/V2/V3 验收（零 DDL）。
+
+### Main Changes
+
+- R-P0-4：配额热路径短路与三端 sum_active_document_file_bytes 聚合；S3 发布预检与 publish_document_job 锁内双索引 prior/含 NULL 窄查（保留本地 .resolve() 防线）；ESCAPE '!' 发布保护与批量 list_protected_file_ids；两步法 find_shared_document_file_ids；list_active_or_unsettled_document_jobs 补齐 archived IN (0, 1) 联合索引前导列。
+- R-P0-5 & R-P1-3：MySQL get_translation_batch_snapshot 切换为 REPEATABLE READ + READ ONLY 一致快照去 FOR UPDATE、_locate_batch_job_id 列直查；上传内容切至按 file_id 引用计数锁池；MySQL/SQLite _write_job 单次读整字典合并保留私有账本与未知键。
+- R-P1-1：_register_image_assets_archive 落盘临时 ZIP 流式登记（受管前缀纳入清理白名单）；preview.py 提前释放 output 并在登记与完成两处改走流式摘要校验；FileUploadService._s3_client 实例级 fork-safe 缓存与 read_file_content finally 关闭 Body。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `b809fd89` | (see git log) |
+
+### Testing
+
+- [OK] V1 76/76 PASS（1 skipped 实库）；V2 洁净域级 57/57 PASS；V2b+V2c Writers 与 FastAPI 配额/上传/保留 23/23 PASS；V3 OpenAPI 10/10 PASS、仓库卫生 24 文件 0 命中 PASS；SQLite EXPLAIN QUERY PLAN 验证走 idx_document_jobs_archived_status。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Batch 3A 与 Batch 3B 均已完成本地归档；历史基线测试失败（mysql/schema.py:554 等）留待后续 Schema 专项统一处理。
+
+
+## Session 79: Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零
+
+**Date**: 2026-12-05
+**Task**: Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零
+**Branch**: `main`
+
+### Summary
+
+修复 migrate_document_job_state 缺失 4B 索引列缺陷，按方案 A 将 document_jobs/document_files 历史回填从 mysql/schema.py::initialize_schema() 解耦为 scripts/ops/migrate_mysql_schema.py 无锁游标分批回填与归零实查门禁，清零 6 个测试文件共 15 项历史基线失败并通过独立风险审查复核；Schema S2 规划保持 planning 待后续启动。
+
+### Main Changes
+
+- RC-1：scripts/ops/migrate_document_job_state.py 纳入 DOCUMENT_JOB_INDEX_COLUMNS 并补齐索引列漂移与 archived 严格类型校验
+- RC-2 方案 A：app/infrastructure/persistence/mysql/schema.py 与 backend.py 保持 initialize_schema 纯结构化并透传 register_version；scripts/ops/migrate_mysql_schema.py 实现无锁游标分批回填、CAS 守卫、PAD SPACE 严检、脱敏异常 MysqlIndexBackfillError 与归零实查版本门禁
+- RC-3/RC-4/RC-5：同步对齐 test_document_job_delivery_state.py、test_s3_file_upload.py（补测 403 csrf_failed 与流式 Body 校验）及 test_worker_streaming_and_temp_cleanup.py（对齐 StageLeaseGuard 脱敏收口），并更新 .trellis/spec/backend/database-guidelines.md
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `004da59e` | (see git log) |
+
+### Testing
+
+- [OK] V1（6 个历史失败文件）：75/75 PASS（15 项历史基线失败清零）；V2（Schema Gate/4B/仓储）：44/44 PASS；V3（Batch 3B & 异步上传）：18/18 PASS；V4（py_compile & S2 隔离守卫）：PASS
+- [OK] 独立只读风险审查检出 1 项 Medium（探针异常封装与冗余探针清理）与 2 项 Low（bool/float 校验与边界单测补强），修复后复核 0 残余缺陷；test_fastapi_jobs_backend.py 5 项无关历史夹具失败分开记录保留；未跑真实 MySQL 8.4（留待 S2 门禁）
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 确认后启动 Schema S2（12-05-schema-indexed-scaleout-ddl-s2）高频热路径纯索引化 DDL 升级与真实 MySQL 8.4 EXPLAIN 门禁
+
+
+## Session 80: Schema S2 索引化扩容实施、独立审查修复与归档（V4 真实 MySQL 8.4 硬门禁待执行）
+
+**Date**: 2026-12-06
+**Task**: Schema S2 索引化扩容实施、独立审查修复与归档（V4 真实 MySQL 8.4 硬门禁待执行）
+**Branch**: `main`
+
+### Summary
+
+完成 Schema S2（12-05-schema-indexed-scaleout-ddl-s2）Phase 1–5 实施、V1/V2/V3/V5 本地全量回归、独立只读风险审查 5 项缺陷闭环修复、Spec 更新与本地归档；明确标注 V4 真实 MySQL 8.4 硬门禁为上线前待执行门禁（未推送）。
+
+### Main Changes
+
+- Phase 1-2（82f231b）：升级 MYSQL_SCHEMA_VERSION=2026.12.05-v2 与回填校验里程碑 2026.12.05-v2:backfill_verified（保留旧 v1 行），新增默认 False 灰度读开关 JOBS_MYSQL_INDEXED_READS_V2_ENABLED 与 API/Worker 双入口启动门禁，MySQL/SQLite 对称新增 utf8mb4_bin 发布保护映射表、6 索引列与 4 索引并全链路双写。
+- Phase 3（82f231b）：实现 document_jobs/document_files 两段定向索引游标回填与 document_job_publications 映射表回填、O(batch_size) 一致快照零漂移校验 verify_mysql_backfill_zero_drift()、--ddl-timeout 与防自锁/防偏移解锁 CLI 状态机。
+- Phase 4-5（d5e7176）：MySQL（受开关控制）与 SQLite 切换至纯索引读与一致快照保留期覆盖计数（零跨 _bin/_ci JOIN、Python 保序与时区显示保真），新增三后端等价测试与真实 MySQL 8.4 EXPLAIN/并发/四阶段演练门禁测试，更新 database-guidelines.md，并闭环修复独立风险审查 2 High / 1 Medium / 2 Low 缺陷。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `82f231b` | (see git log) |
+| `d5e7176` | (see git log) |
+
+### Testing
+
+- [OK] [OK] V1 核心单测（test_schema_s2_indexed_queries / test_mysql_pool_and_schema_gate / test_document_file_read_session）：29/29 PASS
+- [OK] [OK] V2 仓储/迁移/批处理回归（7 个测试文件）：111/111 PASS
+- [OK] [OK] V3 保留/结果/恢复回归（3 个测试文件）：36/36 PASS
+- [OK] [OK] V5 语法编译（27 个触及 Python 文件）+ V4 跳过守卫（skipped=4）+ git diff --check 零问题
+- [OK] [PENDING-HARD-GATE] V4 真实 MySQL 8.4 硬门禁（tests/test_schema_s2_mysql_explain_and_concurrency.py 与 tests/test_document_file_read_session_mysql.py）：因当前环境 DOCKER_NOT_RUNNING 且未配置 MD2WORD_TEST_MYSQL_* 尚未连库执行，列为上线前硬门禁（不以 fake/skip 替代）。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 上线前硬门禁（V4）：在真实 MySQL 8.4 环境显式配置 MD2WORD_TEST_MYSQL=1 及 loopback 临时连接参数运行 tests/test_schema_s2_mysql_explain_and_concurrency.py 与 tests/test_document_file_read_session_mysql.py，确认 6 条 EXPLAIN 计划、并发无死锁与 v1->v2 四阶段演练全绿。
+- 按四阶段在线发布 Runbook 推进生产：Phase 1 --schema-only -> Phase 2 Dual-Write（开关关）-> Phase 3 无偏移 --backfill-only + --check-only --verify-backfill -> Phase 4 灰度开启 JOBS_MYSQL_INDEXED_READS_V2_ENABLED=true。

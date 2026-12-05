@@ -51,6 +51,7 @@ class MysqlPersistenceConfig:
     ssl_ca_path: str = ""
     ssl_verify_cert: bool = True
     auto_schema_init: bool = True
+    indexed_reads_v2_enabled: bool = False
 
     def __post_init__(self) -> None:
         if self.connect_timeout_seconds <= 0:
@@ -306,6 +307,7 @@ class MysqlPersistenceBackend:
         *,
         connect_factory: ConnectFactory | None = None,
         initialize: bool = True,
+        verify_indexed_reads_gate: bool = False,
         pool_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
@@ -327,7 +329,17 @@ class MysqlPersistenceBackend:
                 if config.auto_schema_init:
                     self.initialize_schema()
                 else:
-                    self.verify_schema_version()
+                    self.verify_schema_version(
+                        require_backfill_verified=config.indexed_reads_v2_enabled,
+                    )
+            except BaseException:
+                self.close()
+                raise
+        elif verify_indexed_reads_gate and not config.auto_schema_init and config.indexed_reads_v2_enabled:
+            # 封堵 Celery Worker（build_runtime(initialize=False)）绕过回填校验里程碑门禁的风险，
+            # 同时避免离线单测与迁移脚本直接构造 initialize=False 时触发自锁。
+            try:
+                self.verify_schema_version(require_backfill_verified=True)
             except BaseException:
                 self.close()
                 raise
@@ -406,6 +418,7 @@ class MysqlPersistenceBackend:
         *,
         use_lock: bool = True,
         lock_timeout_seconds: int = MYSQL_SCHEMA_MIGRATION_LOCK_TIMEOUT_SECONDS,
+        register_version: bool = True,
     ) -> None:
         with self.connect() as connection:
             initialize_schema(
@@ -413,11 +426,21 @@ class MysqlPersistenceBackend:
                 use_lock=use_lock,
                 lock_timeout_seconds=lock_timeout_seconds,
                 lock_name=mysql_schema_migration_lock_name(self.config.database),
+                register_version=register_version,
             )
 
-    def verify_schema_version(self, *, expected_version: str = MYSQL_SCHEMA_VERSION) -> None:
+    def verify_schema_version(
+        self,
+        *,
+        expected_version: str = MYSQL_SCHEMA_VERSION,
+        require_backfill_verified: bool = False,
+    ) -> None:
         with self.connect() as connection:
-            verify_schema_version(connection, expected_version=expected_version)
+            verify_schema_version(
+                connection,
+                expected_version=expected_version,
+                require_backfill_verified=require_backfill_verified,
+            )
 
     def close(self) -> None:
         if self._pool is not None:

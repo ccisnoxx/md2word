@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import Settings
+from app.domains.document_jobs.event_telemetry import JobEventFailureTracker
 from app.domains.document_jobs.execution import DocumentJobTaskQueueProtocol
 from app.domains.document_jobs.repository import (
     DocumentJobEventRepositoryProtocol,
@@ -71,10 +72,14 @@ def build_document_job_use_cases(
     audit_service: Any | None = None,
     translation_generation_summarizer: TranslationGenerationSummarizer | None = None,
     translation_batch_task_queue: Any | None = None,
+    event_failure_tracker: JobEventFailureTracker | None = None,
 ) -> DocumentJobUseCases:
     """按依赖方向构造全部组件；参数顺序与默认值沿用拆分前的应用服务构造函数。"""
 
-    events = DocumentJobEventWriter(event_repository=event_repository)
+    events = DocumentJobEventWriter(
+        event_repository=event_repository,
+        event_failure_tracker=event_failure_tracker,
+    )
     access = DocumentJobAccess(job_repository=job_repository, file_repository=file_repository,
                                file_upload_service=file_upload_service)
     read_model = DocumentJobReadModel(settings=settings, job_repository=job_repository, file_repository=file_repository,

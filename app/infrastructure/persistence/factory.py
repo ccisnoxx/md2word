@@ -180,10 +180,16 @@ def build_mysql_persistence_adapters(
     *,
     connect_factory: ConnectFactory | None = None,
     initialize: bool = True,
+    verify_indexed_reads_gate: bool = False,
 ) -> PersistenceAdapters:
     """为 MySQL metadata backend 构造端口 adapter。"""
 
-    backend = MysqlPersistenceBackend(config, connect_factory=connect_factory, initialize=initialize)
+    backend = MysqlPersistenceBackend(
+        config,
+        connect_factory=connect_factory,
+        initialize=initialize,
+        verify_indexed_reads_gate=verify_indexed_reads_gate,
+    )
     return PersistenceAdapters(
         backend_name="mysql",
         audit_event_repository=MysqlAuditEventRepository(backend),
@@ -246,8 +252,10 @@ def build_persistence_adapters(
                 ),
                 ssl_verify_cert=settings.jobs_mysql_ssl_verify_cert,
                 auto_schema_init=settings.jobs_mysql_auto_schema_init,
+                indexed_reads_v2_enabled=settings.jobs_mysql_indexed_reads_v2_enabled,
             ),
             connect_factory=mysql_connect_factory,
             initialize=initialize,
+            verify_indexed_reads_gate=True,
         )
     return build_file_persistence_adapters(settings.data_path, initialize=initialize)

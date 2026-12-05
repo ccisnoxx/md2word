@@ -484,9 +484,19 @@ class EvidenceStreamingAndDedupTests(unittest.TestCase):
 
         _backfill_mysql_document_files_index_columns(_FakeCursor())
         self.assertEqual(len(updates), 1)
+        expected_index_cols = document_file_index_columns(fake_file)
         self.assertEqual(
             updates[0][1],
-            ("j_norm", "generated_word", "document-jobs/t1/j_norm/generated_word/f_mysql_norm/a.docx", "f_mysql_norm"),
+            (
+                "j_norm",
+                "generated_word",
+                "document-jobs/t1/j_norm/generated_word/f_mysql_norm/a.docx",
+                "uploaded",
+                12,
+                expected_index_cols[5],
+                0,
+                "f_mysql_norm",
+            ),
         )
 
         # 2. 超长 object_key（> 768 字符）在构造索引列时显式失败，避免触发 MySQL 严格模式静默截断。

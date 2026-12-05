@@ -1,11 +1,13 @@
 """结果凭据、预览候选和文件生命周期的纯规则；在 adapter 文件锁内调用。"""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import inspect
 import json
 from pathlib import PurePosixPath
 import posixpath
 import re
 from typing import Any
+from unittest.mock import NonCallableMock
 
 from app.domains.files.models import DocumentFileRecord, WORD_PREVIEW_FILE_TYPES
 from app.domains.resources.models import utc_now
@@ -18,6 +20,30 @@ REVIEW_SOURCE_FIELDS = (
 
 
 MAX_INDEXED_OBJECT_KEY_LENGTH = 768
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def normalize_expires_at_utc_us(value: datetime | str | None) -> int | None:
+    """将到期时间无精度损失地规范化为 UTC epoch 微秒整数；naive 时间按既有契约视作 UTC。"""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("expires_at 不能为空字符串。")
+        if raw.endswith(("Z", "z")):
+            raw = f"{raw[:-1]}+00:00"
+        dt = datetime.fromisoformat(raw)
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        raise ValueError("expires_at 必须为 datetime、ISO 字符串或 None。")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return (dt - _UTC_EPOCH) // timedelta(microseconds=1)
 
 
 def normalize_document_file_object_key(object_key: str) -> str:
@@ -26,8 +52,81 @@ def normalize_document_file_object_key(object_key: str) -> str:
     return posixpath.normpath(object_key) if object_key else ""
 
 
-def document_file_index_columns(record: DocumentFileRecord) -> tuple[str | None, str, str]:
-    """返回 document_files 索引投影列：(job_id, file_type, normalized_object_key)。"""
+def json_string_like_patterns(value: str) -> tuple[str, ...]:
+    """构造 JSON 文本列 LIKE ... ESCAPE '!' 预筛模式，同时覆盖 ensure_ascii=True/False 落库形态。"""
+
+    patterns: list[str] = []
+    for ensure_ascii in (True, False):
+        literal = json.dumps(value, ensure_ascii=ensure_ascii)
+        escaped = literal.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped}%"
+        if pattern not in patterns:
+            patterns.append(pattern)
+    return tuple(patterns)
+
+
+def supports_keyword_argument(func: Any, name: str) -> bool:
+    """安全探测仓储或测试桩回调是否接受指定关键字参数，排除仅位置参数并避免吞掉内部 TypeError。"""
+
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    parameter = signature.parameters.get(name)
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(
+        candidate.kind == inspect.Parameter.VAR_KEYWORD
+        for candidate in signature.parameters.values()
+    )
+
+
+def use_batch_lookup(obj: Any, *, single_method: str, batch_method: str) -> bool:
+    """安全判断对象是否可走批量查询端口：兼容 __slots__、Mock/MagicMock 及实例或类级单条覆写。"""
+
+    if obj is None:
+        return False
+    if isinstance(obj, NonCallableMock):
+        children = getattr(obj, "_mock_children", None)
+        return isinstance(children, dict) and batch_method in children
+    instance_dict = getattr(obj, "__dict__", None)
+    has_instance_batch = isinstance(instance_dict, dict) and batch_method in instance_dict
+    if isinstance(instance_dict, dict) and single_method in instance_dict and not has_instance_batch:
+        return False
+    if not callable(getattr(obj, batch_method, None)):
+        return False
+    if not has_instance_batch:
+        mro = type(obj).__mro__
+        single_owner = next((cls for cls in mro if single_method in cls.__dict__), None)
+        batch_owner = next((cls for cls in mro if batch_method in cls.__dict__), None)
+        if single_owner is not None and batch_owner is not None and single_owner is not batch_owner:
+            if mro.index(single_owner) < mro.index(batch_owner):
+                return False
+        if single_owner is not None:
+            raw_single = single_owner.__dict__.get(single_method)
+            raw_batch = batch_owner.__dict__.get(batch_method) if batch_owner is not None else None
+            if isinstance(raw_single, NonCallableMock) and not isinstance(raw_batch, NonCallableMock):
+                return False
+    return True
+
+
+def use_batch_protected_lookup(repository: Any) -> bool:
+    """判断文件仓储是否适合走批量 list_protected_file_ids，避免绕过单条保护覆写或 Mock。"""
+
+    return use_batch_lookup(
+        repository,
+        single_method="is_document_file_protected",
+        batch_method="list_protected_file_ids",
+    )
+
+
+def document_file_index_columns(
+    record: DocumentFileRecord,
+) -> tuple[str | None, str, str, str, int, int | None, int]:
+    """返回 document_files 索引投影 7 元组：(job_id, file_type, normalized_object_key, status, size_bytes, expires_at_utc_us, has_deletion_claim)。"""
 
     normalized_key = normalize_document_file_object_key(record.object_key)
     if len(normalized_key) > MAX_INDEXED_OBJECT_KEY_LENGTH:
@@ -38,6 +137,10 @@ def document_file_index_columns(record: DocumentFileRecord) -> tuple[str | None,
         record.job_id,
         record.file_type,
         normalized_key,
+        record.status,
+        int(record.size_bytes),
+        normalize_expires_at_utc_us(record.expires_at),
+        int(record.deletion_claim is not None),
     )
 
 

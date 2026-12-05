@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.domains.translation.audit import TranslationCallAuditRecorder
-from app.domains.translation.document_ir_translator import DocumentIRTranslationError
+from app.domains.translation.document_ir_translator import (
+    DocumentIRTranslationError,
+    TranslationWorkerShutdownError,
+)
 from app.domains.translation.integrity import TranslationIntegrityError
 from app.domains.translation.provider import TranslationProviderResponseError
 
@@ -22,6 +27,10 @@ def is_metadata_storage_error(error: Exception) -> bool:
 
 
 def translation_batch_error_code(error: Exception) -> str:
+    if isinstance(error, SoftTimeLimitExceeded):
+        return "translation_batch_timeout"
+    if isinstance(error, TranslationWorkerShutdownError):
+        return "translation_batch_worker_shutting_down"
     if isinstance(error, (TranslationIntegrityError, DocumentIRTranslationError)):
         return error.code
     if isinstance(error, TranslationProviderResponseError) and error.suspected_truncation:

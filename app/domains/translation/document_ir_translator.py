@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable, Literal, Protocol
 
+from billiard.exceptions import SoftTimeLimitExceeded
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
@@ -79,6 +80,14 @@ _FORMULA_BOUNDARY_MESSAGE = "公式翻译保护边界无法完整闭合，已停
 
 class TranslationCanceledError(RuntimeError):
     """任务在超长单单元分片翻译片间检测到取消，协作中止后续 Provider 调用。"""
+
+
+class TranslationWorkerShutdownError(RuntimeError):
+    """Worker 在翻译批次或分片片间检测到优雅停机，协作释放租约以便健康副本接管。"""
+
+    def __init__(self, message: str, *, provider_called: bool = False) -> None:
+        super().__init__(message)
+        self.provider_called = provider_called
 
 
 class DocumentIRTranslationError(RuntimeError):
@@ -296,6 +305,7 @@ class DocumentIRTranslationService:
         binding: TranslationIntegrityBinding | None = None,
         normalize_provider_error: bool = False,
         should_cancel: Callable[[], bool] | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> SingleItemChunkExecutionResult:
         """对单条超限逻辑单元执行内部安全分片翻译（或受控保留原文）并完成整项级完整性复核。"""
         max_chars = max_chars_per_request if max_chars_per_request is not None else self.max_chars_per_request
@@ -337,10 +347,16 @@ class DocumentIRTranslationService:
         total_attached_contexts = 0
         total_truncated_contexts = 0
         total_item_budget_fallbacks = 0
+        any_provider_called = False
 
         for chunk in split_plan.chunks:
             if should_cancel is not None and should_cancel():
                 raise TranslationCanceledError("文档任务已取消，已于分片间协作中止翻译。")
+            if should_abort is not None and should_abort():
+                raise TranslationWorkerShutdownError(
+                    "Worker 进入优雅停机，已于分片间协作中止翻译。",
+                    provider_called=any_provider_called,
+                )
             chunk_item = TranslationTextItem(id=chunk.chunk_id, text=chunk.text)
             chunk_encoded = self.validator.prepare((chunk_item,), max_chars=chunk_limit)
             self._validate_formula_protection((chunk_item,), chunk_encoded)
@@ -406,8 +422,9 @@ class DocumentIRTranslationService:
             chunk_result: TranslationProviderResult | None = None
             try:
                 try:
+                    any_provider_called = True
                     chunk_result = self.provider.translate(chunk_request)
-                except TranslationProviderCallError:
+                except (TranslationProviderCallError, SoftTimeLimitExceeded):
                     raise
                 except Exception as provider_exc:
                     if normalize_provider_error:
@@ -416,9 +433,18 @@ class DocumentIRTranslationService:
                 chunk_validated = self.validator.validate((chunk_item,), chunk_encoded, chunk_result)
             except Exception as exc:
                 duration_ms = int((time.perf_counter() - started_at) * 1000)
-                code = exc.code if isinstance(exc, TranslationIntegrityError) else (
-                    "translation_provider_truncated" if isinstance(exc, TranslationProviderResponseError) and exc.suspected_truncation else
-                    "translation_provider_invalid_response" if isinstance(exc, TranslationProviderResponseError) else "translation_provider_failed"
+                code = (
+                    "translation_batch_timeout"
+                    if isinstance(exc, SoftTimeLimitExceeded)
+                    else exc.code
+                    if isinstance(exc, TranslationIntegrityError)
+                    else (
+                        "translation_provider_truncated"
+                        if isinstance(exc, TranslationProviderResponseError) and exc.suspected_truncation
+                        else "translation_provider_invalid_response"
+                        if isinstance(exc, TranslationProviderResponseError)
+                        else "translation_provider_failed"
+                    )
                 )
                 evidence = exc.evidence if isinstance(exc, TranslationIntegrityError) else self.validator.call_failure_evidence(
                     (chunk_item,), chunk_encoded, error_code=code,

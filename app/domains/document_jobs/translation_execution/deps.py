@@ -22,7 +22,14 @@ from app.domains.translation.document_ir_translator import DocumentIRTranslation
 class DocumentTranslationBatchTaskQueueProtocol(Protocol):
     """translation provider batch task 投递端口；批次记录负责幂等和 fan-in。"""
 
-    def enqueue(self, batch_id: str, *, trace_id: str | None, run_inline: bool = True) -> str | None:
+    def enqueue(
+        self,
+        batch_id: str,
+        *,
+        trace_id: str | None,
+        run_inline: bool = True,
+        task_id: str | None = None,
+    ) -> str | None:
         """投递一个按 batch_id 执行的后台任务，返回底层队列任务 ID。"""
 
 

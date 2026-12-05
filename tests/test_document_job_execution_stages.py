@@ -665,7 +665,7 @@ class DocumentJobExecutionStageTests(TestCase):
                 self.assertEqual(runtime.document_job_translation_batch_repository.list_translation_batches(job.id), [])
                 self.assertFalse(self._files(runtime, job.id, "generated_word"))
 
-    def test_post_transition_event_failure_uses_committed_stage_on_first_delivery(self):
+    def test_post_transition_event_failure_is_isolated_and_does_not_fail_committed_stage(self):
         cases = (("parsing", "job"), ("ir_converting", "job"), ("translation_validating", "job"),
                  ("translating", "batch"), ("translation_validating", "batch"))
         for stage, entry in cases:
@@ -686,37 +686,35 @@ class DocumentJobExecutionStageTests(TestCase):
                     batch = runtime.document_job_translation_batch_repository.list_translation_batches(job_id)[0]
                     if stage == "translating":
                         runtime.document_job_repository.update_document_job(job_id, stage="ir_converting")
-                provider_count = len(provider.requests)
-                mineru_count = len(execution.fake_mineru_client.calls)
-                original_append = runtime.document_job_event_repository.append_document_job_event
+                original_append_line = runtime.document_job_repository.backend.append_json_line
                 interrupted = []
-                def append(job_id, event):
-                    if not interrupted and event.event_type == "stage_started" and event.stage == stage:
-                        interrupted.append(event.stage)
-                        raise OSError("阶段已推进后的事件追加失败")
-                    return original_append(job_id, event)
-                with patch.object(runtime.document_job_event_repository, "append_document_job_event", side_effect=append), patch.object(
-                    execution.rendering.word_renderer, "render_to_result", wraps=execution.rendering.word_renderer.render_to_result,
-                ) as render:
+
+                def append_line(path, line):
+                    if not interrupted and path.name == "events.jsonl":
+                        payload = json.loads(line)
+                        if payload.get("event_type") == "stage_started" and payload.get("stage") == stage:
+                            interrupted.append(stage)
+                            raise OSError("阶段已推进后的事件追加失败")
+                    return original_append_line(path, line)
+
+                with patch.object(runtime.document_job_repository.backend, "append_json_line", side_effect=append_line):
                     if entry == "batch":
                         execution.translation_batches.execute_translation_batch(batch.id, trace_id="trace_stage_owner")
-                        failed = runtime.document_job_repository.get_document_job(job_id)
+                        current = runtime.document_job_repository.get_document_job(job_id)
                     else:
-                        failed = execution.execute_job(job_id, trace_id="trace_stage_owner")
+                        current = execution.execute_job(job_id, trace_id="trace_stage_owner")
                 self.assertEqual(interrupted, [stage])
-                code = {"parsing": "mineru_failed", "ir_converting": "document_ir_failed"}.get(stage, "oss_failed")
-                self.assertEqual((failed.status, failed.failed_stage, failed.error_code), ("failed", stage, code))
+                self.assertEqual(current.status, "succeeded")
+                self.assertIsNone(current.failed_stage)
+                self.assertIsNone(current.error_code)
                 failures = [event for event in runtime.document_job_event_repository.list_document_job_events(job_id)
                             if event.event_type == "stage_failed"]
-                self.assertEqual([(event.stage, event.payload["error_code"]) for event in failures], [(stage, code)])
-                render.assert_not_called()
-                self.assertEqual(len(execution.fake_mineru_client.calls), mineru_count)
-                self.assertEqual(len(provider.requests), provider_count + (1 if entry == "batch" and stage == "translation_validating" else 0))
-                self.assertFalse(self._files(runtime, job_id, "generated_word"))
-                if batch is not None and stage == "translating":
-                    self.assertEqual(runtime.document_job_translation_batch_repository.get_translation_batch(batch.id).status, "queued")
+                self.assertEqual(failures, [])
+                tracker_snapshot = runtime.job_event_failure_tracker.snapshot()
+                self.assertEqual(tracker_snapshot.failure_count, 1)
+                self.assertEqual(tracker_snapshot.last_error_code, "OSError")
 
-    def test_legacy_batch_cannot_claim_new_generation_returned_after_stage_event_failure(self):
+    def test_legacy_batch_cannot_claim_new_generation_returned_after_stage_transition_race(self):
         with self._runtime(batch_items=100) as (runtime, execution, provider, client, headers):
             execution.translation_batches.deps.translation_batch_task_queue = Mock()
             job_id = self._create(client, headers, mode="en2zh", language="en")
@@ -724,27 +722,42 @@ class DocumentJobExecutionStageTests(TestCase):
             batch = batch_repository.list_translation_batches(job_id)[0]
             self.assertEqual((batch.generation, batch.job_retry_count, batch.status, batch.attempt_count), (0, 0, "queued", 0))
             runtime.document_job_repository.update_document_job(job_id, stage="ir_converting")
-            append = runtime.document_job_event_repository.append_document_job_event
+            original_update = runtime.document_job_repository.update_document_job_if_current
             resumed = []
-            def append_after_retry(event_job_id, event):
-                if (not resumed and event.event_type == "stage_started" and event.stage == "translating"
-                        and event.payload["generation"] == 0):
-                    # 旧 helper 的 CAS 已提交；在它尚未返回时，另一 API 调用完成失败和显式换代。
-                    current = runtime.document_job_repository.get_document_job(job_id)
-                    self.assertEqual((current.retry_count, current.stage), (0, "translating"))
-                    execution.lifecycle.mark_failed(current, failed_stage="translating", error_code="translation_failed",
-                        error_message="交错中的另一调用确认本代失败", trace_id="trace_new_attempt")
-                    response = client.post(f"/api/v1/document-jobs/{job_id}/retry", headers=headers, json={"reason": "显式重试下一代"})
+
+            def interleaved_update(target_job_id, **kwargs):
+                result = original_update(target_job_id, **kwargs)
+                if not resumed and target_job_id == job_id and kwargs.get("stage") == "translating" and result is not None:
+                    # 旧代 helper 的 CAS 已提交；在它尚未返回时，另一 API 调用完成失败与显式换代，
+                    # 随后模拟失配重读返回新代快照，验证旧代 batch 不得借新代任务继续 claim。
+                    self.assertEqual((result.retry_count, result.stage), (0, "translating"))
+                    execution.lifecycle.mark_failed(
+                        result,
+                        failed_stage="translating",
+                        error_code="translation_failed",
+                        error_message="交错中的另一调用确认本代失败",
+                        trace_id="trace_new_attempt",
+                    )
+                    response = client.post(
+                        f"/api/v1/document-jobs/{job_id}/retry",
+                        headers=headers,
+                        json={"reason": "显式重试下一代"},
+                    )
                     self.assertEqual(response.status_code, 200, response.json())
                     next_job = runtime.document_job_repository.get_document_job(job_id)
                     self.assertEqual((next_job.retry_count, next_job.status, next_job.stage), (1, "running", "translating"))
                     resumed.append(next_job)
-                    raise OSError("旧代阶段事件在换代后返回失败")
-                return append(event_job_id, event)
-            with patch.object(runtime.document_job_event_repository, "append_document_job_event", side_effect=append_after_retry), patch.object(
+                    return None
+                return result
+
+            with patch.object(
+                runtime.document_job_repository, "update_document_job_if_current", side_effect=interleaved_update,
+            ), patch.object(
                 execution.translation_batches.runner, "claim", wraps=execution.translation_batches.runner.claim,
             ) as claim, patch.object(
-                execution.translation_batches.deps.translation_audit_service, "build_recorder", wraps=execution.translation_batches.deps.translation_audit_service.build_recorder,
+                execution.translation_batches.deps.translation_audit_service,
+                "build_recorder",
+                wraps=execution.translation_batches.deps.translation_audit_service.build_recorder,
             ) as recorder:
                 returned = execution.translation_batches.execute_translation_batch(batch.id, trace_id="trace_old_attempt")
             self.assertEqual(len(resumed), 1)

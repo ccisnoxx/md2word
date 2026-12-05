@@ -7,11 +7,12 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from typing import Any
 
-from app.domains.files.models import DocumentFileRecord
+from app.domains.files.models import ACTIVE_DOCUMENT_FILE_STATUSES, DocumentFileRecord
 from app.domains.files.repository import DocumentFileReaderProtocol
 from app.infrastructure.persistence.file.backend import FilePersistenceBackend
 from app.domains.files.result_registration import (
-    expired_file, materialized_file, normalize_document_file_object_key, patched_file, ensure_file_mutation_allowed,
+    expired_file, materialized_file, normalize_document_file_object_key, normalize_expires_at_utc_us,
+    patched_file, ensure_file_mutation_allowed,
     reserved_file_deletion, reclaimed_file_deletion, finished_file_deletion,
     ensure_new_file_identity, ensure_result_descriptor_matches,
 )
@@ -37,6 +38,17 @@ class FileDocumentFileRepository:
 
     def is_document_file_protected(self, file_id: str) -> bool:
         return any(file_id in record.protected_file_ids for record in self.backend.list_publication_records())
+
+    def list_protected_file_ids(self, file_ids: Sequence[str]) -> set[str]:
+        """批量判断给定 file_id 集合中受不可变发布保护的子集，避免外层循环重复扫描。"""
+
+        targets = {fid for fid in file_ids if fid}
+        if not targets:
+            return set()
+        protected: set[str] = set()
+        for record in self.backend.list_publication_records():
+            protected.update(targets.intersection(record.protected_file_ids))
+        return protected
 
     def _is_protected(self, connection: Any, file_id: str) -> bool:
         return any(file_id in record.protected_file_ids for record in self.backend.list_publication_records())
@@ -67,6 +79,56 @@ class FileDocumentFileRepository:
             records.append(DocumentFileRecord.model_validate(self.backend.read_json(path, {})))
         return sorted(records, key=lambda record: (record.created_at, record.id))
 
+    def sum_active_document_file_bytes(self) -> int:
+        """按全局非 deleted 口径汇总文件元数据字节数，等价于配额与用量统计口径。"""
+
+        return sum(
+            max(0, record.size_bytes)
+            for record in self.list_document_files()
+            if record.status != "deleted"
+        )
+
+    def supports_indexed_retention_queries(self) -> bool:
+        """文件后端无数据库二级索引，保留期计划继续单次扫盘避免重复遍历磁盘目录。"""
+
+        return False
+
+    def summarize_document_file_retention_counts(self) -> dict[str, int]:
+        """对称实现文件后端保留期汇总计数，与 SQLite/MySQL 索引计数端口语义完全一致。"""
+
+        records = self.list_document_files()
+        protected_ids: set[str] = set()
+        for pub in self.backend.list_publication_records():
+            protected_ids.update(pub.protected_file_ids)
+        files_seen = len(records)
+        already_deleted = sum(1 for r in records if r.status == "deleted")
+        expirable = sum(
+            1
+            for r in records
+            if r.status != "deleted"
+            and r.id not in protected_ids
+            and r.deletion_claim is None
+            and r.expires_at is not None
+        )
+        return {
+            "files_seen": files_seen,
+            "already_deleted_files": already_deleted,
+            "files_with_expires_at": expirable,
+        }
+
+    def list_expired_document_file_candidates(self, *, now_utc_us: int) -> list[DocumentFileRecord]:
+        """按 UTC 微秒阈值筛选文件后端已到期且未删除/无删除声明的文件候选。"""
+
+        cutoff = int(now_utc_us)
+        return [
+            record
+            for record in self.list_document_files()
+            if record.status in ACTIVE_DOCUMENT_FILE_STATUSES
+            and record.deletion_claim is None
+            and record.expires_at is not None
+            and (normalize_expires_at_utc_us(record.expires_at) or 0) <= cutoff
+        ]
+
     def list_document_files_for_job(
         self,
         job_id: str,
@@ -86,7 +148,10 @@ class FileDocumentFileRepository:
     def list_document_files_by_normalized_object_keys(
         self,
         normalized_keys: Sequence[str],
+        *,
+        include_null_keys: bool = False,
     ) -> list[DocumentFileRecord]:
+        del include_null_keys
         key_set = {normalize_document_file_object_key(key) for key in normalized_keys if key}
         if not key_set:
             return []

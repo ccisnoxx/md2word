@@ -465,7 +465,8 @@ def accept_new_generation(
         quality_status="pending", quality_summary=fresh_quality_summary(generation), review_status="unreviewed",
         delivery_status="internal_draft", current_review_record_id=None, current_review_binding=None,
         translation_qa_status="unreviewed", translation_qa_issue_type=None, translation_qa_note=None,
-        translation_qa_reviewed_by=None, translation_qa_reviewed_at=None, updated_at=now)
+        translation_qa_reviewed_by=None, translation_qa_reviewed_at=None, stage_lease=None,
+        dispatched_task_id=None, updated_at=now)
     if replay is not None:
         patch.update(status="running", stage="parsed", progress=30,
             mineru_raw_result_file_id=replay.raw_file_id,

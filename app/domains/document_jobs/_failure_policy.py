@@ -5,6 +5,8 @@ from __future__ import annotations
 import zipfile
 from typing import Any
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.clients.mineru_client import MinerUError
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.models import DocumentJobStage
@@ -45,6 +47,8 @@ def classify_worker_failure(
     stage: DocumentJobStage,
 ) -> tuple[DocumentJobStage, str]:
     failed_stage = failed_stage_for_current_stage(stage)
+    if isinstance(exc, SoftTimeLimitExceeded):
+        return failed_stage, "document_job_timeout"
     if isinstance(exc, (TablePlaceholderError, DocumentIntegrityError, TableEvidenceError)) and stage == "uploading":
         return "quality_checking", "render_failed"
     if isinstance(exc, MinerUError) or failed_stage == "parsing":
@@ -66,6 +70,8 @@ def classify_worker_failure(
 
 def worker_failure_message(error: Exception) -> str:
     """Worker 失败消息唯一构造点：只保留由固定码/固定文本构造的消息，任意异常原文不进入任务、事件或日志。"""
+    if isinstance(error, SoftTimeLimitExceeded):
+        return "P0 文档任务执行超时。"
     if isinstance(error, DocumentIntegrityError):
         return str(DocumentIntegrityError(error.boundary, build_renderer_event_summary(dict(error.evidence))))
     if isinstance(error, JobResourceSnapshotError):
@@ -118,6 +124,8 @@ def stage_attempt_failure(error: Exception, stage: DocumentJobStage) -> tuple[Do
 
     failed_stage, error_code = classify_worker_failure(error, stage)
     error_message = worker_failure_message(error)
+    if isinstance(error, SoftTimeLimitExceeded):
+        return failed_stage, "document_job_timeout", error_message
     if not isinstance(error, _EXPECTED_WORKER_ERRORS):
         error_code = "document_job_unexpected_error"
         error_message = "Worker 执行发生未预期异常。"
@@ -134,6 +142,8 @@ def render_failure(
     """
 
     failed_stage, error_code = classify_worker_failure(error, stage)
+    if isinstance(error, SoftTimeLimitExceeded):
+        return failed_stage, "document_job_timeout", None
     unexpected_log_stage = None
     if not isinstance(error, _EXPECTED_WORKER_ERRORS):
         error_code = "document_job_unexpected_error"

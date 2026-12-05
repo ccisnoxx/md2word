@@ -103,6 +103,7 @@ services:
     mem_limit: ${MD2WORD_WORKER_MEM_LIMIT:-3g}
     cpus: ${MD2WORD_WORKER_CPUS:-2.0}
     logging: *default-logging
+    stop_grace_period: ${MD2WORD_WORKER_STOP_GRACE_PERIOD:-120s}
     restart: unless-stopped
     healthcheck:
       test:

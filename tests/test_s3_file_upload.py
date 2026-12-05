@@ -35,11 +35,31 @@ class S3FileUploadTests(TestCase):
             document_jobs_worker_backend="disabled",
         )
         self.s3 = Mock(spec=["put_object", "get_object", "generate_presigned_url"])
-        self.s3.put_object.return_value = {"ETag": '"test-source-etag"'}
+        self.captured_puts: list[dict[str, object]] = []
+        self._configure_streaming_put_object()
         self.s3.generate_presigned_url.return_value = "https://signed.example/source.pdf"
         self.enterContext(patch.object(FileUploadService, "_s3_client", return_value=self.s3))
-        self.client = self.enterContext(TestClient(create_app(self.runtime), raise_server_exceptions=False))
+        self.app = create_app(self.runtime)
+        self.client = self.enterContext(TestClient(self.app, raise_server_exceptions=False))
+        # 独立无 Cookie 客户端不进入 with 上下文，避免重入 app lifespan，用于校验无认证 401。
+        self.anon_client = TestClient(self.app, raise_server_exceptions=False)
+        self.addCleanup(self.anon_client.close)
         self.headers = build_auth_header(self.client)
+
+    def _configure_streaming_put_object(self, *, error: Exception | None = None) -> None:
+        """在流式文件句柄关闭前同步校验并消费 Body，同时支持正常返回与注入异常。"""
+
+        self.captured_puts.clear()
+
+        def _capture_put_object(**kwargs):
+            body = kwargs["Body"]
+            self.assertTrue(hasattr(body, "read") and not isinstance(body, (bytes, bytearray)))
+            self.captured_puts.append({**kwargs, "Body": body.read()})
+            if error is not None:
+                raise error
+            return {"ETag": '"test-source-etag"'}
+
+        self.s3.put_object.side_effect = _capture_put_object
 
     def test_s3_authorization_upload_and_job_creation_use_authenticated_api(self) -> None:
         content = make_pdf_bytes(page_count=2)
@@ -65,8 +85,12 @@ class S3FileUploadTests(TestCase):
         self.assertTrue(payload["object_key"].startswith("test-prefix/document-files/tenant_default/"))
         self.s3.generate_presigned_url.assert_not_called()
 
-        missing_token = self.client.put(payload["upload_url"], headers=payload["headers"], content=content)
+        # 无认证且无登录 Cookie 必须返回 401；仅携带登录 Cookie 缺少 CSRF Header 必须被 403 csrf_failed 拦截。
+        missing_token = self.anon_client.put(payload["upload_url"], headers=payload["headers"], content=content)
         self.assertEqual(missing_token.status_code, 401)
+        cookie_without_csrf = self.client.put(payload["upload_url"], headers=payload["headers"], content=content)
+        self.assertEqual(cookie_without_csrf.status_code, 403, cookie_without_csrf.text)
+        self.assertEqual(cookie_without_csrf.json()["error_code"], "csrf_failed")
         other_headers = build_auth_header(self.client, username="operator2", password="operator2-pass")
         other_upload = self.client.put(
             payload["upload_url"],
@@ -90,12 +114,16 @@ class S3FileUploadTests(TestCase):
         self.assertEqual(uploaded_file["etag"], "test-source-etag")
         self.assertEqual(uploaded_file["metadata"]["page_count"], 2)
         self.assertEqual(uploaded_file["metadata"]["uploaded_size_bytes"], len(content))
-        self.s3.put_object.assert_called_once_with(
-            Bucket="test-source-bucket",
-            Key=payload["object_key"],
-            Body=content,
-            ContentType="application/pdf",
-            IfNoneMatch="*",
+        self.assertEqual(self.s3.put_object.call_count, 1)
+        self.assertEqual(
+            self.captured_puts,
+            [{
+                "Bucket": "test-source-bucket",
+                "Key": payload["object_key"],
+                "Body": content,
+                "ContentType": "application/pdf",
+                "IfNoneMatch": "*",
+            }],
         )
 
         created = self.client.post(
@@ -138,10 +166,12 @@ class S3FileUploadTests(TestCase):
                 self.assertEqual(authorization.status_code, 201, authorization.text)
                 payload = authorization.json()
                 self.s3.reset_mock()
-                # 模拟S3已有实物的条件创建拒绝；读回内容不受此次上传改变。
-                self.s3.put_object.side_effect = ClientError(
-                    {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}},
-                    "PutObject",
+                # 模拟S3已有实物的条件创建拒绝；读回内容不受此次上传改变，且必须验证流式句柄内容。
+                self._configure_streaming_put_object(
+                    error=ClientError(
+                        {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}},
+                        "PutObject",
+                    )
                 )
                 self.s3.get_object.return_value = {"Body": BytesIO(stored_content)}
                 response = self.client.put(
@@ -149,9 +179,16 @@ class S3FileUploadTests(TestCase):
                     headers={**self.headers, **payload["headers"]},
                     content=content,
                 )
-                self.s3.put_object.assert_called_once_with(
-                    Bucket="test-source-bucket", Key=payload["object_key"], Body=content,
-                    ContentType="application/pdf", IfNoneMatch="*",
+                self.assertEqual(self.s3.put_object.call_count, 1)
+                self.assertEqual(
+                    self.captured_puts,
+                    [{
+                        "Bucket": "test-source-bucket",
+                        "Key": payload["object_key"],
+                        "Body": content,
+                        "ContentType": "application/pdf",
+                        "IfNoneMatch": "*",
+                    }],
                 )
                 self.s3.get_object.assert_called_once_with(Bucket="test-source-bucket", Key=payload["object_key"])
                 record = self.runtime.document_file_repository.get_document_file(payload["file_id"])

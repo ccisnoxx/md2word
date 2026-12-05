@@ -51,8 +51,36 @@ async def receive_mineru_callback(
             )
         )
         if should_enqueue and runtime.document_job_task_queue is not None:
+            from app.domains.document_jobs.execution import (
+                build_document_job_task_id,
+                enqueue_with_task_id,
+            )
+            next_task_id = build_document_job_task_id(document_job.id, generation=document_job.retry_count)
             try:
-                runtime.document_job_task_queue.enqueue(document_job.id, trace_id=trace_id, run_inline=False)
+                runtime.document_job_repository.update_document_job_if_current(
+                    document_job.id,
+                    allowed_statuses={document_job.status},
+                    allowed_stages={document_job.stage},
+                    expected_retry_count=document_job.retry_count,
+                    keep_stage_lease=True,
+                    dispatched_task_id=next_task_id,
+                )
+            except Exception as record_exc:
+                logger.warning(
+                    "[trace_id=%s job_id=%s status=callback_record_task_id_failed error_type=%s] "
+                    "记录 MinerU 回调续投 dispatched_task_id 失败，将继续按唯一 task_id 投递。",
+                    trace_id,
+                    document_job.id,
+                    type(record_exc).__name__,
+                )
+            try:
+                enqueue_with_task_id(
+                    runtime.document_job_task_queue,
+                    document_job.id,
+                    trace_id=trace_id,
+                    run_inline=False,
+                    task_id=next_task_id,
+                )
             except RuntimeError as exc:
                 # callback 已持久化，返回 200 避免上游重复风暴；Worker/replay 后续仍可处理。
                 logger.warning(

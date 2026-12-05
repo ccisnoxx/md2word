@@ -10,7 +10,11 @@ from uuid import uuid4
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.base_quality import fresh_quality_summary
-from app.domains.document_jobs.execution import DocumentJobTaskQueueProtocol
+from app.domains.document_jobs.execution import (
+    DocumentJobTaskQueueProtocol,
+    build_document_job_task_id,
+    enqueue_with_task_id,
+)
 from app.domains.document_jobs.models import DocumentJobMode, DocumentJobRecord
 from app.domains.document_jobs.preview_state import PreviewRetryResult
 from app.domains.document_jobs.repository import DocumentJobRepositoryProtocol
@@ -226,6 +230,13 @@ class DocumentJobSubmission:
             translation_term_set_id=translation_term_set_id,
             translation_term_version=translation_term_version,
         )
+        next_task_id = (
+            build_document_job_task_id(job.id, generation=retry_count)
+            if self.task_queue is not None
+            else None
+        )
+        if next_task_id is not None:
+            patch["dispatched_task_id"] = next_task_id
         retried = self.job_repository.retry_document_job(
             job.id,
             expected_retry_count=job.retry_count,
@@ -260,7 +271,7 @@ class DocumentJobSubmission:
         if self.task_queue is None:
             return retried
         try:
-            self.task_queue.enqueue(retried.id, trace_id=trace_id)
+            enqueue_with_task_id(self.task_queue, retried.id, trace_id=trace_id, task_id=next_task_id)
         except RuntimeError as exc:
             failed = self.dispatcher.mark_enqueue_failed(retried, str(exc), trace_id=trace_id)
             raise ApplicationError(

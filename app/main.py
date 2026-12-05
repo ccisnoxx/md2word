@@ -7,6 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import json
 import logging
+import threading
 from typing import Any
 
 from fastapi import FastAPI
@@ -41,8 +42,8 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
     """装配运行时，API 工厂显式启用目录、数据库 schema 和种子初始化。"""
 
     resolved_settings = settings or Settings()
-    _validate_runtime_guardrails(resolved_settings)
     configure_logging(resolved_settings.app_env, resolved_settings.log_format)
+    _validate_runtime_guardrails(resolved_settings)
     system_logger = logging.getLogger("system")
     unknown_env_vars = detect_unknown_env_vars()
     if unknown_env_vars:
@@ -133,6 +134,7 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
         secret_resolver=observability.secret_resolver,
         login_rate_limiter=platform.login_rate_limiter,
         translation_batch_task_queue=pipeline.translation_batch_task_queue,
+        job_event_failure_tracker=pipeline.job_event_failure_tracker,
     )
 
 
@@ -145,8 +147,12 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         recovery_service = app.state.runtime.document_job_recovery_service
-        recovery_mode = app.state.runtime.settings.startup_recovery_mode
-        recovery_task: asyncio.Task[Any] | None = None
+        recovery_settings = app.state.runtime.settings
+        recovery_mode = recovery_settings.startup_recovery_mode
+        recovery_stop_event: threading.Event | None = None
+        recovery_thread: threading.Thread | None = None
+        periodic_stop_event: threading.Event | None = None
+        periodic_thread: threading.Thread | None = None
 
         try:
             if recovery_mode == "disabled":
@@ -159,21 +165,76 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
                     trace_id="startup",
                 )
             else:
-                async def _run_background_recovery() -> None:
-                    await asyncio.to_thread(
-                        recovery_service.run_startup_recovery,
+                recovery_stop_event = threading.Event()
+
+                def _run_background_recovery() -> None:
+                    recovery_service.run_startup_recovery(
                         trace_id="startup",
+                        stop_event=recovery_stop_event,
                     )
 
-                recovery_task = asyncio.create_task(_run_background_recovery())
-                app.state.startup_recovery_task = recovery_task
+                recovery_thread = threading.Thread(
+                    target=_run_background_recovery,
+                    name="md2word-startup-recovery",
+                    daemon=True,
+                )
+                app.state.startup_recovery_stop_event = recovery_stop_event
+                app.state.startup_recovery_thread = recovery_thread
+                recovery_thread.start()
+
+            # 仅在生产/异步 Celery 后端且未禁用启动恢复与周期扫尾时启动低频守护线程，避免单测 eager 干扰。
+            from app.domains.document_jobs.recovery import is_periodic_recovery_sweep_active
+
+            if is_periodic_recovery_sweep_active(recovery_settings):
+                periodic_stop_event = threading.Event()
+                sweep_interval = recovery_settings.periodic_recovery_sweep_interval_seconds
+
+                def _run_periodic_recovery_loop() -> None:
+                    from uuid import uuid4
+
+                    while not periodic_stop_event.wait(sweep_interval):
+                        try:
+                            recovery_service.run_periodic_recovery_sweep(
+                                trace_id=f"periodic-{uuid4().hex[:8]}",
+                                stop_event=periodic_stop_event,
+                            )
+                        except Exception:
+                            logging.getLogger("system").exception(
+                                "[document_jobs_recovery=periodic_sweep status=loop_error] 周期扫尾循环发生未预期异常。"
+                            )
+
+                periodic_thread = threading.Thread(
+                    target=_run_periodic_recovery_loop,
+                    name="md2word-periodic-recovery-sweeper",
+                    daemon=True,
+                )
+                app.state.periodic_recovery_stop_event = periodic_stop_event
+                app.state.periodic_recovery_thread = periodic_thread
+                periodic_thread.start()
 
             yield
         finally:
-            if recovery_task is not None and not recovery_task.done():
-                recovery_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await recovery_task
+            if recovery_stop_event is not None:
+                recovery_stop_event.set()
+            if periodic_stop_event is not None:
+                periodic_stop_event.set()
+            shutdown_timeout = recovery_settings.startup_recovery_shutdown_timeout_seconds
+            if recovery_thread is not None and recovery_thread.is_alive():
+                await asyncio.to_thread(recovery_thread.join, shutdown_timeout)
+                if recovery_thread.is_alive():
+                    logging.getLogger("system").warning(
+                        "[startup_recovery=shutdown status=timeout timeout_seconds=%s] "
+                        "后台启动恢复线程未在停机宽限期内退出，将继续释放运行时资源。",
+                        shutdown_timeout,
+                    )
+            if periodic_thread is not None and periodic_thread.is_alive():
+                await asyncio.to_thread(periodic_thread.join, shutdown_timeout)
+                if periodic_thread.is_alive():
+                    logging.getLogger("system").warning(
+                        "[periodic_recovery_sweep=shutdown status=timeout timeout_seconds=%s] "
+                        "后台周期扫尾线程未在停机宽限期内退出，将继续释放运行时资源。",
+                        shutdown_timeout,
+                    )
             if owns_runtime:
                 app.state.runtime.close()
 

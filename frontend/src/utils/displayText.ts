@@ -107,6 +107,7 @@ export function readinessCodeText(code: string): string {
     document_job_callback_failed_messages_present: "存在失败的文档任务 callback message",
     document_job_callback_oldest_replayable_stale: "存在长时间未处理的文档任务 callback message",
     document_job_callback_replayable_messages_present: "存在可重放的文档任务 callback message",
+    document_job_event_write_failures_present: "文档任务事件写入存在降级失败（已隔离保护主状态）",
     document_jobs_metadata_store_not_mysql: "生产门禁下文档任务元数据存储必须使用 MySQL",
     document_jobs_stale_running_present: "存在长时间未更新的文档任务",
     document_jobs_timed_out_present: "存在已超时的文档任务",

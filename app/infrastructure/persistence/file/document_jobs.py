@@ -20,19 +20,41 @@ from app.domains.document_jobs.publication import (
 from app.domains.document_jobs.review import (
     REVIEW_ENVELOPE, ReviewEvidenceSnapshot, ReviewRecord, ReviewSubmission, decode_file_history, validate_history, submit_review,
 )
+from app.domains.document_jobs.callback_state import (
+    TerminalCallbackStatus,
+    claim_callback_message_state,
+    finish_callback_message_state,
+    release_callback_message_lease_state,
+)
 from app.domains.document_jobs.models import (
     DocumentJobCallbackMessage,
     DocumentJobEventRecord,
     DocumentJobRecord,
+    DocumentJobStageLeaseSubphase,
     DocumentJobTranslationBatchRecord,
+)
+from app.domains.document_jobs.stage_lease import (
+    StageLeaseClaimResult,
+    claim_stage_lease,
+    merge_stage_lease_payload,
+    release_stage_lease,
+    renew_stage_lease,
+    to_utc,
 )
 from app.domains.document_jobs.delivery_state import backfill_document_job_state_payload
 from app.domains.document_jobs.list_query import DocumentJobListQuery, DocumentJobListResult, query_document_job_records
 from app.domains.document_jobs.table_evidence import table_evidence_snapshot_values
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureTracker,
+    record_job_event_write_failure,
+)
 from app.domains.document_jobs.repository import (
+    PendingJobEvents,
     TranslationBatchTreeInvalidError,
+    UNSET_EXPECTED_FIELD,
     reduce_translation_batch_generation,
     reducer_blocks_result_promotion,
+    resolve_pending_job_events,
     translation_plan_record,
     validate_expected_root_plans_or_raise,
     validate_translation_batch_tree_or_raise,
@@ -53,6 +75,33 @@ class FileDocumentJobRepository:
 
     def __init__(self, backend: FilePersistenceBackend) -> None:
         self.backend = backend
+        self._event_failure_tracker: JobEventFailureTracker | None = None
+
+    def bind_event_failure_tracker(self, tracker: JobEventFailureTracker | None) -> None:
+        """绑定进程内事件写入失败跟踪器，供双文件顺序追加降级上报。"""
+
+        self._event_failure_tracker = tracker
+
+    def _append_resolved_events(
+        self,
+        job_id: str,
+        events: tuple[DocumentJobEventRecord, ...],
+    ) -> None:
+        if not events:
+            return
+        events_path = self.backend.document_jobs_dir / job_id / "events.jsonl"
+        for event in events:
+            try:
+                self.backend.append_json_line(events_path, event.model_dump_json())
+            except Exception as exc:
+                record_job_event_write_failure(
+                    self._event_failure_tracker,
+                    exc,
+                    job_id=job_id,
+                    stage=event.stage,
+                    event_type=event.event_type,
+                    trace_id=event.trace_id,
+                )
 
     def create_document_job(self, record: DocumentJobRecord) -> DocumentJobRecord:
         with record_lock(self.backend.document_jobs_dir / record.id / "job.lock"):
@@ -149,12 +198,50 @@ class FileDocumentJobRepository:
         return dict(sorted(counts.items()))
 
     def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]:
+        """仅返回未归档活跃任务与待结算 canceled 任务，剔除历史已结算 canceled。"""
+
         return [
             job
             for job in self.list_document_jobs()
             if (job.archived_at is None and job.status in {"pending", "queued", "running"})
-            or job.status == "canceled"
+            or (
+                job.status == "canceled"
+                and job.cancellation_settlement is not None
+                and job.cancellation_settlement.state == "pending_settlement"
+            )
         ]
+
+    def find_shared_document_file_ids(
+        self,
+        files: Sequence[DocumentFileRecord],
+        *,
+        exclude_job_id: str,
+    ) -> set[str]:
+        """两步法检测仍被其他未删除任务引用的文件集合，消除任务删除中的 O(F×J) 重复扫描。"""
+
+        if not files:
+            return set()
+        shared: set[str] = set()
+        files_by_other_job: dict[str, list[str]] = {}
+        for file in files:
+            if file.job_id and file.job_id != exclude_job_id:
+                files_by_other_job.setdefault(file.job_id, []).append(file.id)
+        for other_job_id, file_ids in files_by_other_job.items():
+            other_job = self.get_document_job(other_job_id)
+            if other_job is not None and other_job.effective_deletion_state != "deleted":
+                shared.update(file_ids)
+        remaining = {file.id for file in files if file.id not in shared}
+        if not remaining:
+            return shared
+        for other_job in self.list_document_jobs():
+            if other_job.id == exclude_job_id or other_job.effective_deletion_state == "deleted":
+                continue
+            if other_job.source_file_id in remaining:
+                shared.add(other_job.source_file_id)
+                remaining.discard(other_job.source_file_id)
+                if not remaining:
+                    break
+        return shared
 
     def list_document_jobs(self) -> list[DocumentJobRecord]:
         records: list[DocumentJobRecord] = []
@@ -182,6 +269,9 @@ class FileDocumentJobRepository:
         expected_retry_count: int | None = None, expected_document_ir_file_id: str | None = None,
         require_no_prepared_result: bool = False, expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
+        pending_events: PendingJobEvents = (),
+        expected_stage_lease_token: str | None = None,
+        keep_stage_lease: bool = False,
         **patch: Any,
     ) -> DocumentJobRecord | None:
         ensure_generation_ledger_not_patched(patch)
@@ -190,21 +280,118 @@ class FileDocumentJobRepository:
                                    expected_retry_count=expected_retry_count,
                                    expected_document_ir_file_id=expected_document_ir_file_id,
                                    require_no_prepared_result=require_no_prepared_result,
-                                   expected_prepared_result_file_id=expected_prepared_result_file_id):
+                                   expected_prepared_result_file_id=expected_prepared_result_file_id,
+                                   expected_stage_lease_token=expected_stage_lease_token):
                 return None
             if patch.get("status") == "succeeded" and existing.timeout_at is not None and existing.timeout_at <= utc_now():
                 return None
-            updated = patched_job(existing, patch, preview_contribution=preview_contribution)
+            updated = patched_job(
+                existing,
+                patch,
+                preview_contribution=preview_contribution,
+                keep_stage_lease=keep_stage_lease,
+            )
+            # 先在内存中构造完事件再写 job.json，避免回调异常留下主记录已更新但未完成事件解析的不一致。
+            events = resolve_pending_job_events(pending_events, updated)
             self._write_job(connection, updated)
+            self._append_resolved_events(updated.id, events)
+            return updated
+
+    def _write_stage_lease_payload(
+        self,
+        job_id: str,
+        raw_payload: dict[str, Any],
+        updated: DocumentJobRecord,
+    ) -> None:
+        self.backend.write_json(
+            self.backend.document_jobs_dir / job_id / "job.json",
+            merge_stage_lease_payload(raw_payload, updated),
+        )
+
+    def claim_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str | None = None,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> StageLeaseClaimResult:
+        with self._locked_payload(job_id) as (_connection, raw_payload):
+            existing = hydrate_job_from_payload(raw_payload)
+            result = claim_stage_lease(
+                existing,
+                expected_generation=expected_generation,
+                allowed_stages=allowed_stages,
+                subphase=subphase,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                ttl_seconds=ttl_seconds,
+                now=now,
+            )
+            if result.acquired:
+                self._write_stage_lease_payload(job_id, raw_payload, result.job)
+            return result
+
+    def renew_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> DocumentJobRecord | None:
+        with self._locked_payload(job_id) as (_connection, raw_payload):
+            existing = hydrate_job_from_payload(raw_payload)
+            updated = renew_stage_lease(
+                existing,
+                expected_generation=expected_generation,
+                allowed_stages=allowed_stages,
+                subphase=subphase,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                ttl_seconds=ttl_seconds,
+                now=now,
+            )
+            if updated is not None:
+                self._write_stage_lease_payload(job_id, raw_payload, updated)
+            return updated
+
+    def release_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_token: str,
+    ) -> DocumentJobRecord | None:
+        with self._locked_payload(job_id) as (_connection, raw_payload):
+            existing = hydrate_job_from_payload(raw_payload)
+            updated = release_stage_lease(
+                existing,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+            )
+            if updated is not None:
+                self._write_stage_lease_payload(job_id, raw_payload, updated)
             return updated
 
     def prepare_document_job_result(
         self, job_id: str, *, expected_retry_count: int, expected_document_ir_file_id: str,
         candidate: DocumentFileRecord,
+        expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord | None:
         with self._locked_job(job_id) as (connection, existing):
             updated = prepare_result(existing, expected_retry_count=expected_retry_count,
-                                     expected_document_ir_file_id=expected_document_ir_file_id, candidate=candidate)
+                                     expected_document_ir_file_id=expected_document_ir_file_id,
+                                     candidate=candidate,
+                                     expected_stage_lease_token=expected_stage_lease_token)
             if updated is not None:
                 self._write_job(connection, updated)
             return updated
@@ -290,11 +477,19 @@ class FileDocumentJobRepository:
                 self.backend.write_json(self.backend.document_jobs_dir / job_id / "job.json", updated)
             return changed
 
-    def update_document_job(self, job_id: str, **patch: Any) -> DocumentJobRecord:
+    def update_document_job(
+        self,
+        job_id: str,
+        *,
+        pending_events: PendingJobEvents = (),
+        **patch: Any,
+    ) -> DocumentJobRecord:
         ensure_generation_ledger_not_patched(patch)
         with self._locked_job(job_id) as (connection, existing):
             updated = patched_job(existing, patch)
+            events = resolve_pending_job_events(pending_events, updated)
             self._write_job(connection, updated)
+            self._append_resolved_events(updated.id, events)
             return updated
 
 
@@ -456,11 +651,12 @@ class FileDocumentJobCallbackMessageStore:
         self,
         message: DocumentJobCallbackMessage,
     ) -> tuple[DocumentJobCallbackMessage, bool]:
-        existing = self._get_by_dedupe_key(message.dedupe_key)
-        if existing is not None:
-            return existing, False
-        self._write_message(message)
-        return message, True
+        with record_lock(self.backend.document_job_callback_messages_dir / "_dedupe.lock"):
+            existing = self._get_by_dedupe_key(message.dedupe_key)
+            if existing is not None:
+                return existing, False
+            self._write_message(message)
+            return message, True
 
     def get_callback_message(self, message_id: str) -> DocumentJobCallbackMessage | None:
         path = self.backend.document_job_callback_messages_dir / f"{message_id}.json"
@@ -496,31 +692,67 @@ class FileDocumentJobCallbackMessageStore:
         self,
         message_id: str,
         *,
-        attempts: int,
+        attempts: int | None = None,
         lease_owner: str | None,
+        lease_token: str | None = None,
         leased_at: Any,
         lease_expires_at: Any,
         updated_at: Any,
+        now: Any | None = None,
     ) -> DocumentJobCallbackMessage | None:
-        message = self.get_callback_message(message_id)
-        if message is None:
-            raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
-        if message.status not in {"pending", "running"}:
-            return None
-        return self._update_message(
-            message,
-            status="running",
-            attempts=attempts,
-            lease_owner=lease_owner,
-            leased_at=leased_at,
-            lease_expires_at=lease_expires_at,
-            error_code=None,
-            error_message=None,
-            updated_at=updated_at,
+        return self._transition_message(
+            message_id,
+            lambda current: claim_callback_message_state(
+                current,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                leased_at=leased_at,
+                lease_expires_at=lease_expires_at,
+                updated_at=updated_at,
+                now=now,
+                explicit_attempts=attempts,
+            ),
         )
 
-    def mark_callback_message_processed(self, message_id: str, *, updated_at: Any) -> DocumentJobCallbackMessage:
-        return self._update_message_by_id(message_id, status="processed", updated_at=updated_at)
+    def release_callback_message_lease(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._transition_message(
+            message_id,
+            lambda current: release_callback_message_lease_state(
+                current,
+                updated_at=updated_at,
+                expected_lease_owner=expected_lease_owner,
+                expected_lease_token=expected_lease_token,
+                expected_attempts=expected_attempts,
+            ),
+        )
+
+    def mark_callback_message_processed(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
+            message_id,
+            target_status="processed",
+            updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
+        )
 
     def mark_callback_message_failed(
         self,
@@ -529,16 +761,21 @@ class FileDocumentJobCallbackMessageStore:
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage:
-        return self._update_message_by_id(
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
             message_id,
-            status="failed",
+            target_status="failed",
             error_code=error_code,
             error_message=error_message,
-            lease_owner=None,
-            leased_at=None,
-            lease_expires_at=None,
             updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
         )
 
     def mark_callback_message_ignored(
@@ -548,16 +785,25 @@ class FileDocumentJobCallbackMessageStore:
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage:
-        return self._update_message_by_id(
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
             message_id,
-            status="ignored",
+            target_status="ignored",
             error_code=error_code,
             error_message=error_message,
-            lease_owner=None,
-            leased_at=None,
-            lease_expires_at=None,
             updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
+            require_expired_lease_if_running=require_expired_lease_if_running,
+            now=now,
         )
 
     def count_callback_messages_by_status(self, job_id: str | None = None) -> dict[str, int]:
@@ -573,16 +819,55 @@ class FileDocumentJobCallbackMessageStore:
                 return message
         return None
 
-    def _update_message_by_id(self, message_id: str, **patch: Any) -> DocumentJobCallbackMessage:
-        message = self.get_callback_message(message_id)
-        if message is None:
-            raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
-        return self._update_message(message, **patch)
+    def _finish_message(
+        self,
+        message_id: str,
+        *,
+        target_status: TerminalCallbackStatus,
+        updated_at: Any,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._transition_message(
+            message_id,
+            lambda current: finish_callback_message_state(
+                current,
+                target_status=target_status,
+                updated_at=updated_at,
+                error_code=error_code,
+                error_message=error_message,
+                expected_lease_owner=expected_lease_owner,
+                expected_lease_token=expected_lease_token,
+                expected_attempts=expected_attempts,
+                allowed_statuses=allowed_statuses,
+                require_expired_lease_if_running=require_expired_lease_if_running,
+                now=now,
+            ),
+        )
 
-    def _update_message(self, message: DocumentJobCallbackMessage, **patch: Any) -> DocumentJobCallbackMessage:
-        updated = DocumentJobCallbackMessage.model_validate(message.model_copy(update=patch).model_dump(mode="python"))
-        self._write_message(updated)
-        return updated
+    def _transition_message(
+        self,
+        message_id: str,
+        transition: Any,
+    ) -> DocumentJobCallbackMessage | None:
+        """在独立稳定旁路锁内原子读取、核验并替换 callback JSON 文件。"""
+
+        lock_path = self.backend.document_job_callback_messages_dir / f"{message_id}.lock"
+        with record_lock(lock_path):
+            current = self.get_callback_message(message_id)
+            if current is None:
+                raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
+            updated = transition(current)
+            if updated is None:
+                return None
+            self._write_message(updated)
+            return updated
 
     def _write_message(self, message: DocumentJobCallbackMessage) -> None:
         self.backend.write_json(
@@ -704,6 +989,7 @@ class FileDocumentJobTranslationBatchRepository:
         expected_attempt_count: int,
         provider_call_budget: int,
         expected_plans: Sequence[Any],
+        dispatched_task_id: str | None = None,
     ) -> DocumentJobTranslationBatchRecord | None:
         existing = self.get_translation_batch(batch_id)
         if existing is None:
@@ -735,9 +1021,11 @@ class FileDocumentJobTranslationBatchRepository:
                 or sum(max(0, item.attempt_count) for item in batches) >= provider_call_budget
             ):
                 return None
+            now = utc_now()
             updated = self._updated_record(current, {
                 "status": "queued", "lease_owner": None, "leased_at": None,
-                "lease_expires_at": None,
+                "lease_expires_at": None, "dispatched_task_id": dispatched_task_id,
+                "updated_at": now,
             })
             self._write_record(updated)
             return updated
@@ -962,6 +1250,8 @@ class FileDocumentJobTranslationBatchRepository:
         expected_generation: int,
         expected_attempt_count: int | None = None,
         expected_lease_owner: str | None = None,
+        expected_dispatched_task_id: Any = UNSET_EXPECTED_FIELD,
+        require_updated_before: datetime | None = None,
         expected_job_id: str | None = None,
         expected_job_status: set[str] | None = None,
         expected_job_stages: set[str] | None = None,
@@ -990,6 +1280,14 @@ class FileDocumentJobTranslationBatchRepository:
                 or current.status not in allowed_statuses
                 or (expected_attempt_count is not None and current.attempt_count != expected_attempt_count)
                 or (expected_lease_owner is not None and current.lease_owner != expected_lease_owner)
+                or (
+                    expected_dispatched_task_id is not UNSET_EXPECTED_FIELD
+                    and current.dispatched_task_id != expected_dispatched_task_id
+                )
+                or (
+                    require_updated_before is not None
+                    and to_utc(current.updated_at) > to_utc(require_updated_before)
+                )
             ):
                 return None
             if expected_plans is not None:

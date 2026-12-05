@@ -21,6 +21,7 @@ from app.core.config import Settings
 from app.domains.document_jobs.delivery_state import (
     DOCUMENT_JOB_STATE_FIELDS,
     backfill_document_job_state_payload,
+    document_job_index_columns,
     document_job_state_columns,
 )
 from app.domains.document_jobs.models import DocumentJobRecord
@@ -33,11 +34,21 @@ from app.infrastructure.persistence.mysql.document_jobs import MysqlDocumentJobR
 from app.infrastructure.persistence.mysql.schema import MYSQL_SCHEMA_COLUMN_MAINTENANCE
 from app.infrastructure.persistence.sqlite.backend import SqlitePersistenceBackend
 from app.infrastructure.persistence.sqlite.document_jobs import SqliteDocumentJobRepository
-from app.infrastructure.persistence.sqlite.schema import DOCUMENT_JOB_LIST_QUERY_COLUMNS, DOCUMENT_JOB_STATE_COLUMNS
+from app.infrastructure.persistence.sqlite.schema import (
+    DOCUMENT_JOB_INDEX_COLUMNS,
+    DOCUMENT_JOB_LIST_QUERY_COLUMNS,
+    DOCUMENT_JOB_STATE_COLUMNS,
+)
 
 
 STATE_COLUMNS = tuple(name for name, _ in DOCUMENT_JOB_STATE_COLUMNS)
-SCHEMA_COLUMNS = STATE_COLUMNS + tuple(name for name, _ in DOCUMENT_JOB_LIST_QUERY_COLUMNS)
+INDEX_COLUMNS = tuple(name for name, _ in DOCUMENT_JOB_INDEX_COLUMNS)
+# 保持 STATE_COLUMNS 在前（quality_status 首位、review_status 次位），确保增量补列与断点顺序不变。
+SCHEMA_COLUMNS = (
+    STATE_COLUMNS
+    + tuple(name for name, _ in DOCUMENT_JOB_LIST_QUERY_COLUMNS)
+    + INDEX_COLUMNS
+)
 BASE_COLUMNS = {"job_id", "payload", "created_at", "updated_at"}
 SAFE_JOB_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 
@@ -101,10 +112,14 @@ def _schema_columns(connection: Any, backend: str) -> set[str]:
 
 
 def _apply_schema(connection: Any, backend: str, missing: list[str], added: list[str]) -> None:
-    definitions = dict((*DOCUMENT_JOB_STATE_COLUMNS, *DOCUMENT_JOB_LIST_QUERY_COLUMNS)) if backend == "database" else {
-        name: definition for table, name, definition in MYSQL_SCHEMA_COLUMN_MAINTENANCE
-        if table == "document_jobs"
-    }
+    definitions = (
+        dict((*DOCUMENT_JOB_STATE_COLUMNS, *DOCUMENT_JOB_LIST_QUERY_COLUMNS, *DOCUMENT_JOB_INDEX_COLUMNS))
+        if backend == "database"
+        else {
+            name: definition for table, name, definition in MYSQL_SCHEMA_COLUMN_MAINTENANCE
+            if table == "document_jobs"
+        }
+    )
     for name in missing:
         definition = f"{name} {definitions[name]}" if backend == "database" else definitions[name]
         statement = f"ALTER TABLE document_jobs ADD COLUMN {definition}"
@@ -119,7 +134,7 @@ def _apply_schema(connection: Any, backend: str, missing: list[str], added: list
 
 
 def _sql_batch(connection: Any, backend: str, columns: set[str], after: str, limit: int) -> list[Any]:
-    selected = ", ".join(("job_id", "payload", *(name for name in STATE_COLUMNS if name in columns)))
+    selected = ", ".join(("job_id", "payload", *(name for name in (*STATE_COLUMNS, *INDEX_COLUMNS) if name in columns)))
     marker = "?" if backend == "database" else "%s"
     query = (f"SELECT {selected} FROM document_jobs WHERE job_id > {marker} "
              f"ORDER BY job_id LIMIT {marker}")
@@ -141,9 +156,14 @@ def _payload_and_differences(row: Any, columns: set[str], report: dict[str, Any]
     if missing:
         report["payload_missing"].append({"job_id": row["job_id"], "fields": missing})
         report["missing_field_count"] += len(missing)
-    expected = document_job_state_columns(DocumentJobRecord.model_validate(updated))
+    validated = DocumentJobRecord.model_validate(updated)
+    expected_state = document_job_state_columns(validated)
+    expected_index = document_job_index_columns(validated)
     mismatches = []
-    for name, value in zip(STATE_COLUMNS, expected, strict=True):
+    for name, value in (
+        *zip(STATE_COLUMNS, expected_state, strict=True),
+        *zip(INDEX_COLUMNS, expected_index, strict=True),
+    ):
         if name not in columns:
             continue
         actual = row[name]
@@ -155,6 +175,9 @@ def _payload_and_differences(row: Any, columns: set[str], report: dict[str, Any]
                 )
             except (ValueError, TypeError):
                 equal = False
+        elif name == "archived":
+            # 严格校验整型/布尔，防止 None 或字符串 "0"/"bad" 触发 TypeError 误归类或误判匹配。
+            equal = isinstance(actual, int) and int(actual) == value
         else:
             equal = actual == value
         if not equal:

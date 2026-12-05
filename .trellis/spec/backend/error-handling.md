@@ -289,8 +289,8 @@ Do not add broad silent `except Exception` blocks that hide errors. If an except
 
 - first-valid-receipt选定/完成的当前代、最终IR或receipt条件不符，是正常竞争失效：返回最新权威任务，不伪造oss_failed或成功事件。
 - receipt前候选的迟到异常按本次实际阶段定位，并原子要求槽位仍空；不能重新读取另一调用的current.stage后将其流程标failed。receipt后收尾错误必须匹配选定file ID。
-- 阶段helper成功CAS后若事件追加、翻译计划或资源准备失败，由该owner持本次CAS返回的新快照收尾，并让调用者先检查返回状态再继续Provider、claim或文件副作用。不能只依赖外层尚未更新的旧快照，也不能用无条件最新阶段绕开条件失败保护。定向证据见`test_document_job_execution_stages.py`的首次准备失败与post-transition事件故障用例；持续事件存储故障不因此获得事务/outbox保证。
-- 条件失败收尾可以返回另一调用的权威新代记录。batch调用者在阶段helper返回后、claim之前，必须同时复查`job.retry_count == batch.job_retry_count == batch.generation`，再检查状态/阶段；不能把新代任务快照用于旧代Provider或审计。该局部复查不承诺消除所有外部调用期间的并发换代，既有返回后generation保护仍须保留。
+- 阶段 helper 成功 CAS 推进后，关键事件在 MySQL/SQLite 同一短事务内经 `SAVEPOINT sp_job_events` 原子写入（File 后端在 `job.lock` 内异常隔离追加）；所有外围/非事务 `record_event()`（含执行、预览、恢复与用例层复核事件）统一隔离写入异常，输出脱敏 `system` 错误日志、递增 `JobEventFailureTracker` 并返回 `bool`，**严禁因 `job_events` 故障把已提交的业务阶段、成品、复核状态或兜底失败反杀为 `failed` 或 HTTP 500**（`recovery.execute_replay()` 仅在事件写入返回 `True` 时递增 `recovery_events_written`）。定向证据见 `tests/test_document_job_event_consistency.py`、`tests/test_document_job_execution_stages.py` 与 `tests/test_document_job_delivery_state_api.py`。
+- 阶段推进或条件失败收尾可以返回另一调用的权威新代记录。batch 调用者在阶段 helper 返回后、claim 之前，必须同时复查 `job.retry_count == batch.job_retry_count == batch.generation`，再检查状态/阶段；不能把新代任务快照用于旧代 Provider 或审计。该局部复查不承诺消除所有外部调用期间的并发换代，既有返回后 generation 保护仍须保留。
 - 对象写入、legacy完整性/checksum、候选descriptor冲突、到期/删除后的物化错误按uploading/oss_failed失败关闭，保留receipt/候选及审计，不换同代结果以掩盖损坏。
 - 真正任务timeout仍使用document_job_timeout；取消或超时先赢时，后续结果完成不得复活终态。retry提交发现状态/代数已变继续返回既有409 conflict。
 - 具体流程和局部原子持久化保证分别由document-job-mode-contract.md §8、database-guidelines.md的DocumentJob结果登记章节定义；本节不复制结果状态机。

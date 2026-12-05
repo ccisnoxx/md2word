@@ -27,6 +27,7 @@ MANAGED_TEMP_DIR_PREFIXES: tuple[str, ...] = (
     "pdf_upload_validate_",
     "word-preview-",
     "word-page-observe-",
+    "md2word-img-archive-",
 )
 
 _MAX_REPORTED_CANDIDATES = 200

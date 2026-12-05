@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import logging
 import os
 from pathlib import Path
 import tempfile
 from threading import Lock
 from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
@@ -27,6 +31,9 @@ from app.domains.files.cleanup_history import (
     FileRetentionCleanupRunHistoryService,
 )
 from app.domains.files.cleanup_lock import (
+    FILE_CLEANUP_EXECUTION_LOCK_TTL_SECONDS,
+    FILE_ORPHAN_RECONCILIATION_EXECUTE_LOCK_NAME,
+    FILE_RETENTION_CLEANUP_EXECUTE_LOCK_NAME,
     FileRetentionCleanupLockConflict,
     FileRetentionCleanupLockRecord,
     FileRetentionCleanupLockService,
@@ -109,9 +116,35 @@ from app.domains.files.scheduled_cleanup import FileRetentionCleanupReadonlyRepo
 from app.core.runtime import AppRuntime
 
 
+class _KeyedLockPool:
+    """按 file_id 隔离进程内上传同步段，避免不同文件上传互相串行阻塞并在引用归零时回收锁对象。"""
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._entries: dict[str, tuple[Lock, int]] = {}
+
+    @contextmanager
+    def acquire(self, key: str) -> Iterator[None]:
+        with self._guard:
+            lock, refcount = self._entries.get(key, (None, 0))
+            if lock is None:
+                lock = Lock()
+            self._entries[key] = (lock, refcount + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                current_lock, current_refcount = self._entries[key]
+                if current_refcount <= 1:
+                    self._entries.pop(key, None)
+                else:
+                    self._entries[key] = (current_lock, current_refcount - 1)
+
+
 router = APIRouter(prefix="/files", tags=["files"])
-# 保留此路由原有的进程内同步段串行边界；工作线程等待锁，不阻塞事件循环，也不提供跨进程互斥。
-_upload_content_lock = Lock()
+# 按 file_id 保持单进程内上传与审计同步段串行边界；不同 file_id 可并行执行，不阻塞事件循环，不提供跨进程互斥。
+_upload_content_locks = _KeyedLockPool()
 
 
 @router.post("/upload-url", response_model=FileUploadUrlResponse, status_code=status.HTTP_201_CREATED)
@@ -204,31 +237,43 @@ def mark_file_retention_expired(
 ) -> FileRetentionPlanResponse:
     """把当前过期候选标记为 expired；不删除本地文件或对象存储对象。"""
 
-    planner = _retention_planner(runtime)
-    preflight_plan = planner.build_plan()
-    planner.mark_expired(now=preflight_plan.generated_at)
-    plan = planner.build_plan(now=preflight_plan.generated_at)
-    previous_statuses = {candidate.file_id: candidate.status for candidate in preflight_plan.candidates}
-    # 按实际状态变化汇总，包含结果协议 pending 候选，普通待上传源文件仍不计入。
-    marked_file_ids = [
-        candidate.file_id
-        for candidate in plan.candidates
-        if candidate.status == "expired"
-        and previous_statuses.get(candidate.file_id) in {"pending_upload", "uploaded"}
-    ]
-    runtime.audit_service.record(
-        actor=_actor_from_user(user),
-        action="file.retention_mark_expired",
-        target_type="document_file_retention",
-        target_id="document_files",
-        reason=f"marked={len(marked_file_ids)} candidates={len(preflight_plan.candidates)}",
+    # 与 delete-expired / cleanup-runs/execute 共享清理执行分布式锁，防并发踩踏。
+
+    lock_service, lock = _acquire_execution_lock(
+        runtime,
+        lock_name=FILE_RETENTION_CLEANUP_EXECUTE_LOCK_NAME,
+        action="mark_expired",
+        user=user,
         trace_id=trace_id,
     )
-    return _build_file_retention_plan_response(
-        plan,
-        action_mode="mark_expired",
-        marked_file_ids=marked_file_ids,
-    )
+    try:
+        planner = _retention_planner(runtime)
+        preflight_plan = planner.build_plan()
+        planner.mark_expired(now=preflight_plan.generated_at)
+        plan = planner.build_plan(now=preflight_plan.generated_at)
+        previous_statuses = {candidate.file_id: candidate.status for candidate in preflight_plan.candidates}
+        # 按实际状态变化汇总，包含结果协议 pending 候选，普通待上传源文件仍不计入。
+        marked_file_ids = [
+            candidate.file_id
+            for candidate in plan.candidates
+            if candidate.status == "expired"
+            and previous_statuses.get(candidate.file_id) in {"pending_upload", "uploaded"}
+        ]
+        runtime.audit_service.record(
+            actor=_actor_from_user(user),
+            action="file.retention_mark_expired",
+            target_type="document_file_retention",
+            target_id="document_files",
+            reason=f"marked={len(marked_file_ids)} candidates={len(preflight_plan.candidates)}",
+            trace_id=trace_id,
+        )
+        return _build_file_retention_plan_response(
+            plan,
+            action_mode="mark_expired",
+            marked_file_ids=marked_file_ids,
+        )
+    finally:
+        _release_cleanup_lock_quietly(lock_service, lock, allow_expired=True)
 
 
 @router.get("/retention/policies", response_model=FileRetentionPolicyListResponse)
@@ -519,20 +564,32 @@ def execute_file_retention_physical_delete(
 ) -> FileRetentionDeleteResponse:
     """执行 selected expired 文件物理删除，并保留 metadata 追溯信息。"""
 
-    report = runtime.file_upload_service.execute_retention_physical_delete(
-        payload.file_ids,
-        reason=payload.reason,
-        confirmation=payload.confirmation,
-    )
-    runtime.audit_service.record(
-        actor=_actor_from_user(user),
-        action="file.retention_physical_delete",
-        target_type="document_file_retention",
-        target_id="document_files",
-        reason=_build_retention_delete_audit_reason(payload.reason, report),
+    # 与 mark-expired / cleanup-runs/execute 共享清理执行分布式锁，防并发争用。
+
+    lock_service, lock = _acquire_execution_lock(
+        runtime,
+        lock_name=FILE_RETENTION_CLEANUP_EXECUTE_LOCK_NAME,
+        action="delete_expired",
+        user=user,
         trace_id=trace_id,
     )
-    return _build_file_retention_delete_response(report)
+    try:
+        report = runtime.file_upload_service.execute_retention_physical_delete(
+            payload.file_ids,
+            reason=payload.reason,
+            confirmation=payload.confirmation,
+        )
+        runtime.audit_service.record(
+            actor=_actor_from_user(user),
+            action="file.retention_physical_delete",
+            target_type="document_file_retention",
+            target_id="document_files",
+            reason=_build_retention_delete_audit_reason(payload.reason, report),
+            trace_id=trace_id,
+        )
+        return _build_file_retention_delete_response(report)
+    finally:
+        _release_cleanup_lock_quietly(lock_service, lock, allow_expired=True)
 
 
 @router.post("/retention/cleanup-runs/preview", response_model=FileRetentionCleanupRunResponse)
@@ -569,89 +626,101 @@ def execute_file_retention_cleanup_run(
 ) -> FileRetentionCleanupRunResponse:
     """执行受控 cleanup run，内部复用 existing physical-delete safety contract。"""
 
-    service = _cleanup_run_service(runtime)
-    history_service = _cleanup_run_history_service(runtime)
+    # 持分布式清理执行锁；抢锁冲突直接返回 409 且不覆写既有 run_id 历史。
+
     if (payload.plan_id or payload.plan_signature) and not payload.run_id:
         message = "plan_id/plan_signature 需要同时携带 run_id。"
         raise ApiError(status.HTTP_400_BAD_REQUEST, "invalid_request", message)
-    if payload.run_id and history_service.get_run(payload.run_id) is None:
-        message = "cleanup run history 不存在，请重新 preview 后再执行。"
-        history_service.record_failed_execute(
-            run_id=payload.run_id,
-            file_ids=payload.file_ids,
-            max_files=payload.max_files,
-            preview_hash=payload.preview_hash,
-            reason=payload.reason,
-            error_code="cleanup_run_preview_not_found",
-            error_message=message,
-        )
-        raise ApiError(status.HTTP_409_CONFLICT, "conflict", message)
-    signed_plan_verified = False
-    if payload.run_id:
-        try:
-            signed_plan_verified = history_service.validate_execute_plan(
-                run_id=payload.run_id,
-                file_ids=payload.file_ids,
-                max_files=payload.max_files,
-                preview_hash=payload.preview_hash,
-                plan_id=payload.plan_id,
-                plan_signature=payload.plan_signature,
-            ) is not None
-        except FileRetentionCleanupPlanValidationError as exc:
-            history_service.record_failed_execute(
-                run_id=payload.run_id,
-                file_ids=payload.file_ids,
-                max_files=payload.max_files,
-                preview_hash=payload.preview_hash,
-                reason=payload.reason,
-                error_code=exc.error_code,
-                error_message=exc.message,
-            )
-            raise ApplicationError(exc.error_code if exc.category == "invalid_request" else "conflict", exc.message,
-                                   category=exc.category) from exc
-    try:
-        report = service.execute(
-            file_ids=payload.file_ids,
-            max_files=payload.max_files,
-            preview_hash=payload.preview_hash,
-            reason=payload.reason,
-            confirmation=payload.confirmation,
-            run_id=payload.run_id,
-        )
-    except ApplicationError as exc:
-        if payload.run_id:
-            history_service.record_failed_execute(
-                run_id=payload.run_id,
-                file_ids=payload.file_ids,
-                max_files=payload.max_files,
-                preview_hash=payload.preview_hash,
-                reason=payload.reason,
-                error_code=exc.code,
-                error_message=exc.message,
-            )
-        raise
-    runtime.audit_service.record(
-        actor=_actor_from_user(user),
-        action="file.retention_automated_cleanup_execute",
-        target_type="document_file_retention_cleanup_run",
-        target_id=report.run_id,
-        reason=service.audit_reason(human_reason=payload.reason, report=report),
+    lock_service, lock = _acquire_execution_lock(
+        runtime,
+        lock_name=FILE_RETENTION_CLEANUP_EXECUTE_LOCK_NAME,
+        action="cleanup_run_execute",
+        user=user,
         trace_id=trace_id,
     )
-    history_record = history_service.record_execute(
-        report,
-        reason=payload.reason,
-        audit_events_written=True,
-        signing_secret=_cleanup_plan_signing_secret(runtime),
-        signed_plan_verified=signed_plan_verified,
-    )
-    return _build_cleanup_run_response(
-        report,
-        audit_events_written=True,
-        history_recorded=True,
-        signed_plan_verified=signed_plan_verified,
-        cleanup_plan=history_record.cleanup_plan,
-    )
+    try:
+        service = _cleanup_run_service(runtime)
+        history_service = _cleanup_run_history_service(runtime)
+        if payload.run_id and history_service.get_run(payload.run_id) is None:
+            message = "cleanup run history 不存在，请重新 preview 后再执行。"
+            history_service.record_failed_execute(
+                run_id=payload.run_id,
+                file_ids=payload.file_ids,
+                max_files=payload.max_files,
+                preview_hash=payload.preview_hash,
+                reason=payload.reason,
+                error_code="cleanup_run_preview_not_found",
+                error_message=message,
+            )
+            raise ApiError(status.HTTP_409_CONFLICT, "conflict", message)
+        signed_plan_verified = False
+        if payload.run_id:
+            try:
+                signed_plan_verified = history_service.validate_execute_plan(
+                    run_id=payload.run_id,
+                    file_ids=payload.file_ids,
+                    max_files=payload.max_files,
+                    preview_hash=payload.preview_hash,
+                    plan_id=payload.plan_id,
+                    plan_signature=payload.plan_signature,
+                ) is not None
+            except FileRetentionCleanupPlanValidationError as exc:
+                history_service.record_failed_execute(
+                    run_id=payload.run_id,
+                    file_ids=payload.file_ids,
+                    max_files=payload.max_files,
+                    preview_hash=payload.preview_hash,
+                    reason=payload.reason,
+                    error_code=exc.error_code,
+                    error_message=exc.message,
+                )
+                raise ApplicationError(exc.error_code if exc.category == "invalid_request" else "conflict", exc.message,
+                                       category=exc.category) from exc
+        try:
+            report = service.execute(
+                file_ids=payload.file_ids,
+                max_files=payload.max_files,
+                preview_hash=payload.preview_hash,
+                reason=payload.reason,
+                confirmation=payload.confirmation,
+                run_id=payload.run_id,
+            )
+        except ApplicationError as exc:
+            if payload.run_id:
+                history_service.record_failed_execute(
+                    run_id=payload.run_id,
+                    file_ids=payload.file_ids,
+                    max_files=payload.max_files,
+                    preview_hash=payload.preview_hash,
+                    reason=payload.reason,
+                    error_code=exc.code,
+                    error_message=exc.message,
+                )
+            raise
+        runtime.audit_service.record(
+            actor=_actor_from_user(user),
+            action="file.retention_automated_cleanup_execute",
+            target_type="document_file_retention_cleanup_run",
+            target_id=report.run_id,
+            reason=service.audit_reason(human_reason=payload.reason, report=report),
+            trace_id=trace_id,
+        )
+        history_record = history_service.record_execute(
+            report,
+            reason=payload.reason,
+            audit_events_written=True,
+            signing_secret=_cleanup_plan_signing_secret(runtime),
+            signed_plan_verified=signed_plan_verified,
+        )
+        return _build_cleanup_run_response(
+            report,
+            audit_events_written=True,
+            history_recorded=True,
+            signed_plan_verified=signed_plan_verified,
+            cleanup_plan=history_record.cleanup_plan,
+        )
+    finally:
+        _release_cleanup_lock_quietly(lock_service, lock, allow_expired=True)
 
 
 @router.post("/retention/cleanup-runs/scheduler-dry-run", response_model=FileRetentionCleanupSchedulerDryRunResponse)
@@ -759,7 +828,7 @@ async def upload_file_content(
     def upload_and_audit() -> FileUploadResponse:
         """同步上传和审计共用一次线程池调用，避免两者之间新增取消点。"""
 
-        with _upload_content_lock:
+        with _upload_content_locks.acquire(file_id):
             record = runtime.file_upload_service.upload_authorized_content(
                 file_id=file_id,
                 user=user,
@@ -935,10 +1004,42 @@ def _cleanup_run_history_service(runtime: AppRuntime) -> FileRetentionCleanupRun
     return FileRetentionCleanupRunHistoryService(runtime.file_retention_cleanup_run_history_repository)
 
 
-def _cleanup_lock_service(runtime: AppRuntime) -> FileRetentionCleanupLockService:
-    """按 runtime 构建 cleanup lock service。"""
+def _cleanup_lock_service(
+    runtime: AppRuntime,
+    *,
+    lock_name: str | None = None,
+) -> FileRetentionCleanupLockService:
+    """按 runtime 构建 cleanup lock service，支持指定独立锁命名空间。"""
 
+    if lock_name is not None:
+        return FileRetentionCleanupLockService(
+            runtime.file_retention_cleanup_lock_repository,
+            lock_name=lock_name,
+        )
     return FileRetentionCleanupLockService(runtime.file_retention_cleanup_lock_repository)
+
+
+def _acquire_execution_lock(
+    runtime: AppRuntime,
+    *,
+    lock_name: str,
+    action: str,
+    user: AuthenticatedUser,
+    trace_id: str,
+) -> tuple[FileRetentionCleanupLockService, FileRetentionCleanupLockRecord]:
+    """为保留清理或孤儿对账写操作获取集群互斥锁，竞争失败直接返回 HTTP 409。"""
+
+    lock_service = _cleanup_lock_service(runtime, lock_name=lock_name)
+    owner_id = f"api:{action}:{user.id}:{uuid4().hex[:8]}"
+    try:
+        lock = lock_service.acquire(
+            owner_id=owner_id,
+            ttl_seconds=FILE_CLEANUP_EXECUTION_LOCK_TTL_SECONDS,
+            metadata={"action": action, "trace_id": trace_id},
+        )
+    except FileRetentionCleanupLockConflict as exc:
+        raise ApiError(status.HTTP_409_CONFLICT, "conflict", exc.message) from exc
+    return lock_service, lock
 
 
 def _readonly_cleanup_runner(runtime: AppRuntime) -> FileRetentionReadonlyCleanupRunner:
@@ -962,13 +1063,26 @@ def _scheduler_dry_run_owner(owner_id: str | None, user: AuthenticatedUser) -> s
 def _release_cleanup_lock_quietly(
     lock_service: FileRetentionCleanupLockService,
     lock: FileRetentionCleanupLockRecord,
+    *,
+    allow_expired: bool = False,
 ) -> None:
-    """异常路径尽力释放 cleanup lock，释放失败时保留原始异常语义。"""
+    """异常或收尾路径尽力释放 cleanup lock，释放失败时记录告警并保留原始响应语义。"""
 
     try:
-        lock_service.release(owner_id=lock.owner_id, fencing_token=lock.fencing_token)
+        lock_service.release(
+            owner_id=lock.owner_id,
+            fencing_token=lock.fencing_token,
+            allow_expired=allow_expired,
+        )
     except FileRetentionCleanupLockConflict:
         return
+    except Exception as exc:
+        logging.getLogger("system").warning(
+            "[cleanup_lock lock_name=%s owner_id=%s error_type=%s] 释放清理分布式锁失败，将等待 TTL 自动过期。",
+            lock.lock_name,
+            lock.owner_id,
+            type(exc).__name__,
+        )
 
 
 def _cleanup_plan_signing_secret(runtime: AppRuntime) -> str:
@@ -1433,35 +1547,51 @@ def reconcile_orphan_artifacts(
 ) -> FileOrphanReconcileResponse:
     """Admin-only 双阶段孤儿对账：默认 dry_run=True；execute 需核对 preview_hash、reason 与确认短语。"""
 
-    report = _orphan_reconciliation_service(runtime).reconcile(
-        dry_run=payload.dry_run,
-        categories=payload.categories,
-        grace_seconds=payload.grace_seconds,
-        limit_per_category=payload.limit_per_category,
-        max_items=payload.max_items,
-        include_s3=payload.include_s3,
-        preview_hash=payload.preview_hash,
-        reason=payload.reason,
-        confirmation=payload.confirmation,
-    )
-    runtime.audit_service.record(
-        actor=_actor_from_user(user),
-        action="file_orphan.reconcile",
-        target_type="document_file_orphans",
-        target_id="document_files",
-        reason=(payload.reason or "orphan_reconcile_dry_run").strip(),
-        details={
-            "dry_run": report.dry_run,
-            "categories": list(report.categories),
-            "grace_seconds": report.grace_seconds,
-            "include_s3": report.include_s3,
-            "preview_hash": report.preview_hash,
-            "totals": report.totals,
-            "safety": report.safety,
-        },
-        trace_id=trace_id,
-    )
-    return _build_file_orphan_reconcile_response(report)
+    # dry_run=True 只读不加锁；dry_run=False 与 CLI --execute 共享分布式互斥锁。
+
+    lock_service: FileRetentionCleanupLockService | None = None
+    lock: FileRetentionCleanupLockRecord | None = None
+    if not payload.dry_run:
+        lock_service, lock = _acquire_execution_lock(
+            runtime,
+            lock_name=FILE_ORPHAN_RECONCILIATION_EXECUTE_LOCK_NAME,
+            action="orphan_reconcile_execute",
+            user=user,
+            trace_id=trace_id,
+        )
+    try:
+        report = _orphan_reconciliation_service(runtime).reconcile(
+            dry_run=payload.dry_run,
+            categories=payload.categories,
+            grace_seconds=payload.grace_seconds,
+            limit_per_category=payload.limit_per_category,
+            max_items=payload.max_items,
+            include_s3=payload.include_s3,
+            preview_hash=payload.preview_hash,
+            reason=payload.reason,
+            confirmation=payload.confirmation,
+        )
+        runtime.audit_service.record(
+            actor=_actor_from_user(user),
+            action="file_orphan.reconcile",
+            target_type="document_file_orphans",
+            target_id="document_files",
+            reason=(payload.reason or "orphan_reconcile_dry_run").strip(),
+            details={
+                "dry_run": report.dry_run,
+                "categories": list(report.categories),
+                "grace_seconds": report.grace_seconds,
+                "include_s3": report.include_s3,
+                "preview_hash": report.preview_hash,
+                "totals": report.totals,
+                "safety": report.safety,
+            },
+            trace_id=trace_id,
+        )
+        return _build_file_orphan_reconcile_response(report)
+    finally:
+        if lock_service is not None and lock is not None:
+            _release_cleanup_lock_quietly(lock_service, lock, allow_expired=True)
 
 
 def _orphan_reconciliation_service(runtime: AppRuntime) -> OrphanReconciliationService:

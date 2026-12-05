@@ -30,6 +30,7 @@ class StartupConfigGuardTests(unittest.TestCase):
             "data_dir": data_dir,
             "production_strict_config_guard": True,
             "jobs_repository_backend": "mysql",
+            "jobs_mysql_auto_schema_init": False,
             "document_jobs_worker_backend": "celery",
             "jobs_access_mode": "token",
             "jobs_ops_access_mode": "admin",
@@ -93,6 +94,7 @@ class StartupConfigGuardTests(unittest.TestCase):
             cases = (
                 ({"jobs_repository_backend": "file"}, "JOBS_REPOSITORY_BACKEND"),
                 ({"jobs_mysql_password": ""}, "JOBS_MYSQL_PASSWORD"),
+                ({"jobs_mysql_auto_schema_init": True}, "JOBS_MYSQL_AUTO_SCHEMA_INIT"),
                 ({"document_jobs_worker_backend": "eager"}, "DOCUMENT_JOBS_WORKER_BACKEND"),
                 ({"auth_jwt_secret_key": "short-secret"}, "AUTH_JWT_SECRET_KEY"),
                 ({"jobs_access_token": "short-jobs"}, "JOBS_ACCESS_TOKEN"),
@@ -213,6 +215,58 @@ class StartupConfigGuardTests(unittest.TestCase):
             self.assertEqual(len(summary_lines), 1)
             for raw_secret in (jwt_secret, admin_secret, mysql_password):
                 self.assertNotIn(raw_secret, summary_lines[0])
+
+    def test_strict_guard_enabled_by_default_in_production_like_and_escape_hatch_emits_alerts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # 1. 未显式配置 production_strict_config_guard 时，近生产默认启用严格护栏；startup_recovery_gate_ready 保持 False。
+            default_prod = Settings(
+                _env_file=None,
+                app_env="prod",
+                data_dir=temp_dir,
+                jobs_access_mode="token",
+                jobs_access_token="J" * 32,
+                jobs_repository_backend="file",
+            )
+            self.assertTrue(default_prod.production_strict_config_guard)
+            self.assertFalse(default_prod.startup_recovery_gate_ready)
+            with self.assertRaisesRegex(RuntimeError, "JOBS_REPOSITORY_BACKEND"):
+                build_runtime(default_prod, initialize=False)
+
+            default_public = Settings(
+                _env_file=None,
+                app_env="dev",
+                public_deployment_mode="single_tenant_public",
+                data_dir=temp_dir,
+                jobs_access_mode="token",
+                jobs_access_token="J" * 32,
+                jobs_repository_backend="file",
+            )
+            with self.assertRaisesRegex(RuntimeError, "JOBS_REPOSITORY_BACKEND"):
+                validate_runtime_guardrails(default_public)
+
+            # 2. 显式关闭严格护栏作为逃生开关时，启动必须输出脱敏告警日志，且 /health/ready 与 /health/ops-alerts 持续可见。
+            escaped_prod = Settings(
+                _env_file=None,
+                app_env="prod",
+                data_dir=temp_dir,
+                jobs_access_mode="token",
+                jobs_access_token="J" * 32,
+                jobs_repository_backend="file",
+                production_strict_config_guard=False,
+            )
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                runtime = build_runtime(escaped_prod, initialize=False)
+            try:
+                self.assertIn("production_strict_config_guard_disabled", stderr_buf.getvalue())
+                checks = runtime.health_service.build_dependency_checks()
+                self.assertIn("production_strict_config_guard_disabled", checks["readiness_warnings"])
+                ops_alerts = runtime.health_service.build_ops_alerts_response()
+                matched = [item for item in ops_alerts.alerts if item.code == "production_strict_config_guard_disabled"]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0].severity, "warning")
+            finally:
+                runtime.close()
 
 
 if __name__ == "__main__":

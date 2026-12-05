@@ -526,10 +526,10 @@ class DocumentJobLifecycleCommands:
         actions: list[DocumentJobCancellationPropagationAction] = []
         pending_sources: list[DocumentJobCancellationExternalSource] = []
 
-        # 1. 尝试软撤回尚未消费的队列任务（不粗暴 terminate Worker 进程）。
+        # 1. 尝试软撤回尚未消费的队列任务（不粗暴 terminate Worker 进程）；历史记录无 dispatched_task_id 时回退旧静态 ID。
         revoke_fn = getattr(self.task_queue, "revoke", None)
         if callable(revoke_fn):
-            queue_task_id = f"document-job-{job.id}"
+            queue_task_id = canceled.dispatched_task_id or job.dispatched_task_id or f"document-job-{job.id}"
             revoked = bool(revoke_fn(queue_task_id))
             actions.append(
                 DocumentJobCancellationPropagationAction(
@@ -565,7 +565,8 @@ class DocumentJobLifecycleCommands:
                         updated_at=now,
                     )
                     if callable(batch_revoke_fn):
-                        batch_revoke_fn(f"document-translation-batch-{batch.id}")
+                        batch_task_id = batch.dispatched_task_id or f"document-translation-batch-{batch.id}"
+                        batch_revoke_fn(batch_task_id)
                     actions.append(
                         DocumentJobCancellationPropagationAction(
                             target_type="translation_batch",
@@ -658,11 +659,17 @@ class DocumentJobLifecycleCommands:
         )
 
     def _list_all_job_files_for_deletion(self, job: DocumentJobRecord) -> list[DocumentFileRecord]:
-        """按 tenant_id + company_id + job_id（含关联 source_file_id）全量枚举历史产物，绝不复用下载视图。"""
+        """按 tenant_id + company_id + job_id（含关联 source_file_id）精准枚举历史产物，绝不复用下载视图。"""
 
+        job_files_loader = getattr(self.access.file_repository, "list_document_files_for_job", None)
+        if callable(job_files_loader):
+            include_file_ids = (job.source_file_id,) if job.source_file_id else ()
+            raw_files = job_files_loader(job.id, include_file_ids=include_file_ids)
+        else:
+            raw_files = self.access.file_repository.list_document_files()
         matched = [
             file
-            for file in self.access.file_repository.list_document_files()
+            for file in raw_files
             if file.tenant_id == job.tenant_id
             and file.company_id == job.company_id
             and (file.job_id == job.id or file.id == job.source_file_id)
@@ -677,10 +684,60 @@ class DocumentJobLifecycleCommands:
         )
 
     def _build_delete_plan_files(self, job: DocumentJobRecord) -> list[DocumentJobDeletePlanFile]:
-        return [self._build_delete_plan_file(job, file) for file in self._list_all_job_files_for_deletion(job)]
+        files = self._list_all_job_files_for_deletion(job)
+        non_deleted = [file for file in files if file.status != "deleted"]
+        protected_ids = self._batch_publication_protected_ids(non_deleted)
+        shared_ids = self._batch_shared_file_ids(job, non_deleted, protected_ids=protected_ids)
+        return [
+            self._build_delete_plan_file(job, file, protected_ids=protected_ids, shared_ids=shared_ids)
+            for file in files
+        ]
 
-    def _build_delete_plan_file(self, job: DocumentJobRecord, file: DocumentFileRecord) -> DocumentJobDeletePlanFile:
-        keep_decision = self._delete_keep_decision(job, file)
+    def _batch_publication_protected_ids(self, files: list[DocumentFileRecord]) -> set[str] | None:
+        if not files:
+            return set()
+        from app.domains.files.result_registration import use_batch_lookup, use_batch_protected_lookup
+
+        if self.file_upload_service is not None:
+            if use_batch_lookup(
+                self.file_upload_service,
+                single_method="is_publication_retained",
+                batch_method="list_publication_retained_file_ids",
+            ):
+                return set(self.file_upload_service.list_publication_retained_file_ids(files))
+            return None
+        if use_batch_protected_lookup(self.access.file_repository):
+            return set(self.access.file_repository.list_protected_file_ids([file.id for file in files]))
+        return None
+
+    def _batch_shared_file_ids(
+        self,
+        job: DocumentJobRecord,
+        files: list[DocumentFileRecord],
+        *,
+        protected_ids: set[str] | None,
+    ) -> set[str] | None:
+        shared_loader = getattr(self.job_repository, "find_shared_document_file_ids", None)
+        if not callable(shared_loader):
+            return None
+        candidates = [
+            file
+            for file in files
+            if protected_ids is None or file.id not in protected_ids
+        ]
+        if not candidates:
+            return set()
+        return set(shared_loader(candidates, exclude_job_id=job.id))
+
+    def _build_delete_plan_file(
+        self,
+        job: DocumentJobRecord,
+        file: DocumentFileRecord,
+        *,
+        protected_ids: set[str] | None = None,
+        shared_ids: set[str] | None = None,
+    ) -> DocumentJobDeletePlanFile:
+        keep_decision = self._delete_keep_decision(job, file, protected_ids=protected_ids, shared_ids=shared_ids)
         if keep_decision is not None:
             keep_category, keep_reason = keep_decision
             return DocumentJobDeletePlanFile(
@@ -713,12 +770,25 @@ class DocumentJobLifecycleCommands:
         self,
         job: DocumentJobRecord,
         file: DocumentFileRecord,
+        *,
+        protected_ids: set[str] | None = None,
+        shared_ids: set[str] | None = None,
     ) -> tuple[DocumentJobDeletionKeepCategory, str] | None:
         if file.status == "deleted":
             return "already_deleted", "文件 metadata 已是 deleted。"
-        if self._is_publication_protected(file):
+        is_protected = (
+            file.id in protected_ids
+            if protected_ids is not None
+            else self._is_publication_protected(file)
+        )
+        if is_protected:
             return "publication_protected", "文件已被发布记录永久引用，已保留。"
-        if self._file_is_shared_with_other_job(job, file):
+        is_shared = (
+            file.id in shared_ids
+            if shared_ids is not None
+            else self._file_is_shared_with_other_job(job, file)
+        )
+        if is_shared:
             return "shared_resource", "文件仍被其他任务引用，已保留。"
         if file.status == "pending_upload":
             # 终态任务专属的内部 provisional 候选（DOCX 候选、预览候选等）允许随任务一并清理，
@@ -748,6 +818,9 @@ class DocumentJobLifecycleCommands:
         return bool(self.access.file_repository.is_document_file_protected(file.id))
 
     def _file_is_shared_with_other_job(self, job: DocumentJobRecord, file: DocumentFileRecord) -> bool:
+        shared_loader = getattr(self.job_repository, "find_shared_document_file_ids", None)
+        if callable(shared_loader):
+            return file.id in shared_loader([file], exclude_job_id=job.id)
         for other_job in self.job_repository.list_document_jobs():
             if other_job.id == job.id or other_job.effective_deletion_state == "deleted":
                 continue

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # app/domains/document_jobs/repository.py: 定义 document_jobs domain 依赖的持久化端口。
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from app.domains.document_jobs.review import ReviewEvidenceSnapshot, ReviewSubmission, ReviewRecord
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -16,8 +16,12 @@ from app.domains.document_jobs.models import (
     DocumentJobCallbackMessage,
     DocumentJobEventRecord,
     DocumentJobRecord,
+    DocumentJobStageLeaseSubphase,
     DocumentJobTranslationBatchRecord,
 )
+from app.domains.document_jobs.stage_lease import StageLeaseClaimResult
+
+UNSET_EXPECTED_FIELD = object()
 
 if TYPE_CHECKING:
     from app.domains.document_jobs.list_query import DocumentJobListQuery, DocumentJobListResult
@@ -28,6 +32,24 @@ class TranslationBatchTreeInvalidError(ValueError):
     """权威根计划与已持久化批次树不一致。"""
 
     code = "translation_batch_tree_invalid"
+
+
+PendingJobEvents = (
+    Sequence[DocumentJobEventRecord]
+    | Callable[[DocumentJobRecord], Sequence[DocumentJobEventRecord]]
+)
+
+
+def resolve_pending_job_events(
+    pending_events: PendingJobEvents,
+    updated: DocumentJobRecord,
+) -> tuple[DocumentJobEventRecord, ...]:
+    """在锁内按纯内存方式解析本次状态迁移随附的待写事件列表。"""
+
+    if not pending_events:
+        return ()
+    resolved = pending_events(updated) if callable(pending_events) else pending_events
+    return tuple(resolved) if resolved else ()
 
 
 def _plan_value(plan: Any, name: str, default: Any = None) -> Any:
@@ -223,10 +245,22 @@ class DocumentJobRepositoryProtocol(Protocol):
     ) -> DocumentJobRecord | None: ...
     def count_unarchived_document_jobs_by_status(self) -> dict[str, int]: ...
     def list_active_or_unsettled_document_jobs(self) -> list[DocumentJobRecord]: ...
+    def find_shared_document_file_ids(
+        self,
+        files: Sequence[DocumentFileRecord],
+        *,
+        exclude_job_id: str,
+    ) -> set[str]: ...
     def list_document_jobs(self) -> list[DocumentJobRecord]: ...
     def query_document_jobs(self, query: DocumentJobListQuery) -> DocumentJobListResult: ...
     def is_document_job_table_evidence_snapshot_current(self, expected: DocumentJobRecord) -> bool: ...
-    def update_document_job(self, job_id: str, **patch: Any) -> DocumentJobRecord: ...
+    def update_document_job(
+        self,
+        job_id: str,
+        *,
+        pending_events: PendingJobEvents = (),
+        **patch: Any,
+    ) -> DocumentJobRecord: ...
     def update_document_job_if_current(
         self,
         job_id: str,
@@ -238,12 +272,48 @@ class DocumentJobRepositoryProtocol(Protocol):
         require_no_prepared_result: bool = False,
         expected_prepared_result_file_id: str | None = None,
         preview_contribution: dict | None = None,
+        pending_events: PendingJobEvents = (),
+        expected_stage_lease_token: str | None = None,
+        keep_stage_lease: bool = False,
         **patch: Any,
+    ) -> DocumentJobRecord | None: ...
+
+    def claim_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str | None = None,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> StageLeaseClaimResult: ...
+    def renew_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        expected_generation: int,
+        allowed_stages: set[str],
+        subphase: DocumentJobStageLeaseSubphase,
+        lease_owner: str,
+        lease_token: str,
+        ttl_seconds: int,
+        now: datetime | None = None,
+    ) -> DocumentJobRecord | None: ...
+    def release_document_job_stage_lease(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_token: str,
     ) -> DocumentJobRecord | None: ...
 
     def prepare_document_job_result(
         self, job_id: str, *, expected_retry_count: int,
         expected_document_ir_file_id: str, candidate: DocumentFileRecord,
+        expected_stage_lease_token: str | None = None,
     ) -> DocumentJobRecord | None: ...
     def retry_document_job(
         self,
@@ -304,13 +374,33 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         self,
         message_id: str,
         *,
-        attempts: int,
+        attempts: int | None = None,
         lease_owner: str | None,
+        lease_token: str | None = None,
         leased_at: Any,
         lease_expires_at: Any,
         updated_at: Any,
+        now: Any | None = None,
     ) -> DocumentJobCallbackMessage | None: ...
-    def mark_callback_message_processed(self, message_id: str, *, updated_at: Any) -> DocumentJobCallbackMessage: ...
+    def release_callback_message_lease(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
+    def mark_callback_message_processed(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
     def mark_callback_message_failed(
         self,
         message_id: str,
@@ -318,7 +408,11 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage: ...
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
     def mark_callback_message_ignored(
         self,
         message_id: str,
@@ -326,7 +420,13 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage: ...
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
     def count_callback_messages_by_status(self, job_id: str | None = None) -> dict[str, int]: ...
 
 
@@ -350,6 +450,8 @@ class DocumentJobTranslationBatchRepositoryProtocol(Protocol):
         expected_generation: int,
         expected_attempt_count: int | None = None,
         expected_lease_owner: str | None = None,
+        expected_dispatched_task_id: Any = UNSET_EXPECTED_FIELD,
+        require_updated_before: datetime | None = None,
         expected_job_id: str | None = None,
         expected_job_status: set[str] | None = None,
         expected_job_stages: set[str] | None = None,
@@ -380,6 +482,7 @@ class DocumentJobTranslationBatchRepositoryProtocol(Protocol):
         expected_attempt_count: int,
         provider_call_budget: int,
         expected_plans: Sequence["TranslationRootPlan"],
+        dispatched_task_id: str | None = None,
     ) -> DocumentJobTranslationBatchRecord | None: ...
 
     def claim_translation_batch(

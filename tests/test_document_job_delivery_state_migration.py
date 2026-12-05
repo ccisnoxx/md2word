@@ -114,7 +114,9 @@ class _MigrationMysqlCursor(persistence._FakeMysqlCursor):
             name = normalized.split()[5]
             defaults = {"quality_status": "pending", "review_status": "unreviewed",
                         "delivery_status": "internal_draft", "quality_summary_json": None, "list_query_json": None,
-                        "list_descriptor_key": None, "list_receipt_key": None, "list_table_snapshot_key": None}
+                        "list_descriptor_key": None, "list_receipt_key": None, "list_table_snapshot_key": None,
+                        "status": "", "archived": 0, "mineru_data_id": None, "mineru_batch_id": None,
+                        "source_file_id": None, "cancellation_settlement_state": None}
             for row in self.database.document_jobs.values():
                 row.setdefault(name, defaults[name])
             return
@@ -281,6 +283,27 @@ class DocumentJobDeliveryStateMigrationTests(TestCase):
             self.assertEqual(applied["exit_code"], 0)
             self.assertEqual(applied["payloads_backfilled"], 0)
             self.assertEqual(_stored(root, "database", "job-a"), original)
+            self.assertEqual(migration.migrate_document_job_state(settings, mode="verify")["exit_code"], 0)
+
+    def test_schema_only_detects_index_column_drift_and_malformed_archived_without_storage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _old_sqlite(root / "metadata.sqlite3", {"job-a": _legacy()})
+            settings = _settings(root, "database")
+            schema_only = migration.migrate_document_job_state(settings, mode="apply", phase="schema")
+            self.assertEqual(schema_only["exit_code"], 0)
+            verify = migration.migrate_document_job_state(settings, mode="verify")
+            self.assertEqual(verify["exit_code"], 1)
+            self.assertIn("status", verify["column_mismatches"][0]["columns"])
+            # 脏文本 archived 值应准确归入 column_mismatches，绝不触发 TypeError/storage_error。
+            with sqlite3.connect(root / "metadata.sqlite3") as connection:
+                connection.execute("UPDATE document_jobs SET archived = 'bad' WHERE job_id = 'job-a'")
+            verify_bad = migration.migrate_document_job_state(settings, mode="verify")
+            self.assertEqual(verify_bad["exit_code"], 1)
+            self.assertEqual(verify_bad["errors"], [])
+            self.assertIn("archived", verify_bad["column_mismatches"][0]["columns"])
+            calibrated = migration.migrate_document_job_state(settings, mode="apply", phase="backfill")
+            self.assertEqual(calibrated["exit_code"], 0)
             self.assertEqual(migration.migrate_document_job_state(settings, mode="verify")["exit_code"], 0)
 
     def test_backfill_requires_schema_and_verify_marks_unvisited_rows(self):

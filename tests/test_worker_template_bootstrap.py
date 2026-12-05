@@ -51,7 +51,11 @@ class ApiRuntimeBootstrapTests(TestCase):
                 with TestClient(config.loaded_app) as client:
                     self.assertEqual(client.get("/api/v1/health/live").status_code, 200)
                     self.assertTrue(recovery_started.wait(timeout=2))
-                recover.assert_called_once_with(trace_id="startup")
+                recover.assert_called_once()
+                self.assertEqual(recover.call_args.kwargs.get("trace_id"), "startup")
+                stop_event = recover.call_args.kwargs.get("stop_event")
+                self.assertIsInstance(stop_event, Event)
+                self.assertTrue(stop_event.is_set())
             runtime = config.loaded_app.state.runtime
             self.assertEqual(runtime.internal_user_repository.count_internal_users(), 2)
             self.assertEqual(len(runtime.acceptance_run_repository.list_acceptance_runs()), 3)

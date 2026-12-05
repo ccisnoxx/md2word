@@ -295,12 +295,22 @@ class WorkerStreamingExportTests(unittest.TestCase):
             "convert_zip",
             side_effect=_fake_convert_zip,
         ):
-            with self.assertRaisesRegex(RuntimeError, "止步于 convert_zip 入口以验证已流式落盘"):
-                runtime.document_job_execution_service._convert_and_save_document_ir(ir_job, trace_id="trace-2")
+            failed_job = runtime.document_job_execution_service._convert_and_save_document_ir(ir_job, trace_id="trace-2")
+        self.assertEqual(failed_job.status, "failed")
+        self.assertEqual(failed_job.stage, "failed")
+        self.assertEqual(failed_job.failed_stage, "ir_converting")
+        self.assertEqual(failed_job.error_code, "document_ir_failed")
+        self.assertEqual(failed_job.error_message, "Worker 执行失败（RuntimeError），详见事件 trace_id。")
+        self.assertNotIn("止步于 convert_zip", failed_job.error_message or "")
+        self.assertIsNone(failed_job.stage_lease)
+        persisted = runtime.document_job_repository.get_document_job(ir_job.id)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted.status, "failed")
+        self.assertIsNone(persisted.stage_lease)
         self.assertEqual(observed_zip_bytes, [raw_zip_bytes])
         ir_export_spy.assert_called_once()
 
-        # 模拟导出后校验失败：目标路径必须被清理。
+        # 模拟导出后校验失败：使用当前落盘快照避免旧内存态触发绑定失配，目标路径必须被清理。
         corrupted_target = self.root / "table_value_corrupted.zip"
         tampered_file = runtime.document_file_repository.update_document_file(
             raw_file.id,
@@ -308,7 +318,7 @@ class WorkerStreamingExportTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(DocumentIntegrityError, "mineru_raw_result_content_mismatch"):
             export_table_value_mineru_result_to_path(
-                ir_job,
+                persisted,
                 tampered_file,
                 target_path=corrupted_target,
                 job_repository=runtime.document_job_repository,

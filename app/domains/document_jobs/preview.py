@@ -11,6 +11,8 @@ import time
 from datetime import timedelta
 from uuid import UUID, uuid4
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.models import DocumentJobEventRecord, DocumentJobRecord
 from app.domains.document_jobs.preview_evidence import (
@@ -42,6 +44,10 @@ from app.services.preview.models import (
 )
 from app.services.preview.page_mapping import build_page_mapping, unavailable_mapping
 from app.services.preview.page_quality import policy_sha256, build_page_quality_run
+from app.domains.document_jobs.event_telemetry import (
+    JobEventFailureTracker,
+    record_job_event_write_failure,
+)
 from app.services.preview.provider import WordPreviewProvider
 from app.services.preview.sandbox_adapter import SandboxWordPreviewProvider
 
@@ -50,7 +56,8 @@ class DocumentJobPreviewService:
     """仓储负责原子身份与预算，文件服务负责追加对象；本服务只编排锁外 I/O。"""
 
     def __init__(self, settings, job_repository, event_repository, file_repository, file_service,
-                 provider: WordPreviewProvider | None = None, audit_service=None, observer=None):
+                 provider: WordPreviewProvider | None = None, audit_service=None, observer=None,
+                 *, event_failure_tracker: JobEventFailureTracker | None = None):
         self.settings, self.job_repository, self.event_repository = settings, job_repository, event_repository
         self.file_repository, self.file_service = file_repository, file_service
         self.provider = provider or SandboxWordPreviewProvider(
@@ -59,6 +66,7 @@ class DocumentJobPreviewService:
             profile_sha256=settings.word_preview_profile_sha256)
         self.observer = observer
         self.audit_service = audit_service
+        self.event_failure_tracker = event_failure_tracker or JobEventFailureTracker()
         self.logger = logging.getLogger("business")
 
     def ensure_initial(self, job: DocumentJobRecord, *, trace_id: str | None = None) -> tuple[DocumentJobRecord, bool]:
@@ -189,6 +197,8 @@ class DocumentJobPreviewService:
                 validate_result(output, policy)
             except PreviewFailure as exc:
                 error = exc
+            except SoftTimeLimitExceeded:
+                raise
             except Exception:
                 error = PreviewFailure("preview_unexpected_error")
                 self.logger.error("[job_id=%s stage=%s error_code=preview_unexpected_error] 预览 Provider 发生未分类异常。", job.id, job.stage)
@@ -205,6 +215,7 @@ class DocumentJobPreviewService:
             current = registering
             state, run = current.word_preview_state, current.word_preview_state.current_run
             evidence, descriptors = {}, {}
+            rendered_page_count = 0
             if output is not None and error is None:
                 # 任一对象或 metadata 不可确认均显式传播，不能降级为可成功收尾的预览失败。
                 pdf = self._register(current, file, "word_preview_pdf", "preview.pdf", output.pdf, "application/pdf", **({"deadline": attempt_deadline} if page_hash else {}))
@@ -213,8 +224,11 @@ class DocumentJobPreviewService:
                 descriptors = {"pdf": artifact_descriptor(pdf), "pages": [
                     {**artifact_descriptor(file), "page_index": page.page_index, "width": page.width, "height": page.height}
                     for file, page in zip(pages, output.pages, strict=True)]}
+                rendered_page_count = output.page_count
                 evidence = {"provider_id": output.provider_id, "provider_version": output.provider_version,
-                            "page_count": output.page_count, "pdf_file_id": pdf.id, "page_file_ids": [page.id for page in pages]}
+                            "page_count": rendered_page_count, "pdf_file_id": pdf.id, "page_file_ids": [page.id for page in pages]}
+            # 预览对象已上传且标量证据已提取，立即释放整份 PDF + 全页 PNG 内存后再执行 manifest 登记与摘要确认。
+            output = None
             status = "succeeded" if error is None else ("unavailable" if error.code in {
                 "preview_disabled", "preview_provider_unavailable", "preview_profile_unavailable", "preview_sandbox_unavailable"} else "failed")
             manifest = {"schema_version": "word-preview/v1", "source_generation": state.source_generation,
@@ -224,21 +238,25 @@ class DocumentJobPreviewService:
                 "created_at": utc_now().isoformat(), **evidence, **descriptors}
             if status == "succeeded":
                 plan, trace, anchors = mapping_source(file, docx, self.file_repository, self.file_service)
-                binding = mapping_binding(file, state, run, pdf=pdf, page_count=output.page_count, plan=plan)
+                binding = mapping_binding(file, state, run, pdf=pdf, page_count=rendered_page_count, plan=plan)
                 try:
                     manifest["page_mapping"] = build_page_mapping(binding=binding, plan=plan,
                         block_evidence=trace, block_anchor_evidence=anchors)
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception:
                     # 只有纯 mapper 隔离未预期错误；上面的原件读取/认证与下面登记仍显式失败。
                     manifest["page_mapping"] = unavailable_mapping(binding, "unexpected_error")
                     self.logger.error("[job_id=%s trace_id=%s reason_code=unexpected_error] 页映射推断失败。", job.id, trace_id)
                 if page_hash is not None:
                     quality_binding = page_quality_binding(current, file, state, run, page_policy, pdf=pdf,
-                        page_count=output.page_count, mapping=manifest.get("page_mapping"), authenticated_plan=plan)
+                        page_count=rendered_page_count, mapping=manifest.get("page_mapping"), authenticated_plan=plan)
                     try:
                         manifest["page_quality_run"] = build_page_quality_run(binding=quality_binding,
                             policy=page_policy, observation=observed, mapping=manifest.get("page_mapping"),
                             created_at=run.started_at.isoformat(), reason_code=observation_reason)
+                    except SoftTimeLimitExceeded:
+                        raise
                     except Exception:
                         # 规则异常只降级页面 coverage；原件认证及存储错误仍在此边界外显式失败。
                         manifest["page_quality_run"] = build_page_quality_run(binding=quality_binding,
@@ -248,10 +266,11 @@ class DocumentJobPreviewService:
             manifest_file = self._register(current, file, "word_preview_manifest", "manifest.json",
                                           json.dumps(manifest, ensure_ascii=False).encode(), "application/json",
                                           **({"deadline": attempt_deadline} if page_hash else {}))
-            # uploaded响应与实际字节一致才允许确认；响应丢失仍保留registering而非猜测完成。
+            # uploaded 响应与实际字节一致才允许确认；预览字节刚经 validate_result 校验并登记，此处改走流式摘要核验避免二次全页回读入内存。
             verified_records, verified_body = artifact_evidence(current, run, self.file_repository, self.file_service,
                                manifest_file_id=manifest_file.id, expected_status=status,
-                               expected_error_code=error.code if error else None)
+                               expected_error_code=error.code if error else None,
+                               verify_page_images=False, verify_artifact_digests=True)
             page_contribution = None
             if page_hash is not None and status == "succeeded":
                 checked = read_page_quality(current, run, verified_records, verified_body,
@@ -272,7 +291,13 @@ class DocumentJobPreviewService:
             self._event(finished, "preview_succeeded" if error is None else "preview_failed", trace_id=trace_id,
                         duration_ms=int((time.monotonic() - started) * 1000))
             if not finished.word_preview_state.current_run.retryable:
-                if not observe_current_preview(finished, self.file_repository, self.file_service).available:
+                if not observe_current_preview(
+                    finished,
+                    self.file_repository,
+                    self.file_service,
+                    verify_page_images=False,
+                    verify_artifact_digests=True,
+                ).available:
                     raise PreviewFailure("preview_storage_failed")
                 return finished, True, finished.word_preview_state.current_run
             request = request.model_copy(update={"resume": True})
@@ -295,6 +320,8 @@ class DocumentJobPreviewService:
             if time.monotonic() - started > remaining:
                 return None, "observer_timeout"
             return batch, None
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             self.logger.error("[job_id=%s reason_code=page_quality_invalid_observation] 页面 observer 返回失败。", job_id)
             return None, "invalid_observation"
@@ -330,6 +357,15 @@ class DocumentJobPreviewService:
                      **page_event})
         try:
             self.event_repository.append_document_job_event(job.id, event)
-        except Exception:
-            # 状态提交后事件失败不能触发重渲染；保留现有无 outbox 的诊断边界。
-            self.logger.error("[job_id=%s stage=%s] 预览事件追加失败，已提交状态保持有效。", job.id, job.stage)
+        except Exception as exc:
+            # 状态提交后事件失败不能触发重渲染；统一隔离为脱敏日志与失败计数。
+            record_job_event_write_failure(
+                self.event_failure_tracker,
+                exc,
+                job_id=job.id,
+                stage=job.stage,
+                event_type=event_type,
+                trace_id=trace_id,
+            )
+            return False
+        return True

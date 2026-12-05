@@ -132,7 +132,17 @@ with file_repository.read_session() as reader:
 
 ## 正式回调消息持久化
 
-旧 stage spool 已移除。正式 `DocumentJobCallbackMessageStoreProtocol` 的三种后端及其重放语义保持，`tests/test_database_job_repository.py` 继续验证正式任务、回调、文件和事件仓储合同。
+旧 stage spool 已移除。正式 `DocumentJobCallbackMessageStoreProtocol` 的三种后端共享纯领域状态机 `app/domains/document_jobs/callback_state.py`，零 DDL 新增 `DocumentJobCallbackMessage.lease_token: str | None = None`（仅存内部 JSON payload，不进公开响应）：
+
+- **原子抢占与终态不可覆盖**：MySQL 在单连接短事务内先 `SELECT payload ... WHERE message_id = %s FOR UPDATE`，SQLite 先 `BEGIN IMMEDIATE`，File 使用独立稳定旁路锁 `<message_id>.lock`（`put_or_get_callback_message` 使用 `_dedupe.lock`）；MySQL/SQLite 写回使用带状态条件的 `UPDATE ... WHERE message_id = %s AND status = %s` 并校验 `rowcount == 1`。
+- **租约规则**：仅 `pending` 或租约已过期（`lease_expires_at is None` 或 `lease_expires_at <= now`）的 `running` 允许抢占，锁内单调递增 `attempts` 并颁发新 `lease_token`；终态（`processed`/`failed`/`ignored`）一经落库永久不可覆盖。`mineru_execution.py` 使用实例级 `lease_owner`（优先 `JOBS_WORKER_ID`，否则 `worker:<hostname>:<pid>`）与单次尝试唯一 `lease_token`，终态提交必带 `expected_lease_owner`/`expected_lease_token`/`expected_attempts` 与 `allowed_statuses={"running"}`，CAS 失配记脱敏告警且不写重复业务事件。非 Worker 忽略路径（`enqueue_mineru_callback`、`recovery.execute_replay`）须传 `require_expired_lease_if_running=True`，不得覆写活跃未过期租约。
+- **验证边界**：`tests/test_callback_message_lease_concurrency.py` 与 `tests/test_database_job_repository.py` 覆盖 File/SQLite 真实并发抢占、过期接管、终态不可覆盖与 fake MySQL `FOR UPDATE`/条件 `UPDATE`/回滚形状；真实 MySQL 8.4 InnoDB 行锁等待与断连释放仍须在隔离/上线前环境另行核验。
+
+## 集群协调与清理锁原子持久化（零 DDL 复用 `file_retention_cleanup_locks`）
+
+- `app/domains/files/cleanup_lock.py` 为唯一纯判定 owner（`evaluate_lock_acquire` / `evaluate_lock_refresh` / `evaluate_lock_release`），扩展 `FileRetentionCleanupLockRepositoryProtocol` 新增原子 `try_acquire_lock`、`refresh_lock`、`release_lock`（`FileRetentionCleanupLockService` 委托至原子端口，异常码保持不变）。
+- MySQL 单连接事务按固定字典序 `SELECT lock_name, payload FROM file_retention_cleanup_locks WHERE lock_name IN (...) ORDER BY lock_name FOR UPDATE`，冷表首次并发抢锁遇主键冲突（`1062`）或 InnoDB 间隙锁死锁（`1213`）回滚重入（最多 3 轮，不吞 `1205` 超时或连接故障），更新行带 `WHERE lock_name = %s AND fencing_token = %s` 校验 `rowcount == 1`（`refresh_lock` 无变更时跳过无意义 `UPDATE` 以兼容 PyMySQL 默认未启 `CLIENT_FOUND_ROWS`）；SQLite 使用 `BEGIN IMMEDIATE`；File 使用稳定旁路锁 `config/file_retention_cleanup_locks.lock`。
+- 启动恢复以独立命名空间复用同表（零 DDL）：API 全量恢复使用 `document_job_startup_recovery:full`，Worker 轮询恢复使用 `document_job_startup_recovery:worker_polling` 且受 `full` 活跃持有或成功冷却单向抑制；仅 `failed_jobs == 0` 且未中止时写入 `metadata["last_succeeded_at"]`，失败/降级/停机中止立即释放且不写冷却。测试：`tests/test_startup_recovery_readiness.py`、`tests/test_callback_message_lease_concurrency.py`。
 
 ## DocumentJob 翻译批次持久化
 
@@ -242,6 +252,91 @@ with file_repository.read_session() as reader:
 
 ## 第四批 B：MySQL/SQLite 在线索引列维护、精准仓储查询与预览/发布流式去重合同
 
-- **在线索引列演进（`MYSQL_SCHEMA_VERSION = "2026.12.05-v1"`）**：`document_jobs` 新增并同步维护索引列 `status`、`archived`、`mineru_data_id`、`mineru_batch_id`（索引 `idx_document_jobs_archived_status`、`idx_document_jobs_mineru_data_id`、`idx_document_jobs_mineru_batch_id`）；`document_files` 新增并同步维护索引列 `job_id`、`file_type`、`normalized_object_key VARCHAR(768)`（上限 `MAX_INDEXED_OBJECT_KEY_LENGTH = 768`，索引 `idx_document_files_job_id`、`idx_document_files_norm_object_key`）。MySQL 通过既有命名锁 + `MYSQL_SCHEMA_COLUMN_MAINTENANCE`/`POST_COLUMN`/Python POSIX `normpath` 幂等回填/`INDEX_MAINTENANCE` 升级，SQLite 在 `initialize_schema()` 同步补列、回填与建索引；`payload` 保持唯一权威。
+- **在线索引列演进（`MYSQL_SCHEMA_VERSION = "2026.12.05-v1"`）**：`document_jobs` 新增并同步维护索引列 `status`、`archived`、`mineru_data_id`、`mineru_batch_id`（索引 `idx_document_jobs_archived_status`、`idx_document_jobs_mineru_data_id`、`idx_document_jobs_mineru_batch_id`）；`document_files` 新增并同步维护索引列 `job_id`、`file_type`、`normalized_object_key VARCHAR(768)`（上限 `MAX_INDEXED_OBJECT_KEY_LENGTH = 768`，索引 `idx_document_files_job_id`、`idx_document_files_norm_object_key`）。MySQL 表结构维护走 `initialize_schema()` 命名锁保护（Schema S1 起已将 `document_jobs`/`document_files` 历史数据回填解耦至 `scripts/ops/migrate_mysql_schema.py` 无锁游标分批执行），SQLite 在 `initialize_schema()` 同步补列、回填与建索引；`payload` 保持唯一权威。
 - **精准查询替换全表扫**：三套持久化 adapter（MySQL/SQLite/File）补齐 `find_document_job_by_mineru_reference`、`count_unarchived_document_jobs_by_status`、`list_active_or_unsettled_document_jobs`、`count_audit_events`、`list_document_files_for_job`、`list_document_files_by_normalized_object_keys`，替换 MinerU 回调验签前、`/health/ready` 与 `/health/metrics`、单任务文件列举、占位图加载及发布对象查重的全表扫；`HealthService._is_writable()` 启用短 TTL 缓存（默认 5 秒）。
 - **预览/发布取证流式度量与请求级去重**：`preview_evidence.py` 主件校验与下载/列表预览核验改用 `measure_file_content()` 流式摘要校验（保留 `render_pages`/`max_output_bytes`/`provider_id`/`provider_version` 核验与主件先验序），`include_render`/`include_mapping` 共用单次已读主 DOCX；`publication_evidence.py` 通过单次预检生命周期的 `_PublicationFileServiceProxy`（按完整物理身份字段缓存并在存在 `deletion_claim` 时旁路）复用已测摘要与已读字节；`GET /api/v1/document-jobs/{job_id}` 默认 `check_publication_evidence=False`（保留轻量 `check_legacy_template_binding=True`），完整发布预检由 `GET /document-jobs/{id}/publications` 与 `POST /publish` 承载。测试：`tests/test_db_queue_oom_ssrf_batch4b.py`。
+
+## 第二批 A：DocumentJob 关键状态与事件同事务 `SAVEPOINT` 直写及外围异常隔离（E1）
+
+- **零 DDL 同事务事件直写（`app/domains/document_jobs/repository.py` & `{mysql,sqlite,file}/document_jobs.py`）**：
+  - `document_jobs` 为任务状态唯一真源，`job_events` 为观测时间线投影；不新增 `job_event_outbox` 表、不改 `job_events` DDL、不引入异步 Relay 进程。
+  - `update_document_job_if_current(...)` 与 `update_document_job(...)` 支持 keyword-only `pending_events: PendingJobEvents = ()`（纯内存事件序列或接收 `updated: DocumentJobRecord` 的回调；严禁在锁内执行外部 I/O 或数据库查询；CAS 失配返回 `None` 时零调用零写入）。
+  - **MySQL / SQLite**：在 `_locked_job` 同一短事务内 `_write_job` 之后使用 `SAVEPOINT sp_job_events` 执行 `INSERT INTO job_events` 并 `RELEASE SAVEPOINT sp_job_events`。正常执行与进程崩溃/OOM/`SIGKILL` 场景下主状态与关键事件严格同事务原子共提交（零崩溃窗口丢事件）；仅 `job_events` 单表插入失败且事务仍健康时，`ROLLBACK TO SAVEPOINT sp_job_events` + `RELEASE SAVEPOINT sp_job_events` 保留主状态正常提交并上报 `JobEventFailureTracker` 与脱敏 `system` 日志（绝不反杀成品或阻塞 `mark_failed()`）；若连接中断或 InnoDB 1213 死锁致保存点回滚亦失败，则向上抛出原错由 `backend.connect()` 整笔回滚并标记连接池 `broken=True`。
+  - **File**：在 `job.lock` 内 `job.json` 原子替换成功后，于释放锁前异常隔离逐条追加 `events.jsonl` 并上报 `JobEventFailureTracker`，不回滚已落盘主状态。
+- **关键跃迁全接入与零反杀**：`execution_support`（`mark_succeeded`/`mark_failed`/`settle_cancellation_if_ready`）、`execution`、`mineru_execution`、`translation_execution/{installation,provider_call,generation,artifacts}`、`render_execution`、`render_result`（与宽泛 `oss_failed` `try` 块解耦）与 `use_cases/dispatcher` 全部经 `pending_events` 提交，彻底移除既有 8 处事件失败反杀 `fail_stage_attempt` 分支。测试：`tests/test_document_job_event_consistency.py`。
+
+## 第二批 B：主任务阶段执行租约（P1 零 DDL）、Callback 释放原语与账本保真合同
+
+- **零 DDL 内嵌阶段租约（`app/domains/document_jobs/models.py` & `stage_lease.py`）**：
+  - `DocumentJobRecord` 新增仅内部持久化的 `stage_lease: DocumentJobStageLease | None = None` 与单调计数 `stage_lease_sequence: int = Field(default=0, ge=0)`（不进公开响应、不增表或列）；模型不变式强制 `stage_lease` 仅允许伴随 `status == "running"`、`generation == retry_count` 且 `fencing_token <= stage_lease_sequence`。
+  - 纯状态机 `claim_stage_lease` / `renew_stage_lease` / `release_stage_lease` 与受控心跳上下文 `StageLeaseGuard` 统一封装抢占、跨阶段续期（按 `allowed_stages` 校验，支持 `renew_interval_seconds=0` 且遇连接池关闭/`FileNotFoundError` 立即退出循环）、`lease_lost` 信号与退出释放。
+- **三后端原地改 `payload` 保真私有账本与 `list_query_v2` 零漂移**：
+  - `DocumentJobRepositoryProtocol` 新增 `claim_document_job_stage_lease`、`renew_document_job_stage_lease`、`release_document_job_stage_lease`；MySQL（`SELECT payload ... FOR UPDATE` + `UPDATE document_jobs SET payload = %s WHERE job_id = %s`）、SQLite（`BEGIN IMMEDIATE` + `UPDATE document_jobs SET payload = ? WHERE job_id = ?`）与 File（`job.lock`）统一通过 `_locked_payload(job_id)` 与 `merge_stage_lease_payload()` **仅原地更新 `"stage_lease"` 与 `"stage_lease_sequence"` 两键**，完整保留 `_generation_requests_v1` 私有账本与未知历史键，且不修改 `updated_at`、索引列、`list_query_json` 及 3 个 key 列。
+  - `update_document_job_if_current` 与 `prepare_document_job_result` 新增 `expected_stage_lease_token` 与 `keep_stage_lease`（与 `pending_events` 正交）：同阶段省略 `stage` 不误清租约；跨阶段须显式 `keep_stage_lease=True` 才保留并同步 `stage_lease.stage`；进入终态、`prepare_document_job_result`、`retry_job` 与 `accept_new_generation` 原子清空 `stage_lease = None` 并保持 `stage_lease_sequence` 单调递增；控制面 `mark_timed_out`/`cancel` 不传 token 保持可抢占。
+- **Callback 释放原语与窄查询收口**：
+  - `DocumentJobCallbackMessageStoreProtocol` 新增 `release_callback_message_lease(...)`（纯规则位于 `callback_state.py::release_callback_message_lease_state`），按 `(expected_lease_owner, expected_lease_token, expected_attempts)` CAS 将因活跃阶段租约让出的 `running` 回调退回 `pending` 并清空回调租约，严禁误标终态 `ignored` 或覆写已终态消息。
+  - `render_result.py::get_existing_result_file` 与 `render_execution.py` 候选扫描统一走 `list_document_files_for_job(job.id, file_types=("generated_word",))`，消除全表扫描。
+- **验证边界**：`tests/test_document_job_stage_lease.py`、`tests/test_document_job_list_query_v2_writers.py` 与 `tests/test_document_job_result_persistence.py` 覆盖真实 File `.lock` / SQLite 双独立连接互斥、僵尸 Worker Fencing、账本与投影保真及 fake MySQL SQL/事务形状；真实 MySQL 8.4 InnoDB 行锁并发及真实 Redis + Celery 多 Worker `SIGKILL` 压测仍为上线前门禁。
+
+## 第三批 A：零 DDL 唯一 `dispatched_task_id`、翻译批次 `queued` 时间戳与集群锁命名空间
+
+- **零 DDL `dispatched_task_id` 与翻译批次 `updated_at` 刷新**：
+  - `DocumentJobRecord` 与 `DocumentJobTranslationBatchRecord` 新增仅内部持久化的可选字段 `dispatched_task_id: str | None = None`（默认 `None`，写入现有 JSON `payload`，零 DDL，不暴露于公开响应）。
+  - 三端（`file` / `sqlite` / `mysql`）`enqueue_translation_batch(...)` 新增可选参数 `dispatched_task_id: str | None = None`，并在切换为 `status="queued"` 时强制刷新 `updated_at=utc_now()`，防止高排队延迟后刚入队的正常批次被 `reset_expired_leases()` 误判为滞留 `queued` 回收。
+  - 换代/重试入口（`new_generation.py::accept_new_generation`、`result_state.py::retry_job`）均显式清零旧代 `dispatched_task_id=None`；取消撤回优先使用 `dispatched_task_id`，为 `None` 时回退历史静态 ID 保持升级过渡兼容。
+  - 三端 `update_translation_batch_if_current(...)` 支持可选 `expected_dispatched_task_id` 与 `require_updated_before`，消除滞留 `queued` 回收与入队失败回退的 ABA 竞态。
+- **集群协调锁复用命名空间（`file_retention_cleanup_locks`，零 DDL）**：
+  - `document_job_periodic_recovery:sweep`：API 低频周期扫尾集群单活锁（`suppress_if_active_or_recent_lock_names=("document_job_startup_recovery:full",)`）。
+  - `file_retention_cleanup:execute`：`POST /files/retention/mark-expired`、`POST /files/retention/delete-expired` 与 `POST /files/retention/cleanup-runs/execute` 共享的清理执行互斥锁；抢锁冲突直接返回 HTTP 409 且绝不覆写并发 `run_id` 历史。
+  - `file_orphan_reconciliation:execute`：`POST /files/orphans/reconcile`（`dry_run=False`）与 CLI `scripts/ops/reconcile_orphan_artifacts.py --execute` 共享的孤儿对账执行锁；`dry_run=True` 保持只读无锁。测试：`tests/test_document_job_async_resilience_batch3a.py`。
+
+## 第三批 B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛（零 DDL）
+
+- **配额热路径短路、数据库端聚合与按 `file_id` 并发锁**：
+  - `FileQuotaPolicyDryRunService.evaluate_upload_authorization()` 在 `policy.status != "ready"` 或 `files_quota_policy_kill_switch=True` 时前置短路零查库（`dry_run()` 与 `ops_summary()` 保持真实用量统计不变）；三端 `DocumentFileRepository` 新增 `sum_active_document_file_bytes() -> int`（数据库端直接聚合 `status != 'deleted'` 活跃字节，严格对齐含 `expired`/`pending_upload`/`deletion_claim` 全局口径）。
+  - `app/domains/files/router.py` 以按 `file_id` 引用计数锁池 `_KeyedLockPool`（`_upload_content_locks`）替换全局 `_upload_content_lock`，同 `file_id` 串行、不同 `file_id` 并行且引用归零即回收。
+- **发布预检、保护关系、任务删除、恢复列表与孤儿对账窄查询（零 DDL）**：
+  - 三端 `list_document_files_by_normalized_object_keys(..., include_null_keys=False)` 支持 `OR normalized_object_key IS NULL` 兜底历史未回填行；`FileUploadService.ensure_publication_physical_exclusive()` 仅在全 S3 记录时走索引窄查，含任意本地存储时保留全量真实 `.resolve()` 防 symlink/双根别名安全防线；`publication_evidence.py` 与 `orphan_reconciliation.py` 同步走 `include_null_keys=True` 窄查；`execution.py::_get_mineru_raw_result_file()` 改用 `list_document_files_for_job(..., file_types=("mineru_raw_result",))`。
+  - MySQL/SQLite `publish_document_job` 锁内 `prior` 拆为两条稳定走唯一索引的等值查询（`WHERE job_id = ?` 与 `WHERE result_file_id = ?`）按 `publication_id` 去重，`all_files` 窄查 `normalized_object_key IN (...) OR normalized_object_key IS NULL`。
+  - MySQL/SQLite `is_document_file_protected` 与三端新增批量 `list_protected_file_ids(file_ids)` 统一使用跨库安全单字符 `ESCAPE '!'` + `json.dumps`（同时覆盖 `ensure_ascii=True/False`）预筛，且对所有命中行始终执行 `json.loads` 精确校验，保持损坏 JSON 必抛 `JSONDecodeError` 回滚契约。
+  - 三端 `DocumentJobRepository` 新增两步法 `find_shared_document_file_ids(files, exclude_job_id=...)`（非本任务 `file.job_id` 主键直查 + `ESCAPE '!'` 预筛 `source_file_id`），配合 `list_document_files_for_job` 与批量 `list_protected_file_ids` 消除任务删除与保留期计划中的 `O(F×J)` / `O(F×P)` 扫描。
+  - 三端 `list_active_or_unsettled_document_jobs()` 严格保留未归档 `pending`/`queued`/`running` 及所有 `canceled(pending_settlement)`（含已归档），剔除历史已结算 `canceled`，与 `recovery.py` 及 `HealthService` 对齐。
+- **只读快照去 `FOR UPDATE`、`_locate_batch_job_id` 列直查与 `_write_job` 单次读**：
+  - `MysqlDocumentJobTranslationBatchRepository.get_translation_batch_snapshot` 先执行 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ` 再执行 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` 并走无锁读取（彻底移除 `FOR UPDATE`）；`_locate_batch_job_id` 改为 `SELECT job_id` 列直查；`get_document_job_generation_request` 与 `get_document_job_table_value_column_replay` 保持既有 `FOR UPDATE` 写序列化契约不动。
+  - MySQL/SQLite `_locked_job_with_payload` 透传锁内 `raw_payload` 给 `_write_job(..., raw_payload=...)` 执行整字典合并 `{**raw_payload, **record.model_dump(mode="json")}`（完整保留 `_generation_requests_v1` 等全部私有/未知顶层键），消除事务内二次 `SELECT payload` 与重复 JSON 解析。
+- **剩余 OOM 流式收敛与 S3 客户端复用**：
+  - `execution.py::_register_image_assets_archive` 优先在 `settings.tmp_dir` 创建 `md2word-img-archive-*` 临时目录（已纳入 `temp_cleanup.py::MANAGED_TEMP_DIR_PREFIXES`）落盘构建 ZIP 并经 `register_generated_content(source_path=...)` 流式登记；
+  - `preview.py` 在对象登记后立即释放 `output`，并仅在登记后 `artifact_evidence` 与完成后 `observe_current_preview` 切换为 `verify_page_images=False, verify_artifact_digests=True`；
+  - `FileUploadService._s3_client()` 在实例上按 `(os.getpid(), endpoint_url, region_name, access_key_id, sha256(secret_access_key))` 加锁缓存，且 `read_file_content()` 用 `try/finally: body.close()` 保证连接归还。测试：`tests/test_hotpath_scan_lock_oom_batch3b.py`、`tests/test_file_upload_async.py`。
+
+## Schema S1：迁移脚本列对齐、`initialize_schema` 纯结构化与显式游标分批回填合同
+
+- **`initialize_schema()` 严格纯结构化边界（`app/infrastructure/persistence/mysql/schema.py` & `backend.py`）**：
+  - `initialize_schema(..., register_version: bool = True)`（及 `MysqlPersistenceBackend.initialize_schema(..., register_version: bool = True)` 透传）在 `GET_LOCK` 保护下仅执行 DDL、小配置表 `term_rules` 维护与可选 `schema_migrations` 登记，**严禁对 `document_jobs` 或 `document_files` 执行任何业务行 `UPDATE`/`INSERT`**（由 `tests/test_document_job_list_query_v2_writers.py::test_schema_adds_missing_keys_without_rewriting_job_or_file_data` 持续守卫）。
+  - 存量生产库仍强制 `JOBS_MYSQL_AUTO_SCHEMA_INIT=false`，统一经 `scripts/ops/migrate_mysql_schema.py` 完成升级；新建空库/开发测试环境 `auto_schema_init=true` 保持默认 `register_version=True` 兼容。
+- **无锁游标分批回填与延迟版本登记门禁（`scripts/ops/migrate_mysql_schema.py`）**：
+  - `backfill_mysql_index_columns()` 全程不持 `GET_LOCK`，按主键游标（初始空游标省略 `>` 条件，严禁对主键包 `CAST(... AS BINARY)` 导致索引失效）每批独立提交；`document_jobs` 带 `archived IN (0, 1)` 命中复合索引，`document_files` 先以覆盖窄索引探针 `SELECT file_id ... LIMIT 1` 判空；所有更新强制带 CAS 守卫（`AND status = ''` / `AND file_type = ''`）防止覆盖线上并发新写。
+  - 严检 PAD SPACE 纯空白串、非法枚举、`archived_at=""`、超长字段与 `normalized_object_key > 768`，遇坏数据立即回滚当批并抛脱敏异常 `MysqlIndexBackfillError`（携带断点游标与失败 ID，绝不回显原始 `payload`）；`--json` 模式下 `ok`/`partial`/`error` 统一输出至 `stdout`，非 `--json` 错误输出至 `stderr`。
+  - 在 v1 无读开关阶段，默认模式与 `--schema-only` 均传 `register_version=False`；默认模式与 `--backfill-only`（前置 `verify_index_columns_exist()`）仅在游标结束（`has_more=False`）且实查 `count_unbackfilled_mysql_index_rows()` 两表均归零后才调用 `record_schema_version()`；`--check-only --verify-backfill` 与 `--verify-backfill` 提供只读发布门禁。
+- **防 Migration A 缺列漂移铁律（`scripts/ops/migrate_document_job_state.py`）**：
+  - `SCHEMA_COLUMNS` 必须持续包含 `DOCUMENT_JOB_STATE_COLUMNS` + `DOCUMENT_JOB_LIST_QUERY_COLUMNS` + `DOCUMENT_JOB_INDEX_COLUMNS`（保持 `STATE_COLUMNS` 在前不改变 `quality_status`/`review_status` 序），并同步在 `_payload_and_differences()` 校验索引列漂移（`archived` 严格用 `isinstance(actual, int) and int(actual) == value`）。后续 Schema S2 新增 `document_jobs` 索引列时须沿用此单一真相源自动同步。测试：`tests/test_document_job_delivery_state_migration.py`、`tests/test_document_job_list_query_migration.py`、`tests/test_mysql_pool_and_schema_gate.py`。
+
+## Schema S2：索引化扩容（发布保护映射表、文件/任务索引列、灰度切读门禁与四阶段在线发布）
+
+- **结构版本与双里程碑门禁（`app/infrastructure/persistence/mysql/schema.py` & `backend.py` & `factory.py`）**：
+  - 结构版本升级至 `MYSQL_SCHEMA_VERSION = "2026.12.05-v2"`，并引入回填零漂移验证里程碑 `MYSQL_SCHEMA_BACKFILL_VERSION = "2026.12.05-v2:backfill_verified"`；`schema_migrations` 仅幂等追加，**绝不删除旧 `2026.12.05-v1` 行**，以支持滚动发布期间旧实例兼容与秒级回滚。
+  - 新增显式灰度读开关 `JOBS_MYSQL_INDEXED_READS_V2_ENABLED`（默认 `False` Fail-Safe，仅控制 MySQL 读路径；SQLite 直接走新索引读，启动摘要通过 `startup_guard.py` 暴露 `mysql_indexed_reads_v2_enabled`）。
+  - `MysqlPersistenceBackend.__init__` 新增 `verify_indexed_reads_gate: bool = False`，由 `factory.py::build_persistence_adapters()` 统一传 `True`：当 `auto_schema_init=False` 且 `indexed_reads_v2_enabled=True` 时，**无论是 API（`initialize=True`）还是 Celery Worker（`initialize=False`）启动均强制执行 `verify_schema_version(require_backfill_verified=True)`**，杜绝 Worker 绕过门禁读取空映射表/空索引列；直接单测构造 `MysqlPersistenceBackend(..., initialize=False)` 不触发 DB 查询；`scripts/ops/migrate_mysql_schema.py` 显式固定 `indexed_reads_v2_enabled=False` 且将 backend 构造纳入 `try:`，杜绝容器开启读开关时脚本自锁。
+- **DDL-1 / DDL-2 / DDL-3 结构与共享投影 owner**：
+  - **DDL-1 发布保护映射表**：MySQL 与 SQLite 对称新增 `document_job_publication_protected_files (file_id, publication_id)`（联合主键 `(file_id, publication_id)` + 二级索引 `idx_pub_protected_files_publication_id (publication_id)`）。MySQL 端两列强制 `VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL`（与 Python 精确大小写语义对齐）。**严禁跨 `_bin` 映射表与默认 `_ci` 业务表直接做 SQL `JOIN` / `NOT EXISTS`**（避免 MySQL 1267 collation 冲突或索引退化），跨表联动统一分批 `IN (...)` 独立查询 + Python 精确大小写比对。发布写路径 `_insert_publication` 校验 `0 < len(id) <= 128` 后同事务使用 `ON DUPLICATE KEY UPDATE file_id = file_id`（严禁 `INSERT IGNORE` 静默吞错；SQLite 用 `ON CONFLICT(file_id, publication_id) DO NOTHING`）双写映射表；批量 `list_protected_file_ids` 批上限保持 `100`（严格低于 MySQL 8.4 默认 `eq_range_index_dive_limit = 200`）。
+  - **DDL-2 `document_files` 索引列**：新增 `status`、`size_bytes`、`expires_at_utc_us`（`BIGINT NULL`，UTC epoch 整数微秒，由 `result_registration.py::normalize_expires_at_utc_us()` 精确整除计算，支持 `Z`/`z`/时区偏移/首尾空白/naive 视作 UTC）、`has_deletion_claim` 4 列（排在 `normalized_object_key` 后、`review_query_json` 前），以及覆盖索引 `idx_document_files_status_size (status, size_bytes)` 与 `idx_document_files_status_expires (status, has_deletion_claim, expires_at_utc_us, file_id)`；`document_file_index_columns()` 扩展为 7 元组；`models.py` 导出闭合常量 `ACTIVE_DOCUMENT_FILE_STATUSES = ("pending_upload", "uploaded", "expired")`。
+  - **保留期计划零全表扫与保序契约（`retention.py` & 三端仓储）**：三端对称实现 `summarize_document_file_retention_counts()`（MySQL 显式 `REPEATABLE READ` + `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`、SQLite `BEGIN` 单一快照内走覆盖索引 + 每批 `500` 主键窄查叠加 Python 精确大小写扣除，零 `payload` 读）与 `list_expired_document_file_candidates(*, now_utc_us)`（SQL 不写 `ORDER BY created_at`，由 `build_plan()` 在 Python 侧按 `(created_at, id)` 升序排序并沿用 `record.expires_at` 保留原时区偏移显示）；自定义桩或 MySQL 开关关闭时安全回退 `list_document_files()`。
+  - **DDL-3 `document_jobs` 索引列**：新增 `source_file_id`、`cancellation_settlement_state` 2 列（排在 `mineru_batch_id` 后、`quality_status` 前，经 `DOCUMENT_JOB_INDEX_COLUMNS` 自动同步至 `scripts/ops/migrate_document_job_state.py`）与索引 `idx_document_jobs_source_file_id (source_file_id, job_id)`、`idx_document_jobs_cancel_settlement (status, cancellation_settlement_state, created_at, job_id)`；`document_job_index_columns()` 扩展为 6 元组。切流后 `find_shared_document_file_ids` Step B 走每批 `100` 的 `source_file_id IN (...) AND job_id != ?`；`list_active_or_unsettled_document_jobs()` 在一致读快照内拆分为两条独立索引查询（消除跨索引 `OR`），去重后统一按 `(to_utc(job.created_at), job.id)` 升序排序。
+- **三表分批回填、零漂移校验与在线四阶段 Runbook（`scripts/ops/migrate_mysql_schema.py`）**：
+  - 新增 `--ddl-timeout`（默认 `600` 秒）覆盖 DDL 阶段读写超时，新增 `--after-publication-id`。`document_jobs`（段 A `archived IN (0, 1) AND status = ''` → 段 B `source_file_id IS NULL`）与 `document_files`（段 A `status = ''` → 段 B `file_type = ''`）采用两段定向索引扫描 + 统一 CAS（`status = '' OR source_file_id IS NULL` / `file_type = '' OR status = ''`）；段 A 真正清零切段 B 时重置游标为 `""`（耗尽 `--max-batches` 时输出 `last_*_id=""` + `next_segment="segment_b"`），若调用方用 `--after-*` 跳过未清零坏行则段 B 沿用偏移避免撞坏行。`document_files` 历史缺 `"status"` 键归一化为 `"pending_upload"`，显式空串/纯空白直接阻断；`document_job_publications` 损坏 JSON 立即阻断回填与校验。
+  - **在线四阶段升级流程**：
+    1. **Phase 1（Expand）**：执行 `scripts/ops/migrate_mysql_schema.py --schema-only --ddl-timeout 600`（纯 DDL 并登记 `v2`，保留 `v1`，绝不写 `v2:backfill_verified`）；
+    2. **Phase 2（Dual-Write）**：全量 API + Celery Worker 滚动升级至 S2 代码，保持 `JOBS_MYSQL_INDEXED_READS_V2_ENABLED=false`（双写新列与映射表，读路径沿用旧查询）；
+    3. **Phase 3（Backfill & Verify）**：待所有旧实例下线后，执行 `scripts/ops/migrate_mysql_schema.py --backfill-only`（可分批限流 `--max-batches`，最终必须以无 `--after-*` 偏移跑完一轮全表零漂移校验 `verify_mysql_backfill_zero_drift()`：4 项单索引计数归零 + 全量 `canceled` 结算状态核对 + 恒定 `O(batch_size)` 内存的 `REPEATABLE READ` 双向映射表一致快照校验）解锁 `v2:backfill_verified`；发布前可用只读 `--check-only --verify-backfill` 复验；
+    4. **Phase 4（Switch / Rollback）**：灰度开启 `JOBS_MYSQL_INDEXED_READS_V2_ENABLED=true` 切入纯索引读；若需紧急回滚，将开关置回 `false`（或回退至 Dual-Write/v1）即可秒级恢复旧读路径，所有原列与 `payload` 完好无损。
+  - **验证门禁**：本地单测 `tests/test_schema_s2_indexed_queries.py`、`tests/test_mysql_pool_and_schema_gate.py`、`tests/test_document_file_read_session.py`；上线前真实 MySQL 8.4 硬门禁 `tests/test_schema_s2_mysql_explain_and_concurrency.py`（6 条无 `FORCE INDEX` `EXPLAIN` 计划、真实 `_bin`/`_ci` 隔离、多线程并发与 v1→v2 四阶段演练）与 `tests/test_document_file_read_session_mysql.py`（需显式 `MD2WORD_TEST_MYSQL=1` 对 loopback 临时库运行；fake/skip 不得代替真实 MySQL 8.4 证据）。

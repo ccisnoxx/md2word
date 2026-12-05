@@ -133,6 +133,7 @@ class PdfSandboxTests(unittest.TestCase):
             data_dir=str(self.root / "strict"),
             production_strict_config_guard=True,
             jobs_repository_backend="mysql",
+            jobs_mysql_auto_schema_init=False,
             jobs_mysql_password="P" * 24,
             document_jobs_worker_backend="celery",
             jobs_access_mode="token",

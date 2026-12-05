@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 import threading
@@ -14,7 +15,7 @@ from starlette.requests import Request
 from app.core.errors import ApplicationError, http_status_for
 from app.domains.audit.models import ActorContext
 from app.domains.files.models import DocumentFileRecord
-from app.domains.files.router import upload_file_content
+from app.domains.files.router import _upload_content_locks, upload_file_content
 from app.services.auth.models import AuthenticatedUser
 
 
@@ -148,16 +149,19 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
         process_lock = threading.Lock()
         phases: list[str] = []
 
-        class ObservedLock:
-            def __enter__(observed):
+        class ObservedLockPool:
+            @contextmanager
+            def acquire(observed, key: str):
+                self.assertEqual(key, self.record.id)
                 self.assertNotEqual(threading.get_ident(), loop_thread, "上传锁不能在事件循环线程获取。")
                 if not process_lock.acquire(blocking=False):
                     # 确认第二个工作线程已经排队，避免靠短暂等待推测它是否执行。
                     loop.call_soon_threadsafe(second_reached_worker.set)
                     process_lock.acquire()
-
-            def __exit__(observed, *exc):
-                process_lock.release()
+                try:
+                    yield
+                finally:
+                    process_lock.release()
 
         def upload(**kwargs):
             name = kwargs["source_path"].read_bytes().decode("ascii")
@@ -179,7 +183,7 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.file_upload_service.upload_authorized_content.side_effect = upload
         self.runtime.audit_service.record.side_effect = audit
 
-        with patch("app.domains.files.router._upload_content_lock", ObservedLock(), create=True):
+        with patch("app.domains.files.router._upload_content_locks", ObservedLockPool()):
             first = asyncio.create_task(
                 upload_file_content(self.record.id, self._request(b"first"), self.runtime, self.user, "first")
             )
@@ -203,6 +207,28 @@ class FileUploadAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(phases, ["upload_first", "audit_first", "upload_second", "audit_second"])
         self.assertEqual([response.file.id for response in responses], [self.record.id, self.record.id])
+
+    async def test_concurrent_uploads_for_different_file_ids_run_in_parallel_and_release_pool(self) -> None:
+        both_inside_upload = threading.Barrier(2, timeout=3)
+        second_record = self.record.model_copy(update={"id": "file_upload_other", "object_key": "source/other.pdf"})
+
+        def upload(**kwargs):
+            # 两个不同 file_id 若被全局锁串行化，Barrier 会超时失败；按 file_id 细粒度加锁则同时穿过屏障。
+            both_inside_upload.wait()
+            return self.record if kwargs["file_id"] == self.record.id else second_record
+
+        self.runtime.file_upload_service.upload_authorized_content.side_effect = upload
+
+        responses = await asyncio.wait_for(
+            asyncio.gather(
+                upload_file_content(self.record.id, self._request(b"file-a"), self.runtime, self.user, "trace-a"),
+                upload_file_content(second_record.id, self._request(b"file-b"), self.runtime, self.user, "trace-b"),
+            ),
+            timeout=5,
+        )
+
+        self.assertEqual([response.file.id for response in responses], [self.record.id, second_record.id])
+        self.assertEqual(len(_upload_content_locks._entries), 0)
 
     async def test_upload_errors_propagate_without_audit(self) -> None:
         for error in (

@@ -7,10 +7,13 @@ import time
 from datetime import timedelta
 from uuid import uuid4
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.models import DocumentJobRecord, DocumentJobTranslationBatchRecord
 from app.domains.document_jobs.publication_provenance import batch_publication_provenance
 from app.domains.document_jobs.repository import TranslationBatchTreeInvalidError
+from app.domains.document_jobs.stage_lease import is_worker_shutting_down
 from app.domains.document_jobs.translation_execution._support import (
     TranslationBatchStorageError,
     is_metadata_storage_error,
@@ -29,6 +32,7 @@ from app.domains.translation.audit import TranslationCallAuditRecorder
 from app.domains.translation.document_ir_translator import (
     DocumentIRTranslationError,
     TranslationCanceledError,
+    TranslationWorkerShutdownError,
 )
 from app.domains.translation.integrity import TranslationIntegrityError
 from app.domains.translation.models import TranslationProviderResult
@@ -81,6 +85,24 @@ class TranslationBatchRunner:
                 job.id, generation=batch.generation, trace_id=trace_id,
             )
             return self.deps.translation_batch_repository.get_translation_batch(batch.id) or batch
+        if is_worker_shutting_down():
+            # Worker 已进入优雅停机时不领取新批次；若当前为 queued 则原子回退 pending，避免 Celery ACK 吞掉消息后滞留。
+            if batch.status == "queued":
+                reverted = self.deps.translation_batch_repository.update_translation_batch_if_current(
+                    batch.id,
+                    allowed_statuses={"queued"},
+                    expected_generation=batch.generation,
+                    expected_attempt_count=batch.attempt_count,
+                    expected_dispatched_task_id=batch.dispatched_task_id,
+                    expected_job_id=batch.job_id,
+                    expected_job_status={"running"},
+                    expected_job_stages={"translating"},
+                    status="pending",
+                    dispatched_task_id=None,
+                    updated_at=utc_now(),
+                )
+                return reverted or batch
+            return batch
         prior_truncation = batch.truncation_retry or batch.error_code == "translation_provider_truncated"
         claimed = self.claim(batch, trace_id=trace_id)
         if claimed is None:
@@ -108,6 +130,7 @@ class TranslationBatchRunner:
         table_context_summary: dict | None = None
         result: TranslationProviderResult | None = None
         recorder: TranslationCallAuditRecorder | None = None
+        batch_committed_succeeded: DocumentJobTranslationBatchRecord | None = None
         started_at = time.perf_counter()
         try:
             source_file, source_document_ir = self.planner.read_source(job, claimed.source_document_ir_file_id)
@@ -159,10 +182,14 @@ class TranslationBatchRunner:
                     or latest_job.retry_count != claimed.generation
                 )
 
+            if is_worker_shutting_down():
+                raise TranslationWorkerShutdownError(
+                    "Worker 进入优雅停机，已于 Provider 调用前协作释放租约。",
+                    provider_called=False,
+                )
             if use_chunked_path:
                 binding = self.binder.binding(job, claimed, source_file, translation_profile, term_version)
                 chunk_path_used = True
-                provider_called = True
                 outcome = self.deps.document_ir_translation_service.execute_single_item_chunked(
                     source_document_ir,
                     batch_items[0],
@@ -185,7 +212,9 @@ class TranslationBatchRunner:
                     binding=binding,
                     normalize_provider_error=True,
                     should_cancel=_is_batch_job_canceled,
+                    should_abort=is_worker_shutting_down,
                 )
+                provider_called = True
                 result = outcome.result
                 validated = outcome.validated
                 integrity = validated.evidence.bind(binding)
@@ -222,7 +251,7 @@ class TranslationBatchRunner:
                 provider_called = True
                 try:
                     result = self.deps.document_ir_translation_service.provider.translate(request)
-                except TranslationProviderCallError:
+                except (TranslationProviderCallError, SoftTimeLimitExceeded):
                     raise
                 except Exception:
                     # 外部异常可夹带正文；在调用边界转成固定安全描述，保留既有失败路径。
@@ -322,6 +351,7 @@ class TranslationBatchRunner:
                 return self.generation.reconcile_atomic_rejection(
                     claimed, generation=claimed.generation, trace_id=trace_id,
                 )
+            batch_committed_succeeded = succeeded
             event_payload = {
                 "batch_id": succeeded.id,
                 "generation": succeeded.generation,
@@ -343,6 +373,56 @@ class TranslationBatchRunner:
             )
             self.generation.finalize(job.id, generation=succeeded.generation, trace_id=trace_id)
             return succeeded
+        except TranslationWorkerShutdownError as exc:
+            if batch_committed_succeeded is not None:
+                return batch_committed_succeeded
+            # 先检查任务是否已被并发取消，避免停机路径跳过取消对账令任务永久停留在 pending_settlement。
+            current = self.deps.job_repository.get_document_job(claimed.job_id)
+            if current is None or current.retry_count != claimed.generation:
+                return self.deps.translation_batch_repository.get_translation_batch(claimed.id) or claimed
+            if current.status == "canceled":
+                canceled_batch = self.generation.cancel_batch(claimed, trace_id=trace_id)
+                self.deps.lifecycle.settle_cancellation_if_ready(
+                    current.id,
+                    generation=claimed.generation,
+                    completed_source="translation_batch",
+                    reason="translation_chunk_aborted",
+                    trace_id=trace_id,
+                    translation_batch_repository=self.deps.translation_batch_repository,
+                )
+                return canceled_batch
+            # 停机中止独立于用户取消：绝不标为 canceled，未调用 Provider 时无损回退 attempt_count 并释租。
+            effective_provider_called = provider_called or exc.provider_called
+            if not effective_provider_called:
+                released = self.deps.translation_batch_repository.update_translation_batch_if_current(
+                    claimed.id,
+                    allowed_statuses={"running"},
+                    expected_generation=claimed.generation,
+                    expected_attempt_count=claimed.attempt_count,
+                    expected_lease_owner=claimed.lease_owner,
+                    expected_job_id=claimed.job_id,
+                    expected_job_status={"running"},
+                    expected_job_stages={"translating"},
+                    status="pending",
+                    attempt_count=max(0, claimed.attempt_count - 1),
+                    lease_owner=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                    dispatched_task_id=None,
+                    updated_at=utc_now(),
+                )
+                return released or self.deps.translation_batch_repository.get_translation_batch(claimed.id) or claimed
+            duration_ms = int((time.perf_counter() - started_at) * 1000)
+            if recorder is not None and chunk_path_used and not audit_started and recorder_call_log_file_ids(recorder):
+                self._record_audit_events(job, recorder, trace_id=trace_id)
+            return self.failures.handle_failure(
+                claimed,
+                job,
+                error=exc,
+                recorder=recorder,
+                trace_id=trace_id,
+                duration_ms=duration_ms,
+            )
         except TranslationCanceledError:
             canceled_batch = self.generation.cancel_batch(claimed, trace_id=trace_id)
             self.deps.lifecycle.settle_cancellation_if_ready(
@@ -375,12 +455,29 @@ class TranslationBatchRunner:
                 error_message=failure_policy.worker_failure_message(exc),
                 trace_id=trace_id,
             )
-        except (KeyError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
-            # 审计自身失败须可见，不能再把同一次调用登记成另一份失败审计。
-            if audit_started and not audit_completed:
+        except (SoftTimeLimitExceeded, KeyError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+            if batch_committed_succeeded is not None:
+                return batch_committed_succeeded
+            if isinstance(exc, SoftTimeLimitExceeded):
+                current = self.deps.job_repository.get_document_job(claimed.job_id)
+                if current is None or current.retry_count != claimed.generation:
+                    return self.deps.translation_batch_repository.get_translation_batch(claimed.id) or claimed
+                if current.status == "canceled":
+                    canceled_batch = self.generation.cancel_batch(claimed, trace_id=trace_id)
+                    self.deps.lifecycle.settle_cancellation_if_ready(
+                        current.id,
+                        generation=claimed.generation,
+                        completed_source="translation_batch",
+                        reason="translation_in_flight_batch_finished_after_cancel",
+                        trace_id=trace_id,
+                        translation_batch_repository=self.deps.translation_batch_repository,
+                    )
+                    return canceled_batch
+            # 审计自身失败须可见，但 SoftTimeLimitExceeded 仍必须进入 handle_failure 立即释放 900s 租约。
+            if audit_started and not audit_completed and not isinstance(exc, SoftTimeLimitExceeded):
                 raise
             duration_ms = int((time.perf_counter() - started_at) * 1000)
-            if recorder is not None and provider_called and not audit_started:
+            if recorder is not None and (provider_called or chunk_path_used) and not audit_started:
                 if chunk_path_used:
                     if recorder_call_log_file_ids(recorder):
                         self._record_audit_events(job, recorder, trace_id=trace_id)
@@ -577,7 +674,7 @@ class TranslationBatchRunner:
     def _mark_translating_started(
         self, job: DocumentJobRecord, *, trace_id: str | None,
     ) -> DocumentJobRecord:
-        """源 IR 已落盘后提交翻译阶段；事件失败时沿用已提交阶段收尾。"""
+        """源 IR 已落盘后同事务提交翻译阶段与伴随事件。"""
 
         if job.stage != "ir_converting":
             return job
@@ -586,31 +683,30 @@ class TranslationBatchRunner:
             allowed_statuses={"running"},
             allowed_stages={"ir_converting"},
             expected_retry_count=job.retry_count,
+            pending_events=lambda updated_job: (
+                self.deps.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_succeeded",
+                    stage="ir_converting",
+                    message="源 DocumentIR 转换已完成。",
+                    payload={"source_document_ir_file_id": updated_job.source_document_ir_file_id},
+                    trace_id=trace_id,
+                ),
+                self.deps.lifecycle.build_event(
+                    updated_job,
+                    event_type="stage_started",
+                    stage="translating",
+                    message="DocumentIR 翻译已开始。",
+                    payload={"source_document_ir_file_id": updated_job.source_document_ir_file_id},
+                    trace_id=trace_id,
+                ),
+            ),
             stage="translating",
             progress=max(job.progress, 45),
             updated_at=utc_now(),
         )
         if translating is None:
             return self.deps.job_repository.get_document_job(job.id) or job
-        try:
-            self.deps.lifecycle.record_event(
-                translating,
-                event_type="stage_succeeded",
-                stage="ir_converting",
-                message="源 DocumentIR 转换已完成。",
-                payload={"source_document_ir_file_id": translating.source_document_ir_file_id},
-                trace_id=trace_id,
-            )
-            self.deps.lifecycle.record_event(
-                translating,
-                event_type="stage_started",
-                stage="translating",
-                message="DocumentIR 翻译已开始。",
-                payload={"source_document_ir_file_id": translating.source_document_ir_file_id},
-                trace_id=trace_id,
-            )
-        except Exception as exc:
-            return self.deps.lifecycle.fail_stage_attempt(translating, exc, trace_id=trace_id)
         return translating
 
     def _record_audit_events(

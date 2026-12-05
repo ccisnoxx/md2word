@@ -6,6 +6,8 @@ import hashlib
 import logging
 from typing import Any
 
+from billiard.exceptions import SoftTimeLimitExceeded
+
 from app.domains.document_jobs import _failure_policy as failure_policy
 from app.domains.document_jobs.execution_support import DocumentJobLifecycle, require_uploaded_file
 from app.domains.document_jobs.models import DocumentJobRecord
@@ -101,12 +103,8 @@ class WordResultFinalizer:
             if verified_report is not None:
                 recheck_verified_report(verified_report, file_repository=self.file_repository,
                                         job_repository=self.job_repository)
-            completed = self.job_repository.update_document_job_if_current(
-                job.id, allowed_statuses={"running"}, allowed_stages={"uploading"},
-                expected_retry_count=receipt.generation, expected_document_ir_file_id=receipt.document_ir_file_id,
-                expected_prepared_result_file_id=word_file.id, status="succeeded", stage="completed",
-                progress=100, result_file_id=word_file.id, completed_at=utc_now(), updated_at=utc_now(),
-            )
+        except SoftTimeLimitExceeded:
+            return self.lifecycle.mark_timed_out(job, trace_id=trace_id)
         except Exception as exc:
             return self.lifecycle.mark_failed(job,
                 failed_stage="quality_checking" if isinstance(exc, (TablePlaceholderError, DocumentIntegrityError, TableEvidenceError)) else "uploading",
@@ -115,15 +113,42 @@ class WordResultFinalizer:
                     "table_placeholder_rendering" not in receipt.file.metadata else "表格占位结果文件读取或完整性校验失败。"),
                 trace_id=trace_id, expected_prepared_result_file_id=receipt.file.id,
                 failure_evidence=failure_policy.worker_failure_evidence(exc))
+        # 成品实物、报告与预览核验已全部通过，主状态完成提交与伴随事件同事务落库，避免把连接/事件抖动误判为 oss_failed。
+        completed = self.job_repository.update_document_job_if_current(
+            job.id, allowed_statuses={"running"}, allowed_stages={"uploading"},
+            expected_retry_count=receipt.generation, expected_document_ir_file_id=receipt.document_ir_file_id,
+            expected_prepared_result_file_id=word_file.id,
+            pending_events=lambda finished_job: (
+                self.lifecycle.build_event(
+                    finished_job,
+                    event_type="file_registered",
+                    stage="uploading",
+                    message="生成 Word 已保存。",
+                    payload={
+                        "file_id": word_file.id,
+                        "file_type": word_file.file_type,
+                        **build_renderer_event_summary(word_file.metadata),
+                    },
+                    trace_id=trace_id,
+                ),
+                self.lifecycle.build_event(
+                    finished_job,
+                    event_type="stage_succeeded",
+                    stage="completed",
+                    message="文档任务已完成。",
+                    payload={
+                        "result_file_id": word_file.id,
+                        "template_version_id": finished_job.template_version_id,
+                    },
+                    trace_id=trace_id,
+                ),
+            ),
+            status="succeeded", stage="completed",
+            progress=100, result_file_id=word_file.id, completed_at=utc_now(), updated_at=utc_now(),
+        )
         if completed is None:
             current = self.job_repository.get_document_job(job.id) or job
             return self.lifecycle.mark_timed_out_if_needed(current, trace_id=trace_id) or current
-        self.lifecycle.record_event(completed, event_type="file_registered", stage="uploading", message="生成 Word 已保存。",
-                           payload={"file_id": word_file.id, "file_type": word_file.file_type,
-                                    **build_renderer_event_summary(word_file.metadata)}, trace_id=trace_id)
-        self.lifecycle.record_event(completed, event_type="stage_succeeded", stage="completed", message="文档任务已完成。",
-                           payload={"result_file_id": word_file.id, "template_version_id": completed.template_version_id},
-                           trace_id=trace_id)
         return completed
 
     def validate_result_file(self, record: DocumentFileRecord) -> tuple[DocumentFileRecord, DocumentIR, bytes]:
@@ -203,8 +228,14 @@ class WordResultFinalizer:
                 verify_report(job, record, file_repository=self.file_repository,
                               file_service=self.file_service, job_repository=self.job_repository)
             return record
+        list_for_job = getattr(self.file_repository, "list_document_files_for_job", None)
+        job_files = (
+            list_for_job(job.id, file_types=("generated_word",))
+            if callable(list_for_job)
+            else self.file_repository.list_document_files()
+        )
         candidates = [
-            file for file in self.file_repository.list_document_files()
+            file for file in job_files
             if (file.tenant_id, file.company_id, file.job_id) == (job.tenant_id, job.company_id, job.id)
             and file.file_type == "generated_word" and file.status == "uploaded"
             and "document_job_result_protocol" not in file.metadata

@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     jobs_mysql_ssl_verify_cert: bool = True
     # API 启动时是否自动执行建表与 schema 维护；设为 false 时仅只读核对 schema_migrations 版本。
     jobs_mysql_auto_schema_init: bool = True
+    # Schema S2 纯索引读路径切读开关：默认 false（Fail-Safe），全量双写并完成回填校验后再显式开启。
+    jobs_mysql_indexed_reads_v2_enabled: bool = False
     jobs_artifact_storage_backend: Literal["local_file", "local_object", "s3"] = "local_file"
     jobs_artifact_object_store_path: str = "var/object_artifacts"
     jobs_artifact_s3_bucket: str = ""
@@ -172,6 +174,8 @@ class Settings(BaseSettings):
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
     translation_provider_batch_max_attempts: int = 2
+    # 翻译批次停留在 queued 且超过该阈值（秒）未进入 running 时自动回收回 pending；0 表示关闭。
+    translation_batch_queued_stale_seconds: int = Field(default=120, ge=0, le=86_400)
     jobs_access_mode: Literal["open", "token", "admin"] = "open"
     jobs_access_token: str = ""
     jobs_ops_access_mode: Literal["jobs", "admin"] = "admin"
@@ -237,8 +241,8 @@ class Settings(BaseSettings):
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     mineru_result_download_total_timeout_seconds: float = Field(default=600.0, gt=0, le=3600.0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
-    # 生产/公开部署严格启动护栏开关：默认 false 保持既有就绪测试兼容，.env.example 默认 true 供生产启用。
-    production_strict_config_guard: bool = False
+    # 生产/公开部署严格启动护栏开关：默认 true（production_like 下自动生效），显式设 false 作为受审计逃生开关。
+    production_strict_config_guard: bool = True
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = "deepseek-v4-flash"
@@ -267,8 +271,27 @@ class Settings(BaseSettings):
     cancellation_settlement_alert_after_seconds: int = Field(default=600, ge=30, le=86_400)
     # API 进程启动恢复执行模式：background（默认后台追踪）、blocking（监听前同步完成）、disabled（禁用）。
     startup_recovery_mode: Literal["background", "blocking", "disabled"] = "background"
-    # 是否将启动恢复未就绪纳入 /health/ready 阻断项（默认关闭保兼容，生产可按需开启）。
+    # 是否将启动恢复未就绪纳入 /health/ready 阻断项（默认关闭，按部署显式开启）。
     startup_recovery_gate_ready: bool = False
+    # 启动恢复集群协调租约超时时长（秒），获锁实例崩溃后超期自动允许接管。
+    startup_recovery_lock_ttl_seconds: int = Field(default=120, ge=10, le=3600)
+    # 启动恢复成功后的短冷却窗口（秒）；0 表示关闭冷却，避免滚动发布短时间内重复投递。
+    startup_recovery_cooldown_seconds: int = Field(default=30, ge=0, le=600)
+    # API 停机等待后台启动恢复线程协作退出的最大宽限期（秒）。
+    startup_recovery_shutdown_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    # 集群锁保护的低频周期扫尾开关与参数；仅在 celery 模式且未禁用启动恢复时启后台线程。
+    periodic_recovery_sweep_enabled: bool = True
+    periodic_recovery_sweep_interval_seconds: int = Field(default=60, ge=0, le=3600)
+    periodic_recovery_sweep_lock_ttl_seconds: int = Field(default=120, ge=30, le=3600)
+    periodic_recovery_sweep_cooldown_seconds: int = Field(default=45, ge=0, le=3600)
+    periodic_recovery_sweep_queued_grace_seconds: int = Field(default=60, ge=10, le=86_400)
+    periodic_recovery_sweep_max_jobs_per_run: int = Field(default=100, ge=1, le=2000)
+    # 主任务单阶段执行租约时长（秒），阻止多 Worker 并发执行上传/下载/IR 转换/渲染。
+    document_job_stage_lease_seconds: int = Field(default=90, ge=15, le=900)
+    # 阶段执行租约后台心跳续租间隔（秒）；0 表示关闭后台心跳线程（便于确定性单测）。
+    document_job_stage_lease_renew_interval_seconds: int = Field(default=30, ge=0, le=300)
+    # Celery 命中活跃阶段租约让出后的最大延时续投间隔（秒）。
+    document_job_stage_lease_retry_max_delay_seconds: int = Field(default=30, ge=5, le=300)
     # 物理上不可安全拆分的单个超限受保护翻译单元策略：默认原样保留并记录非阻断警告，strict 则失败关闭。
     translation_oversized_item_policy: Literal["split_or_preserve", "strict"] = "split_or_preserve"
     # 单个超长翻译单元允许内部拆分的最大分片数硬上限。
@@ -694,6 +717,21 @@ class Settings(BaseSettings):
         if self.translation_table_context_enabled is not None:
             return "best_effort" if self.translation_table_context_enabled else "off"
         return self.translation_table_context_mode
+
+    @model_validator(mode="after")
+    def _validate_stage_lease_config(self) -> "Settings":
+        if (
+            self.document_job_stage_lease_renew_interval_seconds > 0
+            and self.document_job_stage_lease_renew_interval_seconds >= self.document_job_stage_lease_seconds
+        ):
+            raise ValueError(
+                "DOCUMENT_JOB_STAGE_LEASE_RENEW_INTERVAL_SECONDS 必须小于 DOCUMENT_JOB_STAGE_LEASE_SECONDS。"
+            )
+        if 0 < self.translation_batch_queued_stale_seconds < 30:
+            raise ValueError("TRANSLATION_BATCH_QUEUED_STALE_SECONDS 必须为 0（关闭）或不小于 30 秒。")
+        if 0 < self.periodic_recovery_sweep_interval_seconds < 15:
+            raise ValueError("PERIODIC_RECOVERY_SWEEP_INTERVAL_SECONDS 必须为 0（关闭）或不小于 15 秒。")
+        return self
 
     def image_resource_budget(self):
         """构造入库与渲染共用的不可变图片资源预算。"""

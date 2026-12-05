@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 73
-- **Last Active**: 2026-12-05
+- **Total Sessions**: 80
+- **Last Active**: 2026-12-06
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~413 | Active |
+| `journal-2.md` | ~656 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,13 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 80 | 2026-12-06 | Schema S2 索引化扩容实施、独立审查修复与归档（V4 真实 MySQL 8.4 硬门禁待执行） | `82f231b`, `d5e7176` | `main` |
+| 79 | 2026-12-05 | Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零 | `004da59e` | `main` |
+| 78 | 2026-12-05 | Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛 | `b809fd89` | `main` |
+| 77 | 2026-12-05 | Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁 | `f77a6e2d` | `main` |
+| 76 | 2026-12-05 | Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用 | `17d89a95` | `main` |
+| 75 | 2026-12-05 | 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离 | `d4b75e9` | `main` |
+| 74 | 2026-12-05 | 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏 | `fb68218d` | `main` |
 | 73 | 2026-12-05 | 第四批安全与稳定性加固（Batch 4A + Batch 4B）合入、hostdzire 上线与端到端验收 | `657d66fc`, `00db293c` | `main` |
 | 72 | 2026-12-02 | 第五批：多格式多模式离线语料巡检、9项DOCX实物校验与固定离线组合回归矩阵（P2-09） | `efc30c9b`, `f994d9b1` | `main` |
 | 71 | 2026-12-02 | 第四批：任务删除状态机、S3物理删除闭环、孤儿对账、取消结算与启动恢复就绪态 | `daff60c3`, `493cd092` | `main` |

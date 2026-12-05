@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import hashlib
 import ipaddress
+import logging
 import os
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -36,6 +37,7 @@ KNOWN_BUSINESS_ENV_PREFIXES: tuple[str, ...] = (
     "POPPLER_",
     "WORD_PREVIEW_",
     "STARTUP_RECOVERY_",
+    "PERIODIC_RECOVERY_SWEEP_",
     "RENDER_",
     "IMAGE_",
     "DOCX_",
@@ -125,13 +127,24 @@ def validate_runtime_guardrails(settings: Settings) -> None:
             )
 
     if not settings.production_strict_config_guard:
+        logging.getLogger("system").warning(
+            "[startup_guard=production_strict_config_guard_disabled app_env=%s public_deployment_mode=%s] "
+            "近生产环境已显式关闭严格配置护栏，存在降级安全风险，请尽快恢复 PRODUCTION_STRICT_CONFIG_GUARD=true。",
+            settings.app_env,
+            settings.public_deployment_mode,
+        )
         return
 
     violations: list[str] = []
     if settings.jobs_repository_backend != "mysql":
         violations.append("JOBS_REPOSITORY_BACKEND 必须为 mysql")
-    elif not settings.jobs_mysql_password.strip():
-        violations.append("JOBS_REPOSITORY_BACKEND=mysql 时 JOBS_MYSQL_PASSWORD 不能为空")
+    else:
+        if not settings.jobs_mysql_password.strip():
+            violations.append("JOBS_REPOSITORY_BACKEND=mysql 时 JOBS_MYSQL_PASSWORD 不能为空")
+        if settings.jobs_mysql_auto_schema_init:
+            violations.append(
+                "严格生产模式下使用 MySQL 时 JOBS_MYSQL_AUTO_SCHEMA_INIT 必须为 false（请先执行 scripts/ops/migrate_mysql_schema.py）"
+            )
     if settings.document_jobs_worker_backend != "celery":
         violations.append("DOCUMENT_JOBS_WORKER_BACKEND 必须为 celery")
     else:
@@ -234,6 +247,7 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "mysql_write_timeout_seconds": settings.jobs_mysql_write_timeout_seconds,
         "mysql_ssl_enabled": settings.jobs_mysql_ssl_enabled,
         "mysql_auto_schema_init": settings.jobs_mysql_auto_schema_init,
+        "mysql_indexed_reads_v2_enabled": settings.jobs_mysql_indexed_reads_v2_enabled,
         "jobs_access_mode": settings.jobs_access_mode,
         "jobs_ops_access_mode": settings.jobs_ops_access_mode,
         "jwt_secret_configured": bool(settings.auth_jwt_secret_key.strip()),
@@ -259,4 +273,17 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "translation_provider_allowed_private_hosts_count": len(settings.parsed_translation_provider_allowed_private_hosts),
         "startup_recovery_mode": settings.startup_recovery_mode,
         "startup_recovery_gate_ready": settings.startup_recovery_gate_ready,
+        "startup_recovery_lock_ttl_seconds": settings.startup_recovery_lock_ttl_seconds,
+        "startup_recovery_cooldown_seconds": settings.startup_recovery_cooldown_seconds,
+        "startup_recovery_shutdown_timeout_seconds": settings.startup_recovery_shutdown_timeout_seconds,
+        "document_job_stage_lease_seconds": settings.document_job_stage_lease_seconds,
+        "document_job_stage_lease_renew_interval_seconds": settings.document_job_stage_lease_renew_interval_seconds,
+        "document_job_stage_lease_retry_max_delay_seconds": settings.document_job_stage_lease_retry_max_delay_seconds,
+        "translation_batch_queued_stale_seconds": settings.translation_batch_queued_stale_seconds,
+        "periodic_recovery_sweep_enabled": settings.periodic_recovery_sweep_enabled,
+        "periodic_recovery_sweep_interval_seconds": settings.periodic_recovery_sweep_interval_seconds,
+        "periodic_recovery_sweep_lock_ttl_seconds": settings.periodic_recovery_sweep_lock_ttl_seconds,
+        "periodic_recovery_sweep_cooldown_seconds": settings.periodic_recovery_sweep_cooldown_seconds,
+        "periodic_recovery_sweep_queued_grace_seconds": settings.periodic_recovery_sweep_queued_grace_seconds,
+        "periodic_recovery_sweep_max_jobs_per_run": settings.periodic_recovery_sweep_max_jobs_per_run,
     }

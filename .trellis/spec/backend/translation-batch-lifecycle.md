@@ -32,7 +32,7 @@ validate_translation_batch_tree(
 仓储的窄端口由 `DocumentJobTranslationBatchRepositoryProtocol` 定义：
 
 - `ensure_translation_batch_roots(job_id, *, generation, expected_plans)`：完整根集合一次安装或返回原现态。
-- `get_translation_batch_snapshot(job_id, *, generation=None)`：同一边界读取 job 和该代批次。
+- `get_translation_batch_snapshot(job_id, *, generation=None)`：同一边界读取 job 和该代批次；MySQL 实现显式开启 `REPEATABLE READ` + `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` 一致性只读快照，不施加 `FOR UPDATE` 写锁。
 - `enqueue_translation_batch(...)` / `claim_translation_batch(...)`：显式接收 expected generation、attempt、调用预算和权威 expected plans；claim 另接唯一 lease 与起止时间。
 - `update_translation_batch_if_current(...)`：运行期提交接收 expected generation、attempt、lease、job 状态/阶段与 expected plans。
 - `release_translation_batch_lease(...)` / `split_translation_batch(...)`：显式接收 expected generation、attempt、lease 和 expected plans；前者比较观察到的到期 lease，后者原子登记父状态和两个孩子。
