@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "核对 app/core/coordination 与领域模块归属边界，确保不破坏既有层级"}
+{"file": ".trellis/spec/backend/translation-batch-lifecycle.md", "reason": "翻译批次原子锁序（job->batch）、attempt/lease 与失败收口硬性契约"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "遵守零 DDL 与三端（file/sqlite/mysql）持久化原子更新一致性"}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "遵循 system/business 日志通道、关键上下文字段与严格脱敏规范"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "遵循定向 unittest 风格、仓库卫生检查与本地/远端验证边界"}
