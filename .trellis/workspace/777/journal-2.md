@@ -507,3 +507,38 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 
 - 上线前在隔离环境补充真实 MySQL 8.4 InnoDB 行锁并发及真实 Redis + Celery 多 Worker SIGKILL 防饿死压测。
 - 按需另立任务决定是否同步维护历史测试 test_schema_adds_missing_keys_without_rewriting_job_or_file_data。
+
+
+## Session 77: Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁
+
+**Date**: 2026-12-05
+**Task**: Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁
+**Branch**: `main`
+
+### Summary
+
+完成 Batch 3A（12-05-document-job-async-resilience-sweeper-batch3a）全量实施、独立只读风险审查 12 项整改及 V1/V2/V3 验收（零 DDL）。
+
+### Main Changes
+
+- R-P0-1：翻译批次投递失败回退与 queued 超时 ABA CAS 回收（三端适配器补齐 expected_dispatched_task_id 与 require_updated_before）。
+- R-P0-2/R-P0-3：Preview busy 按 job.timeout_at 封顶延迟重试；Celery prefork 跨进程停机标志文件、SoftTimeLimitExceeded 闭环与全 6 处投递 task_id 唯一化。
+- 集群锁低频 Periodic Sweeper（-sweep-epoch 节流不改 updated_at、活跃租约防饿死）与 R-P1-2a 保留清理/孤儿对账分布式锁。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f77a6e2d` | (see git log) |
+
+### Testing
+
+- [OK] V1 核心单测 133/133 PASS；V2 域级回归 70/70 PASS；V3 OpenAPI 10/10 PASS、recovery 导入隔离 PASS、仓库卫生 42 文件 0 命中 PASS。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 启动 Batch 3B（12-05-hotpath-scan-lock-oom-optimization-batch3b）热路径全表扫、只读锁降级、写放大与 OOM 流式收敛实施。

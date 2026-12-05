@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 76
+- **Total Sessions**: 77
 - **Last Active**: 2026-12-05
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~509 | Active |
+| `journal-2.md` | ~544 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 77 | 2026-12-05 | Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁 | `f77a6e2d` | `main` |
 | 76 | 2026-12-05 | Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用 | `17d89a95` | `main` |
 | 75 | 2026-12-05 | 完成 Batch 2A：DocumentJob 同事务 SAVEPOINT 事件写入与外围异常隔离 | `d4b75e9` | `main` |
 | 74 | 2026-12-05 | 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏 | `fb68218d` | `main` |
