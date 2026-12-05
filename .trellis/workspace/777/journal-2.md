@@ -411,3 +411,24 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 
 - 待一个完整 JWT 周期后将生产 AUTH_JWT_REQUIRE_ISS_AUD 切换为 true
 - 后续发布以 657d66fc-batch4-20261205T045537Z 的 .env 与 hostdzire.override.yml 为基线；更新默认模板前先在 MySQL 登记新版本再解除 a1088a3 只读绑定
+
+
+## Session 74: 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏
+
+**Date**: 2026-12-05
+**Task**: 第一批高优项：Callback 并发租约、启动恢复集群锁/停机安全与默认严格生产护栏
+**Branch**: `main`
+
+### Summary
+
+完成静态审查第一批 R1-R3（零 DDL）：补齐三后端 Callback 原子租约与终态 CAS（含异常回写 failed 与取消对账保护）；以窄查询与原子化 file_retention_cleanup_locks 消除启动恢复全表扫与多实例重复投递（含 InnoDB 1062/1213 重试、30s 冷却与 API 停机线程协作 join）；将 production_strict_config_guard 默认改为 True 并纳入 MySQL 自动 DDL 禁令及逃生告警；同步 Spec、完成独立只读风险审查与 118 项定向测试及 34 文件仓库卫生检查。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `fb68218d` | (see git log) |
+
+### Status
+
+[OK] **Completed**
