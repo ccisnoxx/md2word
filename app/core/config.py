@@ -173,6 +173,8 @@ class Settings(BaseSettings):
     health_write_probe_cache_ttl_seconds: float = Field(default=5.0, ge=0.0, le=60.0)
     translation_provider_batch_max_concurrency_per_job: int = 4
     translation_provider_batch_lease_seconds: int = 900
+    # 翻译批次执行租约后台心跳续租间隔（秒）；0 表示关闭后台心跳线程（便于确定性单测）。
+    translation_provider_batch_lease_renew_interval_seconds: int = Field(default=60, ge=0, le=600)
     translation_provider_batch_max_attempts: int = 2
     # 翻译批次停留在 queued 且超过该阈值（秒）未进入 running 时自动回收回 pending；0 表示关闭。
     translation_batch_queued_stale_seconds: int = Field(default=120, ge=0, le=86_400)
@@ -279,6 +281,8 @@ class Settings(BaseSettings):
     startup_recovery_cooldown_seconds: int = Field(default=30, ge=0, le=600)
     # API 停机等待后台启动恢复线程协作退出的最大宽限期（秒）。
     startup_recovery_shutdown_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    # 单轮启动恢复最多扫描处理的任务数上限；0 表示不限制，超出部分交由周期扫尾持续接管。
+    startup_recovery_max_jobs_per_run: int = Field(default=500, ge=0, le=10_000)
     # 集群锁保护的低频周期扫尾开关与参数；仅在 celery 模式且未禁用启动恢复时启后台线程。
     periodic_recovery_sweep_enabled: bool = True
     periodic_recovery_sweep_interval_seconds: int = Field(default=60, ge=0, le=3600)
@@ -726,6 +730,15 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "DOCUMENT_JOB_STAGE_LEASE_RENEW_INTERVAL_SECONDS 必须小于 DOCUMENT_JOB_STAGE_LEASE_SECONDS。"
+            )
+        if (
+            self.translation_provider_batch_lease_renew_interval_seconds > 0
+            and self.translation_provider_batch_lease_renew_interval_seconds
+            >= self.translation_provider_batch_lease_seconds
+        ):
+            raise ValueError(
+                "TRANSLATION_PROVIDER_BATCH_LEASE_RENEW_INTERVAL_SECONDS 必须小于 "
+                "TRANSLATION_PROVIDER_BATCH_LEASE_SECONDS。"
             )
         if 0 < self.translation_batch_queued_stale_seconds < 30:
             raise ValueError("TRANSLATION_BATCH_QUEUED_STALE_SECONDS 必须为 0（关闭）或不小于 30 秒。")

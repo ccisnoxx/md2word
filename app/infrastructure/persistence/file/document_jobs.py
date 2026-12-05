@@ -1092,6 +1092,67 @@ class FileDocumentJobTranslationBatchRepository:
             self._write_record(updated)
             return updated
 
+    def renew_translation_batch_lease(
+        self,
+        batch_id: str,
+        *,
+        expected_generation: int,
+        expected_attempt_count: int,
+        expected_lease_owner: str,
+        lease_expires_at: datetime,
+        now: datetime | None = None,
+    ) -> DocumentJobTranslationBatchRecord | None:
+        """校验任务与当前批次租约归属后延长 lease_expires_at；不递增 attempt_count。"""
+
+        existing = self.get_translation_batch(batch_id)
+        if existing is None:
+            raise FileNotFoundError(f"translation batch 不存在: {batch_id}")
+        raw_now = now or utc_now()
+        checked_now = raw_now if raw_now.tzinfo is not None else raw_now.replace(tzinfo=timezone.utc)
+        normalized_expires = (
+            lease_expires_at
+            if lease_expires_at.tzinfo is not None
+            else lease_expires_at.replace(tzinfo=timezone.utc)
+        )
+        with record_lock(self.backend.document_jobs_dir / existing.job_id / "job.lock"):
+            job = self._read_job_unlocked(existing.job_id)
+            current = self._read_record_by_id(batch_id)
+            if (
+                job is None
+                or job.retry_count != expected_generation
+                or job.status != "running"
+                or job.stage != "translating"
+                or job.is_deleting_or_deleted
+                or job.archived_at is not None
+                or (
+                    job.timeout_at is not None
+                    and (
+                        job.timeout_at
+                        if job.timeout_at.tzinfo is not None
+                        else job.timeout_at.replace(tzinfo=timezone.utc)
+                    )
+                    <= checked_now
+                )
+            ):
+                return None
+            if (
+                current is None
+                or current.generation != expected_generation
+                or current.status != "running"
+                or current.attempt_count != expected_attempt_count
+                or current.lease_owner != expected_lease_owner
+            ):
+                return None
+            updated = self._updated_record(
+                current,
+                {
+                    "lease_expires_at": normalized_expires,
+                    "updated_at": checked_now,
+                },
+            )
+            self._write_record(updated)
+            return updated
+
     def release_translation_batch_lease(
         self,
         batch_id: str,

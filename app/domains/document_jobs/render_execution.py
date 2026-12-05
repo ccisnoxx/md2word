@@ -1063,7 +1063,7 @@ class WordRenderExecution:
                     image_budget=image_budget,
                 )
                 if preflight.has_degradations and not preflight.budget_exceeded:
-                    if lease_guard.should_abort():
+                    if not lease_guard.ensure_lease_active():
                         return rendering, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
                     all_preflight_ids = [*preflight.table_block_ids, *preflight.image_block_ids]
                     preflight_context = {
@@ -1102,7 +1102,7 @@ class WordRenderExecution:
             object_degradation_rounds = 0
             page_degradation_rounds = 0
             while True:
-                if lease_guard.should_abort():
+                if not lease_guard.ensure_lease_active():
                     return rendering, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
                 try:
                     render_result = render(rendering, document_ir)
@@ -1262,7 +1262,7 @@ class WordRenderExecution:
             if uploading is None:
                 return checking, "finish_selected"
             attempt = uploading
-            if lease_guard.should_abort():
+            if not lease_guard.ensure_lease_active():
                 return uploading, ("finish_selected" if lease_guard.lease_lost.is_set() else "done")
             renderer_metadata, preparation = save_report(uploading, ir_file, ir_bytes, renderer_metadata, self.file_service)
             publication_provenance = capture_render_publication_provenance(

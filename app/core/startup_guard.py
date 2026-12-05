@@ -276,9 +276,14 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "startup_recovery_lock_ttl_seconds": settings.startup_recovery_lock_ttl_seconds,
         "startup_recovery_cooldown_seconds": settings.startup_recovery_cooldown_seconds,
         "startup_recovery_shutdown_timeout_seconds": settings.startup_recovery_shutdown_timeout_seconds,
+        "startup_recovery_max_jobs_per_run": settings.startup_recovery_max_jobs_per_run,
         "document_job_stage_lease_seconds": settings.document_job_stage_lease_seconds,
         "document_job_stage_lease_renew_interval_seconds": settings.document_job_stage_lease_renew_interval_seconds,
         "document_job_stage_lease_retry_max_delay_seconds": settings.document_job_stage_lease_retry_max_delay_seconds,
+        "translation_provider_batch_lease_seconds": settings.translation_provider_batch_lease_seconds,
+        "translation_provider_batch_lease_renew_interval_seconds": (
+            settings.translation_provider_batch_lease_renew_interval_seconds
+        ),
         "translation_batch_queued_stale_seconds": settings.translation_batch_queued_stale_seconds,
         "periodic_recovery_sweep_enabled": settings.periodic_recovery_sweep_enabled,
         "periodic_recovery_sweep_interval_seconds": settings.periodic_recovery_sweep_interval_seconds,

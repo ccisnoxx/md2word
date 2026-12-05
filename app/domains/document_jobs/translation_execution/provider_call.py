@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from datetime import timedelta
@@ -26,12 +27,14 @@ from app.domains.document_jobs.translation_execution.deps import TranslationExec
 from app.domains.document_jobs.translation_execution.failure import TranslationFailureHandler
 from app.domains.document_jobs.translation_execution.generation import TranslationGenerationCoordinator
 from app.domains.document_jobs.translation_execution.integrity_binding import TranslationIntegrityBinder
+from app.domains.document_jobs.translation_execution.lease import TranslationBatchLeaseGuard
 from app.domains.document_jobs.translation_execution.planning import TranslationPlanner
 from app.domains.resources.models import utc_now
 from app.domains.translation.audit import TranslationCallAuditRecorder
 from app.domains.translation.document_ir_translator import (
     DocumentIRTranslationError,
     TranslationCanceledError,
+    TranslationLeaseLostError,
     TranslationWorkerShutdownError,
 )
 from app.domains.translation.integrity import TranslationIntegrityError
@@ -118,6 +121,33 @@ class TranslationBatchRunner:
                 return reconciled
             return None
 
+        started_at = time.perf_counter()
+        with TranslationBatchLeaseGuard(
+            self.deps.translation_batch_repository,
+            claimed,
+            ttl_seconds=self.deps.settings.translation_provider_batch_lease_seconds,
+            renew_interval_seconds=self.deps.settings.translation_provider_batch_lease_renew_interval_seconds,
+            trace_id=trace_id,
+        ) as batch_lease:
+            return self._execute_claimed_batch(
+                job=job,
+                claimed=claimed,
+                batch_lease=batch_lease,
+                prior_truncation=prior_truncation,
+                trace_id=trace_id,
+                started_at=started_at,
+            )
+
+    def _execute_claimed_batch(
+        self,
+        *,
+        job: DocumentJobRecord,
+        claimed: DocumentJobTranslationBatchRecord,
+        batch_lease: TranslationBatchLeaseGuard,
+        prior_truncation: bool,
+        trace_id: str | None,
+        started_at: float,
+    ) -> DocumentJobTranslationBatchRecord | None:
         prepared = None
         request = None
         binding = None
@@ -131,7 +161,6 @@ class TranslationBatchRunner:
         result: TranslationProviderResult | None = None
         recorder: TranslationCallAuditRecorder | None = None
         batch_committed_succeeded: DocumentJobTranslationBatchRecord | None = None
-        started_at = time.perf_counter()
         try:
             source_file, source_document_ir = self.planner.read_source(job, claimed.source_document_ir_file_id)
             _targets, items = self.deps.document_ir_translation_service.extract_translation_items(source_document_ir)
@@ -213,6 +242,7 @@ class TranslationBatchRunner:
                     normalize_provider_error=True,
                     should_cancel=_is_batch_job_canceled,
                     should_abort=is_worker_shutting_down,
+                    check_lease=lambda force_renew: batch_lease.ensure_active(force_renew=force_renew),
                 )
                 provider_called = True
                 result = outcome.result
@@ -248,6 +278,11 @@ class TranslationBatchRunner:
                 request = prepared.request
                 table_context_summary = prepared.table_context_summary
                 binding = self.binder.binding(job, claimed, source_file, translation_profile, term_version)
+                if not batch_lease.ensure_active(force_renew=False):
+                    raise TranslationLeaseLostError(
+                        "翻译批次租约已失守，已于 Provider 调用前协作中止。",
+                        provider_called=False,
+                    )
                 provider_called = True
                 try:
                     result = self.deps.document_ir_translation_service.provider.translate(request)
@@ -296,6 +331,12 @@ class TranslationBatchRunner:
                 current, claimed.source_document_ir_file_id,
             )
             expected_plans = self.planner.build_expected_plans(current, current_source_ir)
+            # 写结果 Artifact 前强制同步确认租约归属，避免失守后落盘无主结果对象。
+            if not batch_lease.ensure_active(force_renew=True):
+                raise TranslationLeaseLostError(
+                    "翻译批次租约已失守，已放弃写入结果 Artifact 并静默让出。",
+                    provider_called=True,
+                )
             try:
                 result_file = self.artifacts.register_batch_result(
                     job,
@@ -352,6 +393,7 @@ class TranslationBatchRunner:
                     claimed, generation=claimed.generation, trace_id=trace_id,
                 )
             batch_committed_succeeded = succeeded
+            batch_lease.mark_finished()
             event_payload = {
                 "batch_id": succeeded.id,
                 "generation": succeeded.generation,
@@ -373,6 +415,24 @@ class TranslationBatchRunner:
             )
             self.generation.finalize(job.id, generation=succeeded.generation, trace_id=trace_id)
             return succeeded
+        except TranslationLeaseLostError:
+            if batch_committed_succeeded is not None:
+                return batch_committed_succeeded
+            logging.getLogger("system").warning(
+                "[trace_id=%s job_id=%s batch_id=%s generation=%s attempt_count=%s] "
+                "翻译批次租约已失守，已中止后续调用并静默让出执行权。",
+                trace_id,
+                claimed.job_id,
+                claimed.id,
+                claimed.generation,
+                claimed.attempt_count,
+            )
+            if recorder is not None and chunk_path_used and not audit_started and recorder_call_log_file_ids(recorder):
+                self._record_audit_events(job, recorder, trace_id=trace_id)
+            try:
+                return self.deps.translation_batch_repository.get_translation_batch(claimed.id) or claimed
+            except Exception:
+                return claimed
         except TranslationWorkerShutdownError as exc:
             if batch_committed_succeeded is not None:
                 return batch_committed_succeeded
@@ -458,6 +518,21 @@ class TranslationBatchRunner:
         except (SoftTimeLimitExceeded, KeyError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
             if batch_committed_succeeded is not None:
                 return batch_committed_succeeded
+            if batch_lease.is_lost() and not isinstance(exc, SoftTimeLimitExceeded):
+                logging.getLogger("system").warning(
+                    "[trace_id=%s job_id=%s batch_id=%s generation=%s attempt_count=%s error_type=%s] "
+                    "翻译批次异常时检测到租约已失守，静默让出以避免覆写新持有者。",
+                    trace_id,
+                    claimed.job_id,
+                    claimed.id,
+                    claimed.generation,
+                    claimed.attempt_count,
+                    type(exc).__name__,
+                )
+                try:
+                    return self.deps.translation_batch_repository.get_translation_batch(claimed.id) or claimed
+                except Exception:
+                    return claimed
             if isinstance(exc, SoftTimeLimitExceeded):
                 current = self.deps.job_repository.get_document_job(claimed.job_id)
                 if current is None or current.retry_count != claimed.generation:

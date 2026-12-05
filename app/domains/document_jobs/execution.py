@@ -506,7 +506,7 @@ class DocumentJobExecutionService:
 
                 image_file_ids: list[str] = []
                 for image_asset in result.image_assets:
-                    if guard.should_abort():
+                    if not guard.ensure_lease_active():
                         return self.job_repository.get_document_job(job.id) or job
                     image_file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id,
@@ -540,7 +540,7 @@ class DocumentJobExecutionService:
                             ir_asset.mime_type = image_file.mime_type
                             ir_asset.checksum_sha256 = image_file.checksum_sha256
                             break
-                if guard.should_abort():
+                if not guard.ensure_lease_active():
                     return self.job_repository.get_document_job(job.id) or job
                 image_archive_file = self._register_image_assets_archive(
                     job,
@@ -552,7 +552,7 @@ class DocumentJobExecutionService:
                 # QA 图只由 IR 引用，不能混入渲染图片列表、资源包或主记录 image_asset_file_ids。
                 assets_by_id = {asset.id: asset for asset in result.document.assets}
                 for reference in result.table_reference_assets:
-                    if guard.should_abort():
+                    if not guard.ensure_lease_active():
                         return self.job_repository.get_document_job(job.id) or job
                     reference_file = self.file_service.register_generated_content(
                         tenant_id=job.tenant_id, company_id=job.company_id, job_id=job.id, created_by=job.created_by,
@@ -573,7 +573,7 @@ class DocumentJobExecutionService:
                     asset.mime_type, asset.checksum_sha256 = reference_file.mime_type, reference_file.checksum_sha256
 
                 for pending in result.table_placeholder_assets:
-                    if guard.should_abort():
+                    if not guard.ensure_lease_active():
                         return self.job_repository.get_document_job(job.id) or job
                     binding = next(item for item in result.document.metadata.table_placeholders if item.asset_ref == pending.asset_id)
                     file = self.file_service.register_generated_content(
@@ -589,6 +589,8 @@ class DocumentJobExecutionService:
                 document_ir = result.document
                 decode_table_references(document_ir, require_bound=True)
                 decode_placeholders(document_ir, require_bound=True)
+                if not guard.ensure_lease_active():
+                    return self.job_repository.get_document_job(job.id) or job
                 if is_translation_document_job_mode(job.mode):
                     registered = self._register_source_ir_record(
                         job,

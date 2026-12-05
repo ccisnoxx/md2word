@@ -13,6 +13,10 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from app.core.config import Settings
+from app.core.coordination.distributed_lease import (
+    DistributedLeaseGuard,
+    DistributedLeaseRepositoryProtocol,
+)
 from app.core.errors import ApplicationError
 from app.domains.document_jobs.execution import DocumentJobTaskQueueProtocol
 from app.domains.document_jobs.execution_support import (
@@ -37,10 +41,6 @@ from app.domains.document_jobs.repository import (
 )
 from app.domains.document_jobs.stage_lease import has_active_stage_lease, to_utc
 from app.domains.document_jobs.workflow import ACTIVE_DOCUMENT_JOB_STATUSES, TERMINAL_DOCUMENT_JOB_STATUSES
-from app.domains.files.cleanup_lock import (
-    FileRetentionCleanupLockRecord,
-    FileRetentionCleanupLockRepositoryProtocol,
-)
 from app.domains.resources.models import utc_now
 
 
@@ -427,7 +427,7 @@ class DocumentJobRecoveryService:
         translation_batch_repository: DocumentJobTranslationBatchRepositoryProtocol | None = None,
         startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
         periodic_recovery_tracker: PeriodicRecoverySweepStateTracker | None = None,
-        coordination_lock_repository: FileRetentionCleanupLockRepositoryProtocol | None = None,
+        coordination_lock_repository: DistributedLeaseRepositoryProtocol | None = None,
         event_failure_tracker: JobEventFailureTracker | None = None,
     ) -> None:
         self.settings = settings
@@ -702,181 +702,186 @@ class DocumentJobRecoveryService:
             )
             return result
 
-        held_lock: FileRetentionCleanupLockRecord | None = None
         lock_name = STARTUP_RECOVERY_POLLING_LOCK_NAME if polling_only else STARTUP_RECOVERY_FULL_LOCK_NAME
         lock_owner = self._recovery_lock_owner(resolved_mode)
+        suppress_locks = (STARTUP_RECOVERY_FULL_LOCK_NAME,) if polling_only else ()
 
-        def _release_held_lock(*, succeeded: bool) -> None:
-            nonlocal held_lock
-            if held_lock is None or self.coordination_lock_repository is None:
-                return
-            lock_to_release = held_lock
-            held_lock = None
-            now = utc_now()
-            metadata_patch = {"last_succeeded_at": now.isoformat()} if succeeded else None
-            try:
-                self.coordination_lock_repository.release_lock(
-                    lock_name,
-                    owner_id=lock_owner,
-                    fencing_token=lock_to_release.fencing_token,
-                    now=now,
-                    metadata_patch=metadata_patch,
-                    allow_expired=True,
-                )
-            except Exception as release_exc:
-                self.logger.warning(
-                    "[trace_id=%s document_jobs_recovery=startup lock_name=%s status=lock_release_failed error_type=%s] "
-                    "释放启动恢复集群租约失败，将等待 TTL 自动过期。",
-                    trace_id,
-                    lock_name,
-                    type(release_exc).__name__,
-                )
-
-        try:
-            if self.coordination_lock_repository is not None:
-                suppress_locks = (STARTUP_RECOVERY_FULL_LOCK_NAME,) if polling_only else ()
-                attempt = self.coordination_lock_repository.try_acquire_lock(
-                    lock_name,
-                    owner_id=lock_owner,
-                    ttl_seconds=self.settings.startup_recovery_lock_ttl_seconds,
-                    now=utc_now(),
-                    cooldown_seconds=self.settings.startup_recovery_cooldown_seconds,
-                    suppress_if_active_or_recent_lock_names=suppress_locks,
-                    metadata={"mode": resolved_mode, "trace_id": str(trace_id or "")},
-                )
-                if not attempt.acquired or attempt.record is None:
-                    skipped_reason = (
-                        "startup_recovery_recently_completed"
-                        if attempt.reason == "recently_completed"
-                        else "startup_recovery_lock_held"
-                    )
-                    result = DocumentJobStartupRecoveryResult(
-                        scanned_jobs=0,
-                        eligible_jobs=0,
-                        queued_jobs=0,
-                        ignored_callback_messages=0,
-                        failed_jobs=0,
-                        skipped_reason=skipped_reason,
-                    )
-                    self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
-                    self.logger.info(
-                        "[trace_id=%s document_jobs_recovery=startup mode=%s lock_name=%s status=skipped reason=%s]",
-                        trace_id,
-                        resolved_mode,
-                        lock_name,
-                        skipped_reason,
-                    )
-                    return result
-                held_lock = attempt.record
-
-            if stop_event is not None and stop_event.is_set():
-                result = DocumentJobStartupRecoveryResult(
-                    scanned_jobs=0,
-                    eligible_jobs=0,
-                    queued_jobs=0,
-                    ignored_callback_messages=0,
-                    failed_jobs=0,
-                    skipped_reason="startup_recovery_aborted_on_shutdown",
-                )
-                _release_held_lock(succeeded=False)
-                self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
-                self.logger.info(
-                    "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown]",
-                    trace_id,
-                    resolved_mode,
-                )
-                return result
-
-            jobs = self._load_startup_recovery_candidates(polling_only=polling_only)
-            scanned_jobs = 0
-            eligible_jobs = 0
-            queued_jobs = 0
-            ignored_callback_messages = 0
-            failed_jobs = 0
-            run_inline = self.settings.document_jobs_worker_backend == "eager"
-            for job in jobs:
-                if stop_event is not None and stop_event.is_set():
-                    result = DocumentJobStartupRecoveryResult(
-                        scanned_jobs=scanned_jobs,
-                        eligible_jobs=eligible_jobs,
-                        queued_jobs=queued_jobs,
-                        ignored_callback_messages=ignored_callback_messages,
-                        failed_jobs=failed_jobs,
-                        skipped_reason="startup_recovery_aborted_on_shutdown",
-                    )
-                    _release_held_lock(succeeded=False)
-                    self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
-                    self.logger.info(
-                        "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown scanned_jobs=%s queued_jobs=%s]",
-                        trace_id,
-                        resolved_mode,
-                        scanned_jobs,
-                        queued_jobs,
-                    )
-                    return result
-                scanned_jobs += 1
-                try:
-                    preview = self.preview_replay(job.id)
-                    if not preview.eligible:
-                        continue
-                    if stop_event is not None and stop_event.is_set():
-                        result = DocumentJobStartupRecoveryResult(
-                            scanned_jobs=scanned_jobs,
-                            eligible_jobs=eligible_jobs,
-                            queued_jobs=queued_jobs,
-                            ignored_callback_messages=ignored_callback_messages,
-                            failed_jobs=failed_jobs,
-                            skipped_reason="startup_recovery_aborted_on_shutdown",
-                        )
-                        _release_held_lock(succeeded=False)
-                        self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
-                        self.logger.info(
-                            "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown scanned_jobs=%s queued_jobs=%s]",
-                            trace_id,
-                            resolved_mode,
-                            scanned_jobs,
-                            queued_jobs,
-                        )
-                        return result
-                    eligible_jobs += 1
-                    replay = self.execute_replay(job.id, trace_id=trace_id, run_inline=run_inline)
-                    if replay.queued_task_id is not None or (
-                        replay.preview.job and replay.preview.job.status not in TERMINAL_DOCUMENT_JOB_STATUSES
-                    ):
-                        queued_jobs += 1
-                    ignored_callback_messages += replay.ignored_callback_messages
-                except Exception:
-                    failed_jobs += 1
-                    self.logger.exception(
-                        "[trace_id=%s document_jobs_recovery=startup job_id=%s status=failed]",
-                        trace_id,
-                        job.id,
-                    )
+        def _finish_startup_skipped(
+            *,
+            reason: str,
+            scanned: int = 0,
+            eligible: int = 0,
+            queued: int = 0,
+            ignored: int = 0,
+            failed: int = 0,
+            lease_guard: DistributedLeaseGuard | None = None,
+        ) -> DocumentJobStartupRecoveryResult:
+            if lease_guard is not None:
+                lease_guard.release(succeeded=False)
             result = DocumentJobStartupRecoveryResult(
-                scanned_jobs=scanned_jobs,
-                eligible_jobs=eligible_jobs,
-                queued_jobs=queued_jobs,
-                ignored_callback_messages=ignored_callback_messages,
-                failed_jobs=failed_jobs,
+                scanned_jobs=scanned,
+                eligible_jobs=eligible,
+                queued_jobs=queued,
+                ignored_callback_messages=ignored,
+                failed_jobs=failed,
+                skipped_reason=reason,
             )
-            _release_held_lock(succeeded=(failed_jobs == 0))
-            snapshot = self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+            self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
             self.logger.info(
-                "[trace_id=%s document_jobs_recovery=startup mode=%s status=%s scanned_jobs=%s eligible_jobs=%s queued_jobs=%s ignored_callbacks=%s failed_jobs=%s duration_ms=%s]",
+                "[trace_id=%s document_jobs_recovery=startup mode=%s lock_name=%s status=skipped reason=%s "
+                "scanned_jobs=%s queued_jobs=%s]",
                 trace_id,
-                snapshot.mode,
-                snapshot.status,
-                snapshot.scanned_jobs,
-                snapshot.eligible_jobs,
-                snapshot.queued_jobs,
-                snapshot.ignored_callback_messages,
-                snapshot.failed_jobs,
-                snapshot.duration_ms,
+                resolved_mode,
+                lock_name,
+                reason,
+                scanned,
+                queued,
             )
             return result
+
+        try:
+            with DistributedLeaseGuard(
+                self.coordination_lock_repository,
+                lock_name,
+                owner_id=lock_owner,
+                ttl_seconds=self.settings.startup_recovery_lock_ttl_seconds,
+                cooldown_seconds=self.settings.startup_recovery_cooldown_seconds,
+                suppress_if_active_or_recent_lock_names=suppress_locks,
+                metadata={"mode": resolved_mode, "trace_id": str(trace_id or "")},
+                trace_id=trace_id,
+                log_context="startup_recovery",
+                now_fn=utc_now,
+            ) as lease:
+                if not lease.acquired:
+                    skipped_reason = (
+                        "startup_recovery_recently_completed"
+                        if lease.acquire_reason == "recently_completed"
+                        else "startup_recovery_lock_held"
+                    )
+                    return _finish_startup_skipped(reason=skipped_reason)
+
+                if stop_event is not None and stop_event.is_set():
+                    return _finish_startup_skipped(
+                        reason="startup_recovery_aborted_on_shutdown",
+                        lease_guard=lease,
+                    )
+
+                jobs = self._load_startup_recovery_candidates(polling_only=polling_only)
+                max_jobs = max(0, int(self.settings.startup_recovery_max_jobs_per_run))
+                if max_jobs > 0 and len(jobs) > max_jobs:
+                    self.logger.info(
+                        "[trace_id=%s document_jobs_recovery=startup mode=%s status=truncated_by_limit "
+                        "total_candidates=%s max_jobs_per_run=%s]",
+                        trace_id,
+                        resolved_mode,
+                        len(jobs),
+                        max_jobs,
+                    )
+                    jobs = jobs[:max_jobs]
+
+                if stop_event is not None and stop_event.is_set():
+                    return _finish_startup_skipped(
+                        reason="startup_recovery_aborted_on_shutdown",
+                        lease_guard=lease,
+                    )
+                if not lease.ensure_active():
+                    return _finish_startup_skipped(
+                        reason="startup_recovery_aborted_lease_lost",
+                        lease_guard=lease,
+                    )
+
+                scanned_jobs = 0
+                eligible_jobs = 0
+                queued_jobs = 0
+                ignored_callback_messages = 0
+                failed_jobs = 0
+                run_inline = self.settings.document_jobs_worker_backend == "eager"
+                for job in jobs:
+                    if stop_event is not None and stop_event.is_set():
+                        return _finish_startup_skipped(
+                            reason="startup_recovery_aborted_on_shutdown",
+                            scanned=scanned_jobs,
+                            eligible=eligible_jobs,
+                            queued=queued_jobs,
+                            ignored=ignored_callback_messages,
+                            failed=failed_jobs,
+                            lease_guard=lease,
+                        )
+                    if not lease.ensure_active():
+                        return _finish_startup_skipped(
+                            reason="startup_recovery_aborted_lease_lost",
+                            scanned=scanned_jobs,
+                            eligible=eligible_jobs,
+                            queued=queued_jobs,
+                            ignored=ignored_callback_messages,
+                            failed=failed_jobs,
+                            lease_guard=lease,
+                        )
+                    scanned_jobs += 1
+                    try:
+                        preview = self.preview_replay(job.id)
+                        if not preview.eligible:
+                            continue
+                        if stop_event is not None and stop_event.is_set():
+                            return _finish_startup_skipped(
+                                reason="startup_recovery_aborted_on_shutdown",
+                                scanned=scanned_jobs,
+                                eligible=eligible_jobs,
+                                queued=queued_jobs,
+                                ignored=ignored_callback_messages,
+                                failed=failed_jobs,
+                                lease_guard=lease,
+                            )
+                        if not lease.ensure_active():
+                            return _finish_startup_skipped(
+                                reason="startup_recovery_aborted_lease_lost",
+                                scanned=scanned_jobs,
+                                eligible=eligible_jobs,
+                                queued=queued_jobs,
+                                ignored=ignored_callback_messages,
+                                failed=failed_jobs,
+                                lease_guard=lease,
+                            )
+                        eligible_jobs += 1
+                        replay = self.execute_replay(job.id, trace_id=trace_id, run_inline=run_inline)
+                        if replay.queued_task_id is not None or (
+                            replay.preview.job and replay.preview.job.status not in TERMINAL_DOCUMENT_JOB_STATUSES
+                        ):
+                            queued_jobs += 1
+                        ignored_callback_messages += replay.ignored_callback_messages
+                    except Exception:
+                        failed_jobs += 1
+                        self.logger.exception(
+                            "[trace_id=%s document_jobs_recovery=startup job_id=%s status=failed]",
+                            trace_id,
+                            job.id,
+                        )
+                result = DocumentJobStartupRecoveryResult(
+                    scanned_jobs=scanned_jobs,
+                    eligible_jobs=eligible_jobs,
+                    queued_jobs=queued_jobs,
+                    ignored_callback_messages=ignored_callback_messages,
+                    failed_jobs=failed_jobs,
+                )
+                if failed_jobs == 0:
+                    lease.mark_succeeded()
+                lease.release()
+                snapshot = self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+                self.logger.info(
+                    "[trace_id=%s document_jobs_recovery=startup mode=%s status=%s scanned_jobs=%s eligible_jobs=%s queued_jobs=%s ignored_callbacks=%s failed_jobs=%s duration_ms=%s]",
+                    trace_id,
+                    snapshot.mode,
+                    snapshot.status,
+                    snapshot.scanned_jobs,
+                    snapshot.eligible_jobs,
+                    snapshot.queued_jobs,
+                    snapshot.ignored_callback_messages,
+                    snapshot.failed_jobs,
+                    snapshot.duration_ms,
+                )
+                return result
         except Exception as exc:
             error_code = type(exc).__name__
-            _release_held_lock(succeeded=False)
             self.startup_recovery_tracker.mark_failed(error_code, mode=resolved_mode)
             self.logger.exception(
                 "[trace_id=%s document_jobs_recovery=startup mode=%s status=failed error_code=%s]",
@@ -892,8 +897,6 @@ class DocumentJobRecoveryService:
                 failed_jobs=1,
                 error_code=error_code,
             )
-        finally:
-            _release_held_lock(succeeded=False)
 
     def _has_stale_translation_batches(self, job: DocumentJobRecord, *, now: datetime) -> bool:
         """检测 translating 阶段是否存在过期 running 批次、滞留 queued 批次或停滞未推进的根计划。"""
@@ -1149,147 +1152,181 @@ class DocumentJobRecoveryService:
             self.periodic_recovery_tracker.mark_finished(result)
             return result
 
-        held_lock: FileRetentionCleanupLockRecord | None = None
         lock_name = PERIODIC_RECOVERY_SWEEP_LOCK_NAME
         lock_owner = self._recovery_lock_owner("periodic_sweep")
 
-        def _release_held_lock(*, succeeded: bool) -> None:
-            nonlocal held_lock
-            if held_lock is None or self.coordination_lock_repository is None:
-                return
-            lock_to_release = held_lock
-            held_lock = None
-            release_now = utc_now()
-            metadata_patch = {"last_succeeded_at": release_now.isoformat()} if succeeded else None
-            try:
-                self.coordination_lock_repository.release_lock(
-                    lock_name,
-                    owner_id=lock_owner,
-                    fencing_token=lock_to_release.fencing_token,
-                    now=release_now,
-                    metadata_patch=metadata_patch,
-                    allow_expired=True,
-                )
-            except Exception as release_exc:
-                self.logger.warning(
-                    "[trace_id=%s document_jobs_recovery=periodic_sweep lock_name=%s status=lock_release_failed error_type=%s] "
-                    "释放周期扫尾集群租约失败，将等待 TTL 自动过期。",
-                    trace_id,
-                    lock_name,
-                    type(release_exc).__name__,
-                )
+        def _finish_periodic_skipped(
+            *,
+            reason: str,
+            scanned: int = 0,
+            eligible: int = 0,
+            queued: int = 0,
+            ignored: int = 0,
+            failed: int = 0,
+            lease_guard: DistributedLeaseGuard | None = None,
+        ) -> DocumentJobPeriodicRecoveryResult:
+            if lease_guard is not None:
+                lease_guard.release(succeeded=False)
+            result = DocumentJobPeriodicRecoveryResult(
+                scanned_jobs=scanned,
+                eligible_jobs=eligible,
+                queued_jobs=queued,
+                ignored_callback_messages=ignored,
+                failed_jobs=failed,
+                skipped_reason=reason,
+            )
+            self.periodic_recovery_tracker.mark_finished(result)
+            return result
 
         try:
-            if self.coordination_lock_repository is not None:
-                attempt = self.coordination_lock_repository.try_acquire_lock(
-                    lock_name,
-                    owner_id=lock_owner,
-                    ttl_seconds=self.settings.periodic_recovery_sweep_lock_ttl_seconds,
-                    now=utc_now(),
-                    cooldown_seconds=self.settings.periodic_recovery_sweep_cooldown_seconds,
-                    suppress_if_active_or_recent_lock_names=(STARTUP_RECOVERY_FULL_LOCK_NAME,),
-                    metadata={"mode": "periodic_sweep", "trace_id": str(trace_id or "")},
-                )
-                if not attempt.acquired or attempt.record is None:
+            with DistributedLeaseGuard(
+                self.coordination_lock_repository,
+                lock_name,
+                owner_id=lock_owner,
+                ttl_seconds=self.settings.periodic_recovery_sweep_lock_ttl_seconds,
+                cooldown_seconds=self.settings.periodic_recovery_sweep_cooldown_seconds,
+                suppress_if_active_or_recent_lock_names=(STARTUP_RECOVERY_FULL_LOCK_NAME,),
+                metadata={"mode": "periodic_sweep", "trace_id": str(trace_id or "")},
+                trace_id=trace_id,
+                log_context="periodic_recovery_sweep",
+                now_fn=utc_now,
+            ) as lease:
+                if not lease.acquired:
                     skipped_reason = (
                         "periodic_recovery_recently_completed"
-                        if attempt.reason == "recently_completed"
+                        if lease.acquire_reason == "recently_completed"
                         else "periodic_recovery_lock_held"
                     )
-                    result = DocumentJobPeriodicRecoveryResult(
-                        scanned_jobs=0,
-                        eligible_jobs=0,
-                        queued_jobs=0,
-                        ignored_callback_messages=0,
-                        failed_jobs=0,
-                        skipped_reason=skipped_reason,
-                    )
-                    self.periodic_recovery_tracker.mark_finished(result)
-                    return result
-                held_lock = attempt.record
+                    return _finish_periodic_skipped(reason=skipped_reason)
 
-            candidates = self._load_startup_recovery_candidates(polling_only=False)
-            candidates.sort(key=lambda item: (to_utc(item.updated_at), item.id))
-            max_jobs = max(1, int(self.settings.periodic_recovery_sweep_max_jobs_per_run))
-
-            scanned_jobs = 0
-            eligible_jobs = 0
-            queued_jobs = 0
-            ignored_callback_messages = 0
-            failed_jobs = 0
-            run_inline = self.settings.document_jobs_worker_backend == "eager"
-            for job in candidates:
-                if eligible_jobs >= max_jobs:
-                    break
                 if stop_event is not None and stop_event.is_set():
-                    result = DocumentJobPeriodicRecoveryResult(
-                        scanned_jobs=scanned_jobs,
-                        eligible_jobs=eligible_jobs,
-                        queued_jobs=queued_jobs,
-                        ignored_callback_messages=ignored_callback_messages,
-                        failed_jobs=failed_jobs,
-                        skipped_reason="periodic_recovery_aborted_on_shutdown",
-                    )
-                    _release_held_lock(succeeded=False)
-                    self.periodic_recovery_tracker.mark_finished(result)
-                    return result
-                scanned_jobs += 1
-                try:
-                    sweep_now = to_utc(utc_now())
-                    if has_active_stage_lease(job, now=sweep_now):
-                        continue
-                    replayable_count = len(self.callback_message_store.list_replayable_callback_messages(job.id))
-                    reason = self._evaluate_periodic_sweep_reason(
-                        job,
-                        now=sweep_now,
-                        replayable_callbacks=replayable_count,
-                    )
-                    if reason is None:
-                        continue
-                    eligible_jobs += 1
-                    queued, ignored = self._dispatch_periodic_sweep_job(
-                        job,
-                        reason=reason,
-                        trace_id=trace_id,
-                        run_inline=run_inline,
-                        now=sweep_now,
-                    )
-                    if queued:
-                        queued_jobs += 1
-                    ignored_callback_messages += ignored
-                except Exception:
-                    failed_jobs += 1
-                    self.logger.exception(
-                        "[trace_id=%s document_jobs_recovery=periodic_sweep job_id=%s status=failed]",
-                        trace_id,
-                        job.id,
+                    return _finish_periodic_skipped(
+                        reason="periodic_recovery_aborted_on_shutdown",
+                        lease_guard=lease,
                     )
 
-            result = DocumentJobPeriodicRecoveryResult(
-                scanned_jobs=scanned_jobs,
-                eligible_jobs=eligible_jobs,
-                queued_jobs=queued_jobs,
-                ignored_callback_messages=ignored_callback_messages,
-                failed_jobs=failed_jobs,
-            )
-            _release_held_lock(succeeded=(failed_jobs == 0))
-            snapshot = self.periodic_recovery_tracker.mark_finished(result)
-            if queued_jobs > 0 or ignored_callback_messages > 0 or failed_jobs > 0:
-                self.logger.info(
-                    "[trace_id=%s document_jobs_recovery=periodic_sweep status=%s scanned_jobs=%s eligible_jobs=%s queued_jobs=%s ignored_callbacks=%s failed_jobs=%s duration_ms=%s]",
-                    trace_id,
-                    snapshot.status,
-                    snapshot.scanned_jobs,
-                    snapshot.eligible_jobs,
-                    snapshot.queued_jobs,
-                    snapshot.ignored_callback_messages,
-                    snapshot.failed_jobs,
-                    snapshot.last_duration_ms,
+                candidates = self._load_startup_recovery_candidates(polling_only=False)
+                candidates.sort(key=lambda item: (to_utc(item.updated_at), item.id))
+                max_jobs = max(1, int(self.settings.periodic_recovery_sweep_max_jobs_per_run))
+
+                if stop_event is not None and stop_event.is_set():
+                    return _finish_periodic_skipped(
+                        reason="periodic_recovery_aborted_on_shutdown",
+                        lease_guard=lease,
+                    )
+                if not lease.ensure_active():
+                    return _finish_periodic_skipped(
+                        reason="periodic_recovery_aborted_lease_lost",
+                        lease_guard=lease,
+                    )
+
+                scanned_jobs = 0
+                eligible_jobs = 0
+                queued_jobs = 0
+                ignored_callback_messages = 0
+                failed_jobs = 0
+                run_inline = self.settings.document_jobs_worker_backend == "eager"
+                for job in candidates:
+                    if eligible_jobs >= max_jobs:
+                        break
+                    if stop_event is not None and stop_event.is_set():
+                        return _finish_periodic_skipped(
+                            reason="periodic_recovery_aborted_on_shutdown",
+                            scanned=scanned_jobs,
+                            eligible=eligible_jobs,
+                            queued=queued_jobs,
+                            ignored=ignored_callback_messages,
+                            failed=failed_jobs,
+                            lease_guard=lease,
+                        )
+                    if not lease.ensure_active():
+                        return _finish_periodic_skipped(
+                            reason="periodic_recovery_aborted_lease_lost",
+                            scanned=scanned_jobs,
+                            eligible=eligible_jobs,
+                            queued=queued_jobs,
+                            ignored=ignored_callback_messages,
+                            failed=failed_jobs,
+                            lease_guard=lease,
+                        )
+                    scanned_jobs += 1
+                    try:
+                        sweep_now = to_utc(utc_now())
+                        if has_active_stage_lease(job, now=sweep_now):
+                            continue
+                        replayable_count = len(self.callback_message_store.list_replayable_callback_messages(job.id))
+                        reason = self._evaluate_periodic_sweep_reason(
+                            job,
+                            now=sweep_now,
+                            replayable_callbacks=replayable_count,
+                        )
+                        if reason is None:
+                            continue
+                        if stop_event is not None and stop_event.is_set():
+                            return _finish_periodic_skipped(
+                                reason="periodic_recovery_aborted_on_shutdown",
+                                scanned=scanned_jobs,
+                                eligible=eligible_jobs,
+                                queued=queued_jobs,
+                                ignored=ignored_callback_messages,
+                                failed=failed_jobs,
+                                lease_guard=lease,
+                            )
+                        if not lease.ensure_active():
+                            return _finish_periodic_skipped(
+                                reason="periodic_recovery_aborted_lease_lost",
+                                scanned=scanned_jobs,
+                                eligible=eligible_jobs,
+                                queued=queued_jobs,
+                                ignored=ignored_callback_messages,
+                                failed=failed_jobs,
+                                lease_guard=lease,
+                            )
+                        eligible_jobs += 1
+                        queued, ignored = self._dispatch_periodic_sweep_job(
+                            job,
+                            reason=reason,
+                            trace_id=trace_id,
+                            run_inline=run_inline,
+                            now=sweep_now,
+                        )
+                        if queued:
+                            queued_jobs += 1
+                        ignored_callback_messages += ignored
+                    except Exception:
+                        failed_jobs += 1
+                        self.logger.exception(
+                            "[trace_id=%s document_jobs_recovery=periodic_sweep job_id=%s status=failed]",
+                            trace_id,
+                            job.id,
+                        )
+
+                result = DocumentJobPeriodicRecoveryResult(
+                    scanned_jobs=scanned_jobs,
+                    eligible_jobs=eligible_jobs,
+                    queued_jobs=queued_jobs,
+                    ignored_callback_messages=ignored_callback_messages,
+                    failed_jobs=failed_jobs,
                 )
-            return result
+                if failed_jobs == 0:
+                    lease.mark_succeeded()
+                lease.release()
+                snapshot = self.periodic_recovery_tracker.mark_finished(result)
+                if queued_jobs > 0 or ignored_callback_messages > 0 or failed_jobs > 0:
+                    self.logger.info(
+                        "[trace_id=%s document_jobs_recovery=periodic_sweep status=%s scanned_jobs=%s eligible_jobs=%s queued_jobs=%s ignored_callbacks=%s failed_jobs=%s duration_ms=%s]",
+                        trace_id,
+                        snapshot.status,
+                        snapshot.scanned_jobs,
+                        snapshot.eligible_jobs,
+                        snapshot.queued_jobs,
+                        snapshot.ignored_callback_messages,
+                        snapshot.failed_jobs,
+                        snapshot.last_duration_ms,
+                    )
+                return result
         except Exception as exc:
             error_code = type(exc).__name__
-            _release_held_lock(succeeded=False)
             result = DocumentJobPeriodicRecoveryResult(
                 scanned_jobs=0,
                 eligible_jobs=0,
@@ -1305,8 +1342,6 @@ class DocumentJobRecoveryService:
                 error_code,
             )
             return result
-        finally:
-            _release_held_lock(succeeded=False)
 
     def _build_recent_problem_messages(self, job_id: str | None) -> list[DocumentJobCallbackProblemSummary]:
         messages = self.callback_message_store.list_callback_messages(
