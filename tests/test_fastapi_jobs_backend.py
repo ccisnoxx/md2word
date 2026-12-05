@@ -961,7 +961,7 @@ def publish_template_resource_version(
     service = runtime.resource_version_service
     if service is None:
         raise AssertionError("resource_version_service is required for this test")
-    template_path = runtime.settings.data_path / "test_resources" / "templates" / template_id / f"v{version}.docx"
+    template_path = runtime.settings.templates_storage_dir / template_id / f"v{version}.docx"
     template_path.parent.mkdir(parents=True, exist_ok=True)
     template_path.write_bytes(content)
     layout_path = runtime.settings.layout_config_path
@@ -11450,7 +11450,8 @@ class FastAPIJobsBackendTests(TestCase):
             repository = runtime.resource_version_service.repository
             upload = root / "candidate.docx"
             upload.write_bytes(template_docx_content("候选模板"))
-            layout = root / "candidate.yaml"
+            layout = runtime.settings.templates_storage_dir / "candidate.yaml"
+            layout.parent.mkdir(parents=True, exist_ok=True)
             layout.write_text("schema_version: template-config/v1\nnormal:\n  font_name: 宋体\n", encoding="utf-8")
             with TestClient(create_app(runtime)) as client:
                 draft = service.create_template_version(

@@ -152,7 +152,8 @@ class V2PublicationFixture:
         selection = runtime.template_read_service.resolve_template_version(job.template_version_id)
         layout_path = selection.layout_config_path
         if configure_layout is not None:
-            layout_path = runtime.settings.data_path / "publication-layout.yaml"
+            runtime.settings.templates_storage_dir.mkdir(parents=True, exist_ok=True)
+            layout_path = runtime.settings.templates_storage_dir / "publication-layout.yaml"
             layout_path.write_bytes(selection.layout_config_path.read_bytes())
             configure_layout(layout_path)
         rules_store = TermRulesStore()

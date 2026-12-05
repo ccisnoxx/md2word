@@ -111,16 +111,31 @@ def validate_docx(data: bytes, policy: PreviewPolicy) -> None:
             names = [i.filename for i in entries]
             if len(names) != len(set(names)):
                 raise PreviewFailure("preview_input_invalid")
+            total_uncompressed = 0
             for item in entries:
                 name = item.filename.lower()
                 if (name.startswith("/") or ".." in name.split("/") or "\\" in name
                         or "vbaproject" in name or "/embeddings/" in name or "/activex/" in name
                         or item.flag_bits & 1):
                     raise PreviewFailure("preview_input_invalid")
-                if item.file_size > max(1, item.compress_size) * 200:
+                max_entry_bytes = max(1, item.compress_size) * 200
+                if item.file_size > max_entry_bytes:
                     raise PreviewFailure("preview_resource_exceeded")
-                # 逐条读取会检验 CRC；大小在解压前已受总预算约束。
-                content = package.read(item)
+                # 按实际流式解压字节实时计量（不轻信 ZIP 头声明的 file_size），同步校验 CRC 与解压比。
+                entry_chunks = bytearray()
+                entry_bytes = 0
+                with package.open(item) as member_stream:
+                    while True:
+                        remaining = min(max_entry_bytes - entry_bytes, policy.max_temp_bytes - total_uncompressed)
+                        chunk = member_stream.read(min(65_536, max(0, remaining) + 1))
+                        if not chunk:
+                            break
+                        entry_bytes += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if entry_bytes > max_entry_bytes or total_uncompressed > policy.max_temp_bytes:
+                            raise PreviewFailure("preview_resource_exceeded")
+                        entry_chunks.extend(chunk)
+                content = bytes(entry_chunks)
                 if name.endswith(".xml") or name.endswith(".rels"):
                     if b"<!DOCTYPE" in content.upper() or b"<!ENTITY" in content.upper():
                         raise PreviewFailure("preview_input_invalid")
@@ -129,7 +144,7 @@ def validate_docx(data: bytes, policy: PreviewPolicy) -> None:
                 raise PreviewFailure("preview_input_invalid")
     except PreviewFailure:
         raise
-    except (zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError, RuntimeError, NotImplementedError):
+    except (zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError, RuntimeError, NotImplementedError, zlib.error, EOFError):
         raise PreviewFailure("preview_input_invalid") from None
 
 

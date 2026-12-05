@@ -225,6 +225,23 @@ def toc_representative_target(targets: list[WordTarget], item_index: int | None)
 
 KINDS = {qn("w:p"): "paragraph", qn("w:tbl"): "table", qn("w:drawing"): "drawing", qn("w:r"): "run", qn("w:bookmarkStart"): "bookmark", qn("m:oMath"): "math"}
 PART_RE = re.compile(r"word/(?:document|header[0-9]+|footer[0-9]+)\.xml\Z")
+_MAX_PACKAGE_INDEX_XML_BYTES = 64 * 1024 * 1024
+
+
+def _read_bounded_zip_part(package: zipfile.ZipFile, name: str, *, remaining_bytes: int) -> bytes:
+    """按剩余总字节预算流式读取 DOCX XML 部件，防止伪造头部的 ZIP 炸弹。"""
+
+    chunks = bytearray()
+    with package.open(name) as stream:
+        while True:
+            left = remaining_bytes - len(chunks)
+            chunk = stream.read(min(65_536, max(0, left) + 1))
+            if not chunk:
+                break
+            if len(chunks) + len(chunk) > remaining_bytes:
+                raise ValueError("ir_render_evidence:xml_budget_exceeded")
+            chunks.extend(chunk)
+    return bytes(chunks)
 
 
 def _walk(root):
@@ -242,15 +259,26 @@ class PackageIndex:
         self.sections = []
         self.section_by_node = {}
         self.references = {}
+        xml_parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
+        remaining_bytes = _MAX_PACKAGE_INDEX_XML_BYTES
         with zipfile.ZipFile(io.BytesIO(content)) as package:
             for name in package.namelist():
                 if PART_RE.fullmatch(name):
-                    root = etree.fromstring(package.read(name))
+                    raw_part = _read_bounded_zip_part(package, name, remaining_bytes=remaining_bytes)
+                    remaining_bytes -= len(raw_part)
+                    root = etree.fromstring(raw_part, parser=xml_parser)
+                    if root.getroottree().docinfo.doctype:
+                        raise ValueError("ir_render_evidence:doctype_forbidden")
                     self.roots[name] = root
                     for path, node in _walk(root):
                         self.nodes[name, path] = node
                         self.paths[node] = (name, path)
-            relations = etree.fromstring(package.read("word/_rels/document.xml.rels"))
+            raw_rels = _read_bounded_zip_part(
+                package, "word/_rels/document.xml.rels", remaining_bytes=remaining_bytes,
+            )
+            relations = etree.fromstring(raw_rels, parser=xml_parser)
+            if relations.getroottree().docinfo.doctype:
+                raise ValueError("ir_render_evidence:doctype_forbidden")
             targets = {r.get("Id"): r.get("Target") for r in relations}
         root = self.roots["word/document.xml"]
         sects = list(root.iter(qn("w:sectPr")))
