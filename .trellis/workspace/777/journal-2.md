@@ -467,3 +467,43 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - 按计划启动 Batch 2B（12-05-document-job-stage-lease-idempotency-batch2b）实施与验证
+
+
+## Session 76: Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用
+
+**Date**: 2026-12-05
+**Task**: Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用
+**Branch**: `main`
+
+### Summary
+
+完成 Batch 2B（Q3=P1 零 DDL + 决策 2B-1）：补齐主任务四阶段执行租约与单调 Fencing、Callback 防毒化释放原语、Celery 防饿死续投与超时主动收口、R3 候选产物 6 步核验复用及三份后端 Spec，并通过独立只读风险审查与 V1/V2/V3 分层验证。
+
+### Main Changes
+
+- 零 DDL 内嵌 stage_lease 与单调 stage_lease_sequence，新增 stage_lease.py 纯状态机与 StageLeaseGuard；MySQL/SQLite/File 原地仅更新 payload 两键完整保留 _generation_requests_v1 账本与 list_query_v2 投影。
+- 接入 mineru_upload / mineru_download / ir_converting / rendering 阶段租约与全链路失败 Fencing，新增 release_callback_message_lease 防止回调毒化为终态 ignored，并支持 Celery 防饿死续投、代次核对超时主动收口及 recovery 联动。
+- 按决策 2B-1 演进 CON-102 point=object：新增 verify_result_candidate_object 与 build_result_artifact_identity_key 6 步核验复用，失败/临期 fail-closed 回退重渲染；render_result legacy 扫描切为单任务窄查询。
+- 修复独立只读审查确认的 1 High（Callback 失锁回退 pending 防 ignored 毒化）、3 Medium（ir_converting 二次检查先释锁再 start_generation、R3 复用 prepare 临期回退、轮询查询异常防误杀活跃下载）及 5 Low 边界细节，并更新 3 份后端 Spec。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `17d89a95` | (see git log) |
+
+### Testing
+
+- [OK] tests.test_document_job_stage_lease: 26/26 OK
+- [OK] V1 (stage_lease/database_job_repository/list_query_v2_writers/result_persistence/callback_message_lease_concurrency): 88/89 通过；唯一失败为历史基线测试 MysqlV2WriterShapeTests.test_schema_adds_missing_keys_without_rewriting_job_or_file_data（由历史提交 e7aaa747 的 mysql/schema.py:554 引起，未触碰并按规则保留记录）
+- [OK] V2 (execution_stages/generated_artifact_identity/worker_template_bootstrap/startup_recovery_readiness/fault_injection_regression_matrix/translation_integrity_execution/delivery_state_api/startup_config_guard): 88/88 OK
+- [OK] V3: tests.test_openapi_export 10/10 OK；check_repository_hygiene.py 27/27 文件 0 命中
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 上线前在隔离环境补充真实 MySQL 8.4 InnoDB 行锁并发及真实 Redis + Celery 多 Worker SIGKILL 防饿死压测。
+- 按需另立任务决定是否同步维护历史测试 test_schema_adds_missing_keys_without_rewriting_job_or_file_data。
