@@ -349,6 +349,14 @@ class DocumentJobExecutionService:
         return converting
 
     def _convert_and_save_document_ir(self, job: DocumentJobRecord, *, trace_id: str | None) -> DocumentJobRecord:
+        def _latest_job_after_abort() -> DocumentJobRecord:
+            """租约失守、停机让出或 CAS 竞争未命中时安全回读最新任务，避免 DB 断连二次异常误入 fail_stage_attempt。"""
+
+            try:
+                return self.job_repository.get_document_job(job.id) or job
+            except Exception:
+                return job
+
         if job.document_ir_file_id:
             rendering = self.job_repository.update_document_job_if_current(
                 job.id,
@@ -360,7 +368,9 @@ class DocumentJobExecutionService:
                 progress=max(job.progress, 60),
                 updated_at=utc_now(),
             )
-            return rendering or self.job_repository.get_document_job(job.id) or job
+            if rendering is not None:
+                return rendering
+            return _latest_job_after_abort()
         if is_translation_document_job_mode(job.mode) and job.source_document_ir_file_id:
             return self.translation_batches.start_generation(job, trace_id=trace_id)
 
@@ -392,20 +402,12 @@ class DocumentJobExecutionService:
                 if rendering is not None:
                     guard.mark_released()
                     return rendering
-                return self.job_repository.get_document_job(job.id) or job
+                return _latest_job_after_abort()
             if is_translation_document_job_mode(job.mode) and job.source_document_ir_file_id:
                 # 先主动停心跳并释放 ir_converting 租约，再启动翻译批次，避免持锁同步重入或绕过外层错误处理。
                 guard.close()
                 latest_job = self.job_repository.get_document_job(job.id) or job
                 return self.translation_batches.start_generation(latest_job, trace_id=trace_id)
-
-            def _latest_job_after_abort() -> DocumentJobRecord:
-                """租约失守、停机让出或 CAS 竞争未命中时安全回读最新任务，避免 DB 断连二次异常误入 fail_stage_attempt。"""
-
-                try:
-                    return self.job_repository.get_document_job(job.id) or job
-                except Exception:
-                    return job
 
             try:
                 direct = not is_translation_document_job_mode(job.mode)

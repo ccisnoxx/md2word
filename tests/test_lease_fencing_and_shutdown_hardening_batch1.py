@@ -503,6 +503,92 @@ class StageLeaseExecutionFencingTests(unittest.TestCase):
                 finally:
                     runtime.close()
 
+    def test_ir_conversion_fast_path_cas_miss_db_read_error_does_not_fail_job(self) -> None:
+        """租约前与租约后快速路径 CAS 返回 None 且紧随的 get_document_job 遇 DB 断连时，不应误入 fail_stage_attempt。"""
+        for path_kind in ("pre_lease", "post_lease"):
+            with self.subTest(path_kind=path_kind), TemporaryDirectory() as tmp:
+                runtime = _make_runtime(
+                    tmp,
+                    document_job_stage_lease_seconds=90,
+                    document_job_stage_lease_renew_interval_seconds=0,
+                )
+                try:
+                    job_id = f"docjob_ir_fast_{path_kind}"
+                    initial_ir_id = "file_ir_existing" if path_kind == "pre_lease" else None
+                    job = runtime.document_job_repository.create_document_job(
+                        _make_job(
+                            job_id=job_id,
+                            status="running",
+                            stage="ir_converting",
+                            mode="direct_pdf_to_word",
+                        ).model_copy(update={"document_ir_file_id": initial_ir_id})
+                    )
+
+                    db_down = False
+                    db_error_hits = 0
+                    orig_get_job = runtime.document_job_repository.get_document_job
+                    orig_claim_lease = runtime.document_job_repository.claim_document_job_stage_lease
+
+                    def _flaky_get_job(target_job_id: str):
+                        nonlocal db_error_hits
+                        if db_down:
+                            db_error_hits += 1
+                            raise ConnectionError("db unavailable after fast-path cas miss")
+                        return orig_get_job(target_job_id)
+
+                    def _claim_after_concurrent_ir_write(*args, **kwargs):
+                        # 模拟并发 Worker 在租约获取前写入 document_ir_file_id，使本次命中租约后快速路径。
+                        runtime.document_job_repository.update_document_job(
+                            job.id,
+                            document_ir_file_id="file_ir_concurrent",
+                        )
+                        return orig_claim_lease(*args, **kwargs)
+
+                    def _cas_miss_and_drop_db(*args, **kwargs):
+                        nonlocal db_down
+                        db_down = True
+                        return None
+
+                    exec_service = runtime.document_job_execution_service
+                    claim_patch = (
+                        patch.object(
+                            runtime.document_job_repository,
+                            "claim_document_job_stage_lease",
+                            side_effect=_claim_after_concurrent_ir_write,
+                        )
+                        if path_kind == "post_lease"
+                        else patch.object(
+                            runtime.document_job_repository,
+                            "claim_document_job_stage_lease",
+                            side_effect=AssertionError("租约前快速路径不应尝试获取阶段租约"),
+                        )
+                    )
+                    with (
+                        claim_patch,
+                        patch.object(
+                            runtime.document_job_repository,
+                            "update_document_job_if_current",
+                            side_effect=_cas_miss_and_drop_db,
+                        ),
+                        patch.object(runtime.document_job_repository, "get_document_job", side_effect=_flaky_get_job),
+                        patch.object(exec_service.lifecycle, "fail_stage_attempt") as mock_fail,
+                    ):
+                        returned = exec_service.execute_job(job.id, trace_id=f"trace-fast-{path_kind}")
+
+                    self.assertEqual(db_error_hits, 1)
+                    mock_fail.assert_not_called()
+                    assert returned is not None
+                    self.assertEqual(returned.id, job.id)
+                    self.assertEqual(returned.status, "running")
+                    self.assertEqual(returned.stage, "ir_converting")
+                    db_down = False
+                    persisted = runtime.document_job_repository.get_document_job(job.id)
+                    assert persisted is not None
+                    self.assertEqual(persisted.status, "running")
+                    self.assertEqual(persisted.stage, "ir_converting")
+                finally:
+                    runtime.close()
+
     def test_settings_validation_and_sanitized_summary_include_batch1_fields(self) -> None:
         with self.assertRaises(ValidationError):
             Settings(
