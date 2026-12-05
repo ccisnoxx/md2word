@@ -577,3 +577,39 @@ API 统一负责 SQL schema、内部账号导入和资源 seed。生产与开发
 ### Next Steps
 
 - Batch 3A 与 Batch 3B 均已完成本地归档；历史基线测试失败（mysql/schema.py:554 等）留待后续 Schema 专项统一处理。
+
+
+## Session 79: Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零
+
+**Date**: 2026-12-05
+**Task**: Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零
+**Branch**: `main`
+
+### Summary
+
+修复 migrate_document_job_state 缺失 4B 索引列缺陷，按方案 A 将 document_jobs/document_files 历史回填从 mysql/schema.py::initialize_schema() 解耦为 scripts/ops/migrate_mysql_schema.py 无锁游标分批回填与归零实查门禁，清零 6 个测试文件共 15 项历史基线失败并通过独立风险审查复核；Schema S2 规划保持 planning 待后续启动。
+
+### Main Changes
+
+- RC-1：scripts/ops/migrate_document_job_state.py 纳入 DOCUMENT_JOB_INDEX_COLUMNS 并补齐索引列漂移与 archived 严格类型校验
+- RC-2 方案 A：app/infrastructure/persistence/mysql/schema.py 与 backend.py 保持 initialize_schema 纯结构化并透传 register_version；scripts/ops/migrate_mysql_schema.py 实现无锁游标分批回填、CAS 守卫、PAD SPACE 严检、脱敏异常 MysqlIndexBackfillError 与归零实查版本门禁
+- RC-3/RC-4/RC-5：同步对齐 test_document_job_delivery_state.py、test_s3_file_upload.py（补测 403 csrf_failed 与流式 Body 校验）及 test_worker_streaming_and_temp_cleanup.py（对齐 StageLeaseGuard 脱敏收口），并更新 .trellis/spec/backend/database-guidelines.md
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `004da59e` | (see git log) |
+
+### Testing
+
+- [OK] V1（6 个历史失败文件）：75/75 PASS（15 项历史基线失败清零）；V2（Schema Gate/4B/仓储）：44/44 PASS；V3（Batch 3B & 异步上传）：18/18 PASS；V4（py_compile & S2 隔离守卫）：PASS
+- [OK] 独立只读风险审查检出 1 项 Medium（探针异常封装与冗余探针清理）与 2 项 Low（bool/float 校验与边界单测补强），修复后复核 0 残余缺陷；test_fastapi_jobs_backend.py 5 项无关历史夹具失败分开记录保留；未跑真实 MySQL 8.4（留待 S2 门禁）
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 确认后启动 Schema S2（12-05-schema-indexed-scaleout-ddl-s2）高频热路径纯索引化 DDL 升级与真实 MySQL 8.4 EXPLAIN 门禁

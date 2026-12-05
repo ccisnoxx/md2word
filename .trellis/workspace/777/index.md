@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-2.md`
-- **Total Sessions**: 78
+- **Total Sessions**: 79
 - **Last Active**: 2026-12-05
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-2.md` | ~579 | Active |
+| `journal-2.md` | ~615 | Active |
 | `journal-1.md` | ~1989 | Archived |
 <!-- @@@/auto:active-documents -->
 
@@ -30,6 +30,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 79 | 2026-12-05 | Schema S1：迁移脚本缺列修复、初始化回填解耦与历史基线清零 | `004da59e` | `main` |
 | 78 | 2026-12-05 | Batch 3B：热路径全表扫治理、只读快照去写锁、单次读合并与大对象流式收敛 | `b809fd89` | `main` |
 | 77 | 2026-12-05 | Batch 3A：翻译批次防卡死、Worker优雅停机、低频扫尾与文件治理并发锁 | `f77a6e2d` | `main` |
 | 76 | 2026-12-05 | Batch 2B: DocumentJob 零 DDL 阶段执行租约、防饿死续投与候选 6 步核验复用 | `17d89a95` | `main` |
