@@ -6,7 +6,9 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import secrets
+import socket
 import tempfile
 from datetime import timedelta
 from pathlib import Path
@@ -15,6 +17,7 @@ from uuid import uuid4
 
 from app.clients.mineru_client import MinerUClient, MinerUDownloadCanceledError, MinerUError
 from app.core.config import Settings
+from app.domains.document_jobs.callback_state import TERMINAL_CALLBACK_STATUSES
 from app.domains.document_jobs.execution_support import DocumentJobLifecycle, require_uploaded_file
 from app.domains.document_jobs.models import DocumentJobCallbackMessage, DocumentJobMinerUUpload, DocumentJobRecord
 from app.domains.document_jobs.repository import (
@@ -255,15 +258,26 @@ class MinerUExecution:
             trace_id=trace_id,
         )
         if job.status != "running" or job.stage != "parsing":
+            should_record_ignored = stored_message.status == "ignored"
             if stored_message.status in {"pending", "running"}:
-                stored_message = self.callback_message_store.mark_callback_message_ignored(
+                now = utc_now()
+                ignored = self.callback_message_store.mark_callback_message_ignored(
                     stored_message.id,
                     error_code="job_state_not_accepting_callback",
                     error_message=f"当前任务状态不消费 MinerU callback: status={job.status} stage={job.stage}",
-                    updated_at=utc_now(),
+                    updated_at=now,
+                    allowed_statuses={"pending", "running"},
+                    require_expired_lease_if_running=True,
+                    now=now,
                 )
-            self._record_callback_ignored_event(job, stored_message, trace_id=trace_id)
-            if job.status == "canceled":
+                if ignored is not None:
+                    stored_message = ignored
+                    should_record_ignored = True
+                else:
+                    stored_message = self.callback_message_store.get_callback_message(stored_message.id) or stored_message
+            if should_record_ignored:
+                self._record_callback_ignored_event(job, stored_message, trace_id=trace_id)
+            if job.status == "canceled" and stored_message.status in TERMINAL_CALLBACK_STATUSES:
                 settled = self.lifecycle.settle_cancellation_if_ready(
                     job.id,
                     generation=job.retry_count,
@@ -303,6 +317,113 @@ class MinerUExecution:
             latest = self._process_callback_message(refreshed, message, trace_id=message.trace_id or trace_id)
         return latest
 
+    def _callback_lease_owner(self) -> str:
+        """生成实例/进程级唯一 callback 租约持有者标识，避免多 Worker 共用静态常量。"""
+
+        configured = os.environ.get("JOBS_WORKER_ID", "").strip()
+        if configured:
+            return configured[:128]
+        return f"worker:{socket.gethostname()}:{os.getpid()}"[:128]
+
+    def _finish_running_callback_ignored(
+        self,
+        job: DocumentJobRecord,
+        running_message: DocumentJobCallbackMessage,
+        *,
+        error_code: str,
+        error_message: str,
+        trace_id: str | None,
+    ) -> DocumentJobCallbackMessage | None:
+        ignored = self.callback_message_store.mark_callback_message_ignored(
+            running_message.id,
+            error_code=error_code,
+            error_message=error_message,
+            updated_at=utc_now(),
+            expected_lease_owner=running_message.lease_owner,
+            expected_lease_token=running_message.lease_token,
+            expected_attempts=running_message.attempts,
+            allowed_statuses={"running"},
+        )
+        if ignored is None:
+            self.logger.warning(
+                "[trace_id=%s job_id=%s message_id=%s attempts=%s target=ignored status=callback_lease_lost] "
+                "MinerU callback 租约已失效或消息已落终态，跳过迟到忽略提交。",
+                trace_id,
+                job.id,
+                running_message.id,
+                running_message.attempts,
+            )
+            return None
+        return ignored
+
+    def _finish_running_callback_processed(
+        self,
+        job: DocumentJobRecord,
+        running_message: DocumentJobCallbackMessage,
+        *,
+        trace_id: str | None,
+    ) -> DocumentJobCallbackMessage | None:
+        processed = self.callback_message_store.mark_callback_message_processed(
+            running_message.id,
+            updated_at=utc_now(),
+            expected_lease_owner=running_message.lease_owner,
+            expected_lease_token=running_message.lease_token,
+            expected_attempts=running_message.attempts,
+            allowed_statuses={"running"},
+        )
+        if processed is None:
+            self.logger.warning(
+                "[trace_id=%s job_id=%s message_id=%s attempts=%s target=processed status=callback_lease_lost] "
+                "MinerU callback 租约已失效或消息已落终态，跳过迟到完成提交。",
+                trace_id,
+                job.id,
+                running_message.id,
+                running_message.attempts,
+            )
+            return None
+        return processed
+
+    def _finish_running_callback_failed(
+        self,
+        job: DocumentJobRecord,
+        running_message: DocumentJobCallbackMessage,
+        *,
+        error: Exception,
+        trace_id: str | None,
+    ) -> None:
+        """持租约消费异常时按租约 CAS 终结 callback，避免残留长时间未过期幽灵租约。"""
+
+        error_type = type(error).__name__
+        try:
+            failed = self.callback_message_store.mark_callback_message_failed(
+                running_message.id,
+                error_code="mineru_callback_execution_failed",
+                error_message=f"处理 MinerU callback 失败: {error_type}",
+                updated_at=utc_now(),
+                expected_lease_owner=running_message.lease_owner,
+                expected_lease_token=running_message.lease_token,
+                expected_attempts=running_message.attempts,
+                allowed_statuses={"running"},
+            )
+            if failed is None:
+                self.logger.warning(
+                    "[trace_id=%s job_id=%s message_id=%s attempts=%s target=failed status=callback_lease_lost] "
+                    "MinerU callback 租约已失效或消息已落终态，跳过失败回写。",
+                    trace_id,
+                    job.id,
+                    running_message.id,
+                    running_message.attempts,
+                )
+        except Exception as persist_exc:
+            self.logger.warning(
+                "[trace_id=%s job_id=%s message_id=%s status=callback_fail_persist_error error_type=%s] "
+                "回写 MinerU callback 失败状态异常，保留原始业务异常传播。",
+                trace_id,
+                job.id,
+                running_message.id,
+                type(persist_exc).__name__,
+            )
+
     def _process_callback_message(
         self,
         job: DocumentJobRecord,
@@ -313,21 +434,39 @@ class MinerUExecution:
         now = utc_now()
         running_message = self.callback_message_store.mark_callback_message_running(
             message.id,
-            attempts=message.attempts + 1,
-            lease_owner="document_jobs_worker",
+            attempts=None,
+            lease_owner=self._callback_lease_owner(),
+            lease_token=f"cbl_{uuid4().hex}",
             leased_at=now,
             lease_expires_at=now + timedelta(seconds=self.settings.stage_message_lease_seconds),
             updated_at=now,
+            now=now,
         )
         if running_message is None:
             return job
+        try:
+            return self._consume_claimed_callback_message(job, running_message, trace_id=trace_id)
+        except Exception as exc:
+            self._finish_running_callback_failed(job, running_message, error=exc, trace_id=trace_id)
+            raise
+
+    def _consume_claimed_callback_message(
+        self,
+        job: DocumentJobRecord,
+        running_message: DocumentJobCallbackMessage,
+        *,
+        trace_id: str | None,
+    ) -> DocumentJobRecord:
         if job.status in {"succeeded", "failed", "canceled"}:
-            ignored = self.callback_message_store.mark_callback_message_ignored(
-                running_message.id,
+            ignored = self._finish_running_callback_ignored(
+                job,
+                running_message,
                 error_code="job_terminal",
                 error_message=f"任务已终态，不消费 callback: status={job.status}",
-                updated_at=utc_now(),
+                trace_id=trace_id,
             )
+            if ignored is None:
+                return self.job_repository.get_document_job(job.id) or job
             self._record_callback_ignored_event(job, ignored, trace_id=trace_id)
             if job.status == "canceled":
                 settled = self.lifecycle.settle_cancellation_if_ready(
@@ -341,21 +480,27 @@ class MinerUExecution:
                     job = settled
             return job
         if job.retry_count != running_message.job_retry_count:
-            ignored = self.callback_message_store.mark_callback_message_ignored(
-                running_message.id,
+            ignored = self._finish_running_callback_ignored(
+                job,
+                running_message,
                 error_code="job_retry_changed",
                 error_message="任务 retry_count 已变化，旧 callback 已忽略。",
-                updated_at=utc_now(),
+                trace_id=trace_id,
             )
+            if ignored is None:
+                return self.job_repository.get_document_job(job.id) or job
             self._record_callback_ignored_event(job, ignored, trace_id=trace_id)
             return job
         if job.status != "running" or job.stage != "parsing":
-            ignored = self.callback_message_store.mark_callback_message_ignored(
-                running_message.id,
+            ignored = self._finish_running_callback_ignored(
+                job,
+                running_message,
                 error_code="job_state_not_accepting_callback",
                 error_message=f"当前任务状态不消费 MinerU callback: status={job.status} stage={job.stage}",
-                updated_at=utc_now(),
+                trace_id=trace_id,
             )
+            if ignored is None:
+                return self.job_repository.get_document_job(job.id) or job
             self._record_callback_ignored_event(job, ignored, trace_id=trace_id)
             return job
 
@@ -366,11 +511,15 @@ class MinerUExecution:
         if (job.mineru_batch_id and job.mineru_batch_id != batch_id
                 or job.mineru_data_id and job.mineru_data_id != data_id):
             # 先固定上传建立的本代身份，迟到回调不能改写后续主动轮询的查询目标。
-            ignored = self.callback_message_store.mark_callback_message_ignored(
-                running_message.id, error_code="mineru_callback_identity_mismatch",
+            ignored = self._finish_running_callback_ignored(
+                job,
+                running_message,
+                error_code="mineru_callback_identity_mismatch",
                 error_message="回调批次或数据标识与本代已登记的上传身份不一致。",
-                updated_at=utc_now(),
+                trace_id=trace_id,
             )
+            if ignored is None:
+                return self.job_repository.get_document_job(job.id) or job
             self._record_callback_ignored_event(job, ignored, trace_id=trace_id)
             return job
         result_identity_verified = (
@@ -379,12 +528,15 @@ class MinerUExecution:
         )
         job = self._sync_callback_ids(job, batch_id=batch_id, data_id=data_id, trace_id=trace_id)
         if job.status != "running" or job.stage != "parsing":
-            ignored = self.callback_message_store.mark_callback_message_ignored(
-                running_message.id,
+            ignored = self._finish_running_callback_ignored(
+                job,
+                running_message,
                 error_code="job_state_not_accepting_callback",
                 error_message=f"当前任务状态不消费 MinerU callback: status={job.status} stage={job.stage}",
-                updated_at=utc_now(),
+                trace_id=trace_id,
             )
+            if ignored is None:
+                return self.job_repository.get_document_job(job.id) or job
             self._record_callback_ignored_event(job, ignored, trace_id=trace_id)
             return job
         if state == "failed":
@@ -395,11 +547,14 @@ class MinerUExecution:
                 error_message="MinerU callback 返回 failed。",
                 trace_id=trace_id,
             )
-            self.callback_message_store.mark_callback_message_processed(running_message.id, updated_at=utc_now())
+            self._finish_running_callback_processed(updated, running_message, trace_id=trace_id)
             return updated
 
         full_zip_url = payload.get("full_zip_url")
         if state not in {"done", "success", "succeeded"} or not full_zip_url:
+            processed = self._finish_running_callback_processed(job, running_message, trace_id=trace_id)
+            if processed is None:
+                return self.job_repository.get_document_job(job.id) or job
             self.lifecycle.record_event(
                 job,
                 event_type="mineru_callback_processed",
@@ -412,7 +567,6 @@ class MinerUExecution:
                 },
                 trace_id=trace_id,
             )
-            self.callback_message_store.mark_callback_message_processed(running_message.id, updated_at=utc_now())
             return job
 
         with tempfile.TemporaryDirectory(prefix="document_job_mineru_callback_") as temp_dir:
@@ -428,15 +582,20 @@ class MinerUExecution:
                 result_identity_verified=result_identity_verified,
             )
         if parsed.status != "running" or parsed.stage != "parsed":
-            ignored = self.callback_message_store.mark_callback_message_ignored(
-                running_message.id,
+            ignored = self._finish_running_callback_ignored(
+                parsed,
+                running_message,
                 error_code="job_state_changed_before_callback_completed",
                 error_message=f"callback 结果未应用，任务当前状态: status={parsed.status} stage={parsed.stage}",
-                updated_at=utc_now(),
+                trace_id=trace_id,
             )
+            if ignored is None:
+                return self.job_repository.get_document_job(job.id) or parsed
             self._record_callback_ignored_event(parsed, ignored, trace_id=trace_id)
             return parsed
-        self.callback_message_store.mark_callback_message_processed(running_message.id, updated_at=utc_now())
+        processed = self._finish_running_callback_processed(parsed, running_message, trace_id=trace_id)
+        if processed is None:
+            return self.job_repository.get_document_job(job.id) or parsed
         self.lifecycle.record_event(
             parsed,
             event_type="mineru_callback_processed",

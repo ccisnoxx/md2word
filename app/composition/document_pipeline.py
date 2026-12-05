@@ -201,6 +201,7 @@ def build_document_pipeline(
         adapters.document_job_event_repository,
         adapters.document_job_callback_message_store,
         document_job_task_queue,
+        coordination_lock_repository=adapters.file_retention_cleanup_lock_repository,
     )
     document_job_use_cases = build_document_job_use_cases(
         settings,

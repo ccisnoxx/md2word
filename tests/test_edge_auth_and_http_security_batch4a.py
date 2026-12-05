@@ -130,6 +130,7 @@ class EdgeAuthAndHttpSecurityBatch4ATests(unittest.TestCase):
             app_env="prod",
             production_strict_config_guard=True,
             jobs_repository_backend="mysql",
+            jobs_mysql_auto_schema_init=False,
             jobs_mysql_password="P" * 24,
             document_jobs_worker_backend="celery",
             jobs_access_mode="token",
@@ -163,8 +164,13 @@ class EdgeAuthAndHttpSecurityBatch4ATests(unittest.TestCase):
         self.assertFalse(summary["api_docs_enabled"])
         self.assertEqual(summary["app_max_request_body_bytes"], 2 * 1024 * 1024)
 
-        # production_like 默认关闭 /docs、/redoc、/openapi.json；显式开启时恢复。
-        prod_settings = self._build_settings(app_env="prod", jobs_access_mode="token", jobs_access_token="J" * 32)
+        # production_like 默认关闭 /docs、/redoc、/openapi.json；显式开启时恢复（轻量 file 夹具显式关闭严格拓扑护栏）。
+        prod_settings = self._build_settings(
+            app_env="prod",
+            jobs_access_mode="token",
+            jobs_access_token="J" * 32,
+            production_strict_config_guard=False,
+        )
         prod_runtime = build_runtime(prod_settings, initialize=False)
         with TestClient(create_app(prod_runtime)) as prod_client:
             for doc_path in ("/docs", "/redoc", "/openapi.json"):
@@ -174,6 +180,7 @@ class EdgeAuthAndHttpSecurityBatch4ATests(unittest.TestCase):
             app_env="prod",
             jobs_access_mode="token",
             jobs_access_token="J" * 32,
+            production_strict_config_guard=False,
             app_enable_api_docs=True,
         )
         with TestClient(create_app(build_runtime(prod_docs_on, initialize=False))) as docs_client:

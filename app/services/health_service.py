@@ -294,6 +294,8 @@ class HealthService:
             warnings.append("startup_recovery_degraded")
         elif startup_recovery.status == "failed":
             warnings.append("startup_recovery_failed")
+        if self.settings.production_like and not self.settings.production_strict_config_guard:
+            warnings.append("production_strict_config_guard_disabled")
 
         blockers = list(dict.fromkeys(blockers))
         warnings = list(dict.fromkeys(warnings))
@@ -648,6 +650,19 @@ class HealthService:
                     count=failed_recovery_jobs,
                     suggested_route="/system-status",
                     suggested_action="查看启动恢复日志与失败任务详情，按需在运维看板执行手动 replay。",
+                )
+            )
+        if "production_strict_config_guard_disabled" in warnings:
+            alerts.append(
+                HealthOpsAlertItem(
+                    code="production_strict_config_guard_disabled",
+                    severity="warning",
+                    source="readiness",
+                    title="严格生产配置护栏已关闭",
+                    description="当前近生产环境已显式关闭 PRODUCTION_STRICT_CONFIG_GUARD，部分生产拓扑与密钥强校验处于降级状态。",
+                    count=1,
+                    suggested_route="/system-status",
+                    suggested_action="核对生产拓扑、MySQL 迁移门禁与密钥配置后恢复 PRODUCTION_STRICT_CONFIG_GUARD=true 并重启服务。",
                 )
             )
         if warnings:

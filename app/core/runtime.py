@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import TYPE_CHECKING, Any
 
 from app.core.config import Settings
@@ -85,16 +86,21 @@ class AppRuntime:
     translation_batch_task_queue: Any | None = None
 
     def close(self) -> None:
-        """统一释放运行时持有的持久化连接池与外部任务队列连接池。"""
+        """统一释放运行时持有的持久化连接池与外部任务队列连接池；单资源异常记脱敏告警且继续释放其余资源。"""
 
-        for resource in (
-            self.document_job_task_queue,
-            self.translation_batch_task_queue,
-            self.persistence_adapters,
+        system_logger = logging.getLogger("system")
+        for resource_name, resource in (
+            ("document_job_task_queue", self.document_job_task_queue),
+            ("translation_batch_task_queue", self.translation_batch_task_queue),
+            ("persistence_adapters", self.persistence_adapters),
         ):
             close_fn = getattr(resource, "close", None)
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    system_logger.warning(
+                        "[runtime_close resource=%s error_type=%s] 运行时资源关闭异常。",
+                        resource_name,
+                        type(exc).__name__,
+                    )

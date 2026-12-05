@@ -132,7 +132,17 @@ with file_repository.read_session() as reader:
 
 ## 正式回调消息持久化
 
-旧 stage spool 已移除。正式 `DocumentJobCallbackMessageStoreProtocol` 的三种后端及其重放语义保持，`tests/test_database_job_repository.py` 继续验证正式任务、回调、文件和事件仓储合同。
+旧 stage spool 已移除。正式 `DocumentJobCallbackMessageStoreProtocol` 的三种后端共享纯领域状态机 `app/domains/document_jobs/callback_state.py`，零 DDL 新增 `DocumentJobCallbackMessage.lease_token: str | None = None`（仅存内部 JSON payload，不进公开响应）：
+
+- **原子抢占与终态不可覆盖**：MySQL 在单连接短事务内先 `SELECT payload ... WHERE message_id = %s FOR UPDATE`，SQLite 先 `BEGIN IMMEDIATE`，File 使用独立稳定旁路锁 `<message_id>.lock`（`put_or_get_callback_message` 使用 `_dedupe.lock`）；MySQL/SQLite 写回使用带状态条件的 `UPDATE ... WHERE message_id = %s AND status = %s` 并校验 `rowcount == 1`。
+- **租约规则**：仅 `pending` 或租约已过期（`lease_expires_at is None` 或 `lease_expires_at <= now`）的 `running` 允许抢占，锁内单调递增 `attempts` 并颁发新 `lease_token`；终态（`processed`/`failed`/`ignored`）一经落库永久不可覆盖。`mineru_execution.py` 使用实例级 `lease_owner`（优先 `JOBS_WORKER_ID`，否则 `worker:<hostname>:<pid>`）与单次尝试唯一 `lease_token`，终态提交必带 `expected_lease_owner`/`expected_lease_token`/`expected_attempts` 与 `allowed_statuses={"running"}`，CAS 失配记脱敏告警且不写重复业务事件。非 Worker 忽略路径（`enqueue_mineru_callback`、`recovery.execute_replay`）须传 `require_expired_lease_if_running=True`，不得覆写活跃未过期租约。
+- **验证边界**：`tests/test_callback_message_lease_concurrency.py` 与 `tests/test_database_job_repository.py` 覆盖 File/SQLite 真实并发抢占、过期接管、终态不可覆盖与 fake MySQL `FOR UPDATE`/条件 `UPDATE`/回滚形状；真实 MySQL 8.4 InnoDB 行锁等待与断连释放仍须在隔离/上线前环境另行核验。
+
+## 集群协调与清理锁原子持久化（零 DDL 复用 `file_retention_cleanup_locks`）
+
+- `app/domains/files/cleanup_lock.py` 为唯一纯判定 owner（`evaluate_lock_acquire` / `evaluate_lock_refresh` / `evaluate_lock_release`），扩展 `FileRetentionCleanupLockRepositoryProtocol` 新增原子 `try_acquire_lock`、`refresh_lock`、`release_lock`（`FileRetentionCleanupLockService` 委托至原子端口，异常码保持不变）。
+- MySQL 单连接事务按固定字典序 `SELECT lock_name, payload FROM file_retention_cleanup_locks WHERE lock_name IN (...) ORDER BY lock_name FOR UPDATE`，冷表首次并发抢锁遇主键冲突（`1062`）或 InnoDB 间隙锁死锁（`1213`）回滚重入（最多 3 轮，不吞 `1205` 超时或连接故障），更新行带 `WHERE lock_name = %s AND fencing_token = %s` 校验 `rowcount == 1`（`refresh_lock` 无变更时跳过无意义 `UPDATE` 以兼容 PyMySQL 默认未启 `CLIENT_FOUND_ROWS`）；SQLite 使用 `BEGIN IMMEDIATE`；File 使用稳定旁路锁 `config/file_retention_cleanup_locks.lock`。
+- 启动恢复以独立命名空间复用同表（零 DDL）：API 全量恢复使用 `document_job_startup_recovery:full`，Worker 轮询恢复使用 `document_job_startup_recovery:worker_polling` 且受 `full` 活跃持有或成功冷却单向抑制；仅 `failed_jobs == 0` 且未中止时写入 `metadata["last_succeeded_at"]`，失败/降级/停机中止立即释放且不写冷却。测试：`tests/test_startup_recovery_readiness.py`、`tests/test_callback_message_lease_concurrency.py`。
 
 ## DocumentJob 翻译批次持久化
 

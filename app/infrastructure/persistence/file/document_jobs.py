@@ -20,6 +20,11 @@ from app.domains.document_jobs.publication import (
 from app.domains.document_jobs.review import (
     REVIEW_ENVELOPE, ReviewEvidenceSnapshot, ReviewRecord, ReviewSubmission, decode_file_history, validate_history, submit_review,
 )
+from app.domains.document_jobs.callback_state import (
+    TerminalCallbackStatus,
+    claim_callback_message_state,
+    finish_callback_message_state,
+)
 from app.domains.document_jobs.models import (
     DocumentJobCallbackMessage,
     DocumentJobEventRecord,
@@ -456,11 +461,12 @@ class FileDocumentJobCallbackMessageStore:
         self,
         message: DocumentJobCallbackMessage,
     ) -> tuple[DocumentJobCallbackMessage, bool]:
-        existing = self._get_by_dedupe_key(message.dedupe_key)
-        if existing is not None:
-            return existing, False
-        self._write_message(message)
-        return message, True
+        with record_lock(self.backend.document_job_callback_messages_dir / "_dedupe.lock"):
+            existing = self._get_by_dedupe_key(message.dedupe_key)
+            if existing is not None:
+                return existing, False
+            self._write_message(message)
+            return message, True
 
     def get_callback_message(self, message_id: str) -> DocumentJobCallbackMessage | None:
         path = self.backend.document_job_callback_messages_dir / f"{message_id}.json"
@@ -496,31 +502,47 @@ class FileDocumentJobCallbackMessageStore:
         self,
         message_id: str,
         *,
-        attempts: int,
+        attempts: int | None = None,
         lease_owner: str | None,
+        lease_token: str | None = None,
         leased_at: Any,
         lease_expires_at: Any,
         updated_at: Any,
+        now: Any | None = None,
     ) -> DocumentJobCallbackMessage | None:
-        message = self.get_callback_message(message_id)
-        if message is None:
-            raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
-        if message.status not in {"pending", "running"}:
-            return None
-        return self._update_message(
-            message,
-            status="running",
-            attempts=attempts,
-            lease_owner=lease_owner,
-            leased_at=leased_at,
-            lease_expires_at=lease_expires_at,
-            error_code=None,
-            error_message=None,
-            updated_at=updated_at,
+        return self._transition_message(
+            message_id,
+            lambda current: claim_callback_message_state(
+                current,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                leased_at=leased_at,
+                lease_expires_at=lease_expires_at,
+                updated_at=updated_at,
+                now=now,
+                explicit_attempts=attempts,
+            ),
         )
 
-    def mark_callback_message_processed(self, message_id: str, *, updated_at: Any) -> DocumentJobCallbackMessage:
-        return self._update_message_by_id(message_id, status="processed", updated_at=updated_at)
+    def mark_callback_message_processed(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
+            message_id,
+            target_status="processed",
+            updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
+        )
 
     def mark_callback_message_failed(
         self,
@@ -529,16 +551,21 @@ class FileDocumentJobCallbackMessageStore:
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage:
-        return self._update_message_by_id(
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
             message_id,
-            status="failed",
+            target_status="failed",
             error_code=error_code,
             error_message=error_message,
-            lease_owner=None,
-            leased_at=None,
-            lease_expires_at=None,
             updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
         )
 
     def mark_callback_message_ignored(
@@ -548,16 +575,25 @@ class FileDocumentJobCallbackMessageStore:
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage:
-        return self._update_message_by_id(
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
             message_id,
-            status="ignored",
+            target_status="ignored",
             error_code=error_code,
             error_message=error_message,
-            lease_owner=None,
-            leased_at=None,
-            lease_expires_at=None,
             updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
+            require_expired_lease_if_running=require_expired_lease_if_running,
+            now=now,
         )
 
     def count_callback_messages_by_status(self, job_id: str | None = None) -> dict[str, int]:
@@ -573,16 +609,55 @@ class FileDocumentJobCallbackMessageStore:
                 return message
         return None
 
-    def _update_message_by_id(self, message_id: str, **patch: Any) -> DocumentJobCallbackMessage:
-        message = self.get_callback_message(message_id)
-        if message is None:
-            raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
-        return self._update_message(message, **patch)
+    def _finish_message(
+        self,
+        message_id: str,
+        *,
+        target_status: TerminalCallbackStatus,
+        updated_at: Any,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._transition_message(
+            message_id,
+            lambda current: finish_callback_message_state(
+                current,
+                target_status=target_status,
+                updated_at=updated_at,
+                error_code=error_code,
+                error_message=error_message,
+                expected_lease_owner=expected_lease_owner,
+                expected_lease_token=expected_lease_token,
+                expected_attempts=expected_attempts,
+                allowed_statuses=allowed_statuses,
+                require_expired_lease_if_running=require_expired_lease_if_running,
+                now=now,
+            ),
+        )
 
-    def _update_message(self, message: DocumentJobCallbackMessage, **patch: Any) -> DocumentJobCallbackMessage:
-        updated = DocumentJobCallbackMessage.model_validate(message.model_copy(update=patch).model_dump(mode="python"))
-        self._write_message(updated)
-        return updated
+    def _transition_message(
+        self,
+        message_id: str,
+        transition: Any,
+    ) -> DocumentJobCallbackMessage | None:
+        """在独立稳定旁路锁内原子读取、核验并替换 callback JSON 文件。"""
+
+        lock_path = self.backend.document_job_callback_messages_dir / f"{message_id}.lock"
+        with record_lock(lock_path):
+            current = self.get_callback_message(message_id)
+            if current is None:
+                raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
+            updated = transition(current)
+            if updated is None:
+                return None
+            self._write_message(updated)
+            return updated
 
     def _write_message(self, message: DocumentJobCallbackMessage) -> None:
         self.backend.write_json(

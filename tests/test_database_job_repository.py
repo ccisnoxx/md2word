@@ -714,6 +714,8 @@ class _FakeMysqlCursor:
             return
         if normalized.startswith("insert into file_retention_cleanup_locks"):
             lock_name, status, owner_id, fencing_token, expires_at, payload, updated_at = params
+            if lock_name in self.database.file_retention_cleanup_locks and "on duplicate key" not in normalized:
+                raise ValueError("主键冲突。")
             self.database.file_retention_cleanup_locks[lock_name] = {
                 "lock_name": lock_name,
                 "status": status,
@@ -723,11 +725,40 @@ class _FakeMysqlCursor:
                 "payload": payload,
                 "updated_at": updated_at,
             }
+            self.rowcount = 1
             self._rows = []
+            return
+        if normalized.startswith("select lock_name, payload from file_retention_cleanup_locks where lock_name in"):
+            requested = set(params)
+            rows = [
+                {"lock_name": name, "payload": row["payload"]}
+                for name, row in sorted(self.database.file_retention_cleanup_locks.items())
+                if name in requested
+            ]
+            self._rows = rows
             return
         if normalized.startswith("select payload from file_retention_cleanup_locks where lock_name"):
             row = self.database.file_retention_cleanup_locks.get(params[0])
             self._rows = [{"payload": row["payload"]}] if row is not None else []
+            return
+        if normalized.startswith("update file_retention_cleanup_locks"):
+            status, owner_id, fencing_token, expires_at, payload, updated_at, lock_name, expected_token = params
+            existing = self.database.file_retention_cleanup_locks.get(lock_name)
+            if existing is None or existing["fencing_token"] != expected_token:
+                self.rowcount = 0
+                self._rows = []
+                return
+            self.database.file_retention_cleanup_locks[lock_name] = {
+                "lock_name": lock_name,
+                "status": status,
+                "owner_id": owner_id,
+                "fencing_token": fencing_token,
+                "expires_at": expires_at,
+                "payload": payload,
+                "updated_at": updated_at,
+            }
+            self.rowcount = 1
+            self._rows = []
             return
         if normalized.startswith("insert into document_jobs"):
             job_id, payload, created_at, updated_at, *state_values = params
@@ -907,7 +938,15 @@ class _FakeMysqlCursor:
             ]
             return
         if normalized.startswith("update document_job_callback_messages"):
-            job_id, status, dedupe_key, payload, created_at, updated_at, message_id = params
+            if len(params) == 8:
+                job_id, status, dedupe_key, payload, created_at, updated_at, message_id, expected_status = params
+                existing = self.database.document_job_callback_messages.get(message_id)
+                if existing is None or existing["status"] != expected_status:
+                    self.rowcount = 0
+                    self._rows = []
+                    return
+            else:
+                job_id, status, dedupe_key, payload, created_at, updated_at, message_id = params
             self.database.document_job_callback_messages[message_id] = {
                 "message_id": message_id,
                 "job_id": job_id,
@@ -917,6 +956,7 @@ class _FakeMysqlCursor:
                 "created_at": created_at,
                 "updated_at": updated_at,
             }
+            self.rowcount = 1
             self._rows = []
             return
         if normalized.startswith("select status, count(*) as count from document_job_callback_messages"):

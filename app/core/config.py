@@ -237,8 +237,8 @@ class Settings(BaseSettings):
     mineru_result_max_bytes: int = Field(default=268_435_456, gt=0)
     mineru_result_download_total_timeout_seconds: float = Field(default=600.0, gt=0, le=3600.0)
     public_deployment_mode: Literal["internal", "single_tenant_public"] = "internal"
-    # 生产/公开部署严格启动护栏开关：默认 false 保持既有就绪测试兼容，.env.example 默认 true 供生产启用。
-    production_strict_config_guard: bool = False
+    # 生产/公开部署严格启动护栏开关：默认 true（production_like 下自动生效），显式设 false 作为受审计逃生开关。
+    production_strict_config_guard: bool = True
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = "deepseek-v4-flash"
@@ -267,8 +267,14 @@ class Settings(BaseSettings):
     cancellation_settlement_alert_after_seconds: int = Field(default=600, ge=30, le=86_400)
     # API 进程启动恢复执行模式：background（默认后台追踪）、blocking（监听前同步完成）、disabled（禁用）。
     startup_recovery_mode: Literal["background", "blocking", "disabled"] = "background"
-    # 是否将启动恢复未就绪纳入 /health/ready 阻断项（默认关闭保兼容，生产可按需开启）。
+    # 是否将启动恢复未就绪纳入 /health/ready 阻断项（默认关闭，按部署显式开启）。
     startup_recovery_gate_ready: bool = False
+    # 启动恢复集群协调租约超时时长（秒），获锁实例崩溃后超期自动允许接管。
+    startup_recovery_lock_ttl_seconds: int = Field(default=120, ge=10, le=3600)
+    # 启动恢复成功后的短冷却窗口（秒）；0 表示关闭冷却，避免滚动发布短时间内重复投递。
+    startup_recovery_cooldown_seconds: int = Field(default=30, ge=0, le=600)
+    # API 停机等待后台启动恢复线程协作退出的最大宽限期（秒）。
+    startup_recovery_shutdown_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
     # 物理上不可安全拆分的单个超限受保护翻译单元策略：默认原样保留并记录非阻断警告，strict 则失败关闭。
     translation_oversized_item_policy: Literal["split_or_preserve", "strict"] = "split_or_preserve"
     # 单个超长翻译单元允许内部拆分的最大分片数硬上限。

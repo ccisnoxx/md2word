@@ -3,9 +3,11 @@ from __future__ import annotations
 # app/domains/document_jobs/recovery.py：编排任务回调观察、轮询及重放恢复。
 
 import logging
+import os
+import socket
 from dataclasses import dataclass, field
 from datetime import datetime
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -26,12 +28,18 @@ from app.domains.document_jobs.repository import (
     DocumentJobRepositoryProtocol,
 )
 from app.domains.document_jobs.workflow import ACTIVE_DOCUMENT_JOB_STATUSES, TERMINAL_DOCUMENT_JOB_STATUSES
+from app.domains.files.cleanup_lock import (
+    FileRetentionCleanupLockRecord,
+    FileRetentionCleanupLockRepositoryProtocol,
+)
 from app.domains.resources.models import utc_now
 
 
 CALLBACK_MESSAGE_STATUSES = ("pending", "running", "processed", "failed", "ignored")
 DOCUMENT_JOB_RECOVERY_STALE_SECONDS = 600
 RECENT_PROBLEM_MESSAGE_LIMIT = 5
+STARTUP_RECOVERY_FULL_LOCK_NAME = "document_job_startup_recovery:full"
+STARTUP_RECOVERY_POLLING_LOCK_NAME = "document_job_startup_recovery:worker_polling"
 
 
 def is_mineru_polling_job(settings: Settings, job: DocumentJobRecord) -> bool:
@@ -268,6 +276,7 @@ class DocumentJobRecoveryService:
         task_queue: DocumentJobTaskQueueProtocol | None,
         *,
         startup_recovery_tracker: StartupRecoveryStateTracker | None = None,
+        coordination_lock_repository: FileRetentionCleanupLockRepositoryProtocol | None = None,
     ) -> None:
         self.settings = settings
         self.job_repository = job_repository
@@ -277,6 +286,7 @@ class DocumentJobRecoveryService:
         self.startup_recovery_tracker = startup_recovery_tracker or StartupRecoveryStateTracker(
             mode=settings.startup_recovery_mode
         )
+        self.coordination_lock_repository = coordination_lock_repository
         self.logger = logging.getLogger("business")
 
     def build_callback_observation(self, job_id: str | None = None) -> DocumentJobCallbackObservation:
@@ -360,12 +370,18 @@ class DocumentJobRecoveryService:
         queued_task_id: str | None = None
         if job.status in TERMINAL_DOCUMENT_JOB_STATUSES:
             for message in replayable_messages:
+                now = utc_now()
                 ignored = self.callback_message_store.mark_callback_message_ignored(
                     message.id,
                     error_code="job_terminal_recovery_cleanup",
                     error_message=f"Recovery cleanup 忽略终态任务 callback: status={job.status}",
-                    updated_at=utc_now(),
+                    updated_at=now,
+                    allowed_statuses={"pending", "running"},
+                    require_expired_lease_if_running=True,
+                    now=now,
                 )
+                if ignored is None:
+                    continue
                 self._record_event(
                     job,
                     event_type="recovery_callback_ignored",
@@ -410,14 +426,48 @@ class DocumentJobRecoveryService:
             recovery_events_written=recovery_events_written,
         )
 
+    def _recovery_lock_owner(self, mode: str) -> str:
+        """生成当前进程的启动恢复集群租约持有者标识。"""
+
+        return f"recovery:{mode}:{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"[:128]
+
+    def _load_startup_recovery_candidates(self, *, polling_only: bool) -> list[DocumentJobRecord]:
+        """以索引窄查询加载待恢复候选任务，避免全表扫描同时保留终态残留 callback 清理能力。"""
+
+        narrow_loader = getattr(self.job_repository, "list_active_or_unsettled_document_jobs", None)
+        base_jobs = narrow_loader() if callable(narrow_loader) else self.job_repository.list_document_jobs()
+        if polling_only:
+            return sorted(
+                (
+                    job
+                    for job in base_jobs
+                    if not job.is_deleting_or_deleted and is_mineru_polling_job(self.settings, job)
+                ),
+                key=lambda item: (item.created_at, item.id),
+            )
+
+        candidates_by_id: dict[str, DocumentJobRecord] = {job.id: job for job in base_jobs}
+        # 终态任务不在活跃查询范围内，但可能残留 pending/running callback 需清理为 ignored。
+        for message in self.callback_message_store.list_replayable_callback_messages():
+            if message.job_id in candidates_by_id:
+                continue
+            extra_job = self.job_repository.get_document_job(message.job_id)
+            if extra_job is not None:
+                candidates_by_id[extra_job.id] = extra_job
+        return sorted(
+            (job for job in candidates_by_id.values() if not job.is_deleting_or_deleted),
+            key=lambda item: (item.created_at, item.id),
+        )
+
     def run_startup_recovery(
         self,
         *,
         trace_id: str | None = "startup",
         polling_only: bool = False,
         mode: str | None = None,
+        stop_event: Event | None = None,
     ) -> DocumentJobStartupRecoveryResult:
-        """进程启动后执行可观测的 recovery replay；全程更新状态跟踪器并捕获顶层异常。"""
+        """进程启动后执行可观测、集群互斥且支持停机协作取消的 recovery replay。"""
 
         resolved_mode = mode or ("worker_polling" if polling_only else self.settings.startup_recovery_mode)
         if resolved_mode == "disabled":
@@ -434,6 +484,23 @@ class DocumentJobRecoveryService:
                 failed_jobs=0,
                 skipped_reason="startup_recovery_disabled",
             )
+
+        if stop_event is not None and stop_event.is_set():
+            result = DocumentJobStartupRecoveryResult(
+                scanned_jobs=0,
+                eligible_jobs=0,
+                queued_jobs=0,
+                ignored_callback_messages=0,
+                failed_jobs=0,
+                skipped_reason="startup_recovery_aborted_on_shutdown",
+            )
+            self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+            self.logger.info(
+                "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown]",
+                trace_id,
+                resolved_mode,
+            )
+            return result
 
         self.startup_recovery_tracker.mark_running(mode=resolved_mode)
         if self.task_queue is None:
@@ -452,22 +519,142 @@ class DocumentJobRecoveryService:
             )
             return result
 
+        held_lock: FileRetentionCleanupLockRecord | None = None
+        lock_name = STARTUP_RECOVERY_POLLING_LOCK_NAME if polling_only else STARTUP_RECOVERY_FULL_LOCK_NAME
+        lock_owner = self._recovery_lock_owner(resolved_mode)
+
+        def _release_held_lock(*, succeeded: bool) -> None:
+            nonlocal held_lock
+            if held_lock is None or self.coordination_lock_repository is None:
+                return
+            lock_to_release = held_lock
+            held_lock = None
+            now = utc_now()
+            metadata_patch = {"last_succeeded_at": now.isoformat()} if succeeded else None
+            try:
+                self.coordination_lock_repository.release_lock(
+                    lock_name,
+                    owner_id=lock_owner,
+                    fencing_token=lock_to_release.fencing_token,
+                    now=now,
+                    metadata_patch=metadata_patch,
+                    allow_expired=True,
+                )
+            except Exception as release_exc:
+                self.logger.warning(
+                    "[trace_id=%s document_jobs_recovery=startup lock_name=%s status=lock_release_failed error_type=%s] "
+                    "释放启动恢复集群租约失败，将等待 TTL 自动过期。",
+                    trace_id,
+                    lock_name,
+                    type(release_exc).__name__,
+                )
+
         try:
-            jobs = self.job_repository.list_document_jobs()
+            if self.coordination_lock_repository is not None:
+                suppress_locks = (STARTUP_RECOVERY_FULL_LOCK_NAME,) if polling_only else ()
+                attempt = self.coordination_lock_repository.try_acquire_lock(
+                    lock_name,
+                    owner_id=lock_owner,
+                    ttl_seconds=self.settings.startup_recovery_lock_ttl_seconds,
+                    now=utc_now(),
+                    cooldown_seconds=self.settings.startup_recovery_cooldown_seconds,
+                    suppress_if_active_or_recent_lock_names=suppress_locks,
+                    metadata={"mode": resolved_mode, "trace_id": str(trace_id or "")},
+                )
+                if not attempt.acquired or attempt.record is None:
+                    skipped_reason = (
+                        "startup_recovery_recently_completed"
+                        if attempt.reason == "recently_completed"
+                        else "startup_recovery_lock_held"
+                    )
+                    result = DocumentJobStartupRecoveryResult(
+                        scanned_jobs=0,
+                        eligible_jobs=0,
+                        queued_jobs=0,
+                        ignored_callback_messages=0,
+                        failed_jobs=0,
+                        skipped_reason=skipped_reason,
+                    )
+                    self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+                    self.logger.info(
+                        "[trace_id=%s document_jobs_recovery=startup mode=%s lock_name=%s status=skipped reason=%s]",
+                        trace_id,
+                        resolved_mode,
+                        lock_name,
+                        skipped_reason,
+                    )
+                    return result
+                held_lock = attempt.record
+
+            if stop_event is not None and stop_event.is_set():
+                result = DocumentJobStartupRecoveryResult(
+                    scanned_jobs=0,
+                    eligible_jobs=0,
+                    queued_jobs=0,
+                    ignored_callback_messages=0,
+                    failed_jobs=0,
+                    skipped_reason="startup_recovery_aborted_on_shutdown",
+                )
+                _release_held_lock(succeeded=False)
+                self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+                self.logger.info(
+                    "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown]",
+                    trace_id,
+                    resolved_mode,
+                )
+                return result
+
+            jobs = self._load_startup_recovery_candidates(polling_only=polling_only)
+            scanned_jobs = 0
             eligible_jobs = 0
             queued_jobs = 0
             ignored_callback_messages = 0
             failed_jobs = 0
             run_inline = self.settings.document_jobs_worker_backend == "eager"
             for job in jobs:
-                if job.is_deleting_or_deleted:
-                    continue
-                if polling_only and not is_mineru_polling_job(self.settings, job):
-                    continue
+                if stop_event is not None and stop_event.is_set():
+                    result = DocumentJobStartupRecoveryResult(
+                        scanned_jobs=scanned_jobs,
+                        eligible_jobs=eligible_jobs,
+                        queued_jobs=queued_jobs,
+                        ignored_callback_messages=ignored_callback_messages,
+                        failed_jobs=failed_jobs,
+                        skipped_reason="startup_recovery_aborted_on_shutdown",
+                    )
+                    _release_held_lock(succeeded=False)
+                    self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+                    self.logger.info(
+                        "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown scanned_jobs=%s queued_jobs=%s]",
+                        trace_id,
+                        resolved_mode,
+                        scanned_jobs,
+                        queued_jobs,
+                    )
+                    return result
+                scanned_jobs += 1
                 try:
                     preview = self.preview_replay(job.id)
                     if not preview.eligible:
                         continue
+                    if stop_event is not None and stop_event.is_set():
+                        result = DocumentJobStartupRecoveryResult(
+                            scanned_jobs=scanned_jobs,
+                            eligible_jobs=eligible_jobs,
+                            queued_jobs=queued_jobs,
+                            ignored_callback_messages=ignored_callback_messages,
+                            failed_jobs=failed_jobs,
+                            skipped_reason="startup_recovery_aborted_on_shutdown",
+                        )
+                        _release_held_lock(succeeded=False)
+                        self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
+                        self.logger.info(
+                            "[trace_id=%s document_jobs_recovery=startup mode=%s status=skipped reason=startup_recovery_aborted_on_shutdown scanned_jobs=%s queued_jobs=%s]",
+                            trace_id,
+                            resolved_mode,
+                            scanned_jobs,
+                            queued_jobs,
+                        )
+                        return result
                     eligible_jobs += 1
                     replay = self.execute_replay(job.id, trace_id=trace_id, run_inline=run_inline)
                     if replay.queued_task_id is not None or (
@@ -483,12 +670,13 @@ class DocumentJobRecoveryService:
                         job.id,
                     )
             result = DocumentJobStartupRecoveryResult(
-                scanned_jobs=len(jobs),
+                scanned_jobs=scanned_jobs,
                 eligible_jobs=eligible_jobs,
                 queued_jobs=queued_jobs,
                 ignored_callback_messages=ignored_callback_messages,
                 failed_jobs=failed_jobs,
             )
+            _release_held_lock(succeeded=(failed_jobs == 0))
             snapshot = self.startup_recovery_tracker.mark_finished(result, mode=resolved_mode)
             self.logger.info(
                 "[trace_id=%s document_jobs_recovery=startup mode=%s status=%s scanned_jobs=%s eligible_jobs=%s queued_jobs=%s ignored_callbacks=%s failed_jobs=%s duration_ms=%s]",
@@ -505,6 +693,7 @@ class DocumentJobRecoveryService:
             return result
         except Exception as exc:
             error_code = type(exc).__name__
+            _release_held_lock(succeeded=False)
             self.startup_recovery_tracker.mark_failed(error_code, mode=resolved_mode)
             self.logger.exception(
                 "[trace_id=%s document_jobs_recovery=startup mode=%s status=failed error_code=%s]",
@@ -520,6 +709,8 @@ class DocumentJobRecoveryService:
                 failed_jobs=1,
                 error_code=error_code,
             )
+        finally:
+            _release_held_lock(succeeded=False)
 
     def _build_recent_problem_messages(self, job_id: str | None) -> list[DocumentJobCallbackProblemSummary]:
         messages = self.callback_message_store.list_callback_messages(

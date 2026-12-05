@@ -439,7 +439,7 @@ class MysqlConnectionPoolTests(unittest.TestCase):
         with patch.object(document_tasks, "build_runtime", side_effect=AssertionError("空闲退出不应装配 Runtime")):
             document_tasks._close_task_runtime()
 
-        # 3. build_runtime 装配后续服务失败时必须立即关闭已创建的 adapters。
+        # 3. build_runtime 装配后续服务失败时必须立即关闭已创建的 adapters 与队列（含队列 close 抛错）。
         fake_adapters = Mock()
         with patch("app.main.build_persistence_adapters", return_value=fake_adapters), patch(
             "app.main.build_platform_services", side_effect=RuntimeError("平台装配失败")
@@ -447,6 +447,23 @@ class MysqlConnectionPoolTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "平台装配失败"):
                 build_runtime(Settings(_env_file=None, app_env="test"), initialize=False)
         fake_adapters.close.assert_called_once()
+
+        fake_adapters_2 = Mock()
+        fake_pipeline = Mock()
+        fake_pipeline.document_job_task_queue.close.side_effect = RuntimeError("queue close failed")
+        fake_pipeline.translation_batch_task_queue.close.return_value = None
+        with patch("app.main.build_persistence_adapters", return_value=fake_adapters_2), patch(
+            "app.main.build_platform_services", return_value=Mock()
+        ), patch(
+            "app.main.build_document_pipeline", return_value=fake_pipeline
+        ), patch(
+            "app.main.build_terminology_services", side_effect=RuntimeError("术语装配失败")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "术语装配失败"):
+                build_runtime(Settings(_env_file=None, app_env="test"), initialize=False)
+        fake_pipeline.document_job_task_queue.close.assert_called_once()
+        fake_pipeline.translation_batch_task_queue.close.assert_called_once()
+        fake_adapters_2.close.assert_called_once()
 
     def test_pymysql_connection_passes_read_write_timeouts_and_tls_context(self) -> None:
         captured: list[dict[str, object]] = []

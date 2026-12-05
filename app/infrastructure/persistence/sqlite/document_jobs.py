@@ -26,6 +26,11 @@ from app.domains.document_jobs.list_query import (
 from app.infrastructure.persistence.document_job_list_query import (
     query_document_jobs_sql, is_document_job_table_evidence_snapshot_current_sql,
 )
+from app.domains.document_jobs.callback_state import (
+    TerminalCallbackStatus,
+    claim_callback_message_state,
+    finish_callback_message_state,
+)
 from app.domains.document_jobs.models import (
     DocumentJobCallbackMessage,
     DocumentJobEventRecord,
@@ -590,26 +595,47 @@ class SqliteDocumentJobCallbackMessageStore:
         self,
         message_id: str,
         *,
-        attempts: int,
+        attempts: int | None = None,
         lease_owner: str | None,
+        lease_token: str | None = None,
         leased_at: Any,
         lease_expires_at: Any,
         updated_at: Any,
+        now: Any | None = None,
     ) -> DocumentJobCallbackMessage | None:
-        return self._update_if_replayable(
+        return self._transition_message(
             message_id,
-            status="running",
-            attempts=attempts,
-            lease_owner=lease_owner,
-            leased_at=leased_at,
-            lease_expires_at=lease_expires_at,
-            error_code=None,
-            error_message=None,
-            updated_at=updated_at,
+            lambda current: claim_callback_message_state(
+                current,
+                lease_owner=lease_owner,
+                lease_token=lease_token,
+                leased_at=leased_at,
+                lease_expires_at=lease_expires_at,
+                updated_at=updated_at,
+                now=now,
+                explicit_attempts=attempts,
+            ),
         )
 
-    def mark_callback_message_processed(self, message_id: str, *, updated_at: Any) -> DocumentJobCallbackMessage:
-        return self._update_message(message_id, status="processed", updated_at=updated_at)
+    def mark_callback_message_processed(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
+            message_id,
+            target_status="processed",
+            updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
+        )
 
     def mark_callback_message_failed(
         self,
@@ -618,16 +644,21 @@ class SqliteDocumentJobCallbackMessageStore:
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage:
-        return self._update_message(
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
             message_id,
-            status="failed",
+            target_status="failed",
             error_code=error_code,
             error_message=error_message,
-            lease_owner=None,
-            leased_at=None,
-            lease_expires_at=None,
             updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
         )
 
     def mark_callback_message_ignored(
@@ -637,16 +668,25 @@ class SqliteDocumentJobCallbackMessageStore:
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage:
-        return self._update_message(
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._finish_message(
             message_id,
-            status="ignored",
+            target_status="ignored",
             error_code=error_code,
             error_message=error_message,
-            lease_owner=None,
-            leased_at=None,
-            lease_expires_at=None,
             updated_at=updated_at,
+            expected_lease_owner=expected_lease_owner,
+            expected_lease_token=expected_lease_token,
+            expected_attempts=expected_attempts,
+            allowed_statuses=allowed_statuses,
+            require_expired_lease_if_running=require_expired_lease_if_running,
+            now=now,
         )
 
     def count_callback_messages_by_status(self, job_id: str | None = None) -> dict[str, int]:
@@ -663,28 +703,62 @@ class SqliteDocumentJobCallbackMessageStore:
             counts[row["status"]] = row["count"]
         return counts
 
-    def _update_if_replayable(self, message_id: str, **patch: Any) -> DocumentJobCallbackMessage | None:
-        message = self.get_callback_message(message_id)
-        if message is None:
-            raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
-        if message.status not in {"pending", "running"}:
-            return None
-        return self._update_message(message_id, **patch)
+    def _finish_message(
+        self,
+        message_id: str,
+        *,
+        target_status: TerminalCallbackStatus,
+        updated_at: Any,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None:
+        return self._transition_message(
+            message_id,
+            lambda current: finish_callback_message_state(
+                current,
+                target_status=target_status,
+                updated_at=updated_at,
+                error_code=error_code,
+                error_message=error_message,
+                expected_lease_owner=expected_lease_owner,
+                expected_lease_token=expected_lease_token,
+                expected_attempts=expected_attempts,
+                allowed_statuses=allowed_statuses,
+                require_expired_lease_if_running=require_expired_lease_if_running,
+                now=now,
+            ),
+        )
 
-    def _update_message(self, message_id: str, **patch: Any) -> DocumentJobCallbackMessage:
+    def _transition_message(
+        self,
+        message_id: str,
+        transition: Any,
+    ) -> DocumentJobCallbackMessage | None:
+        """在 SQLite BEGIN IMMEDIATE 写事务内原子读取、核验并条件更新 callback 消息。"""
+
         with self.backend.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT payload FROM document_job_callback_messages WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
             if row is None:
                 raise FileNotFoundError(f"document job callback message 不存在: {message_id}")
-            updated = DocumentJobCallbackMessage.model_validate_json(row["payload"]).model_copy(update=patch)
-            connection.execute(
+            current = DocumentJobCallbackMessage.model_validate_json(row["payload"])
+            updated = transition(current)
+            if updated is None:
+                return None
+            cursor = connection.execute(
                 """
                 UPDATE document_job_callback_messages
                 SET job_id = ?, status = ?, dedupe_key = ?, payload = ?, created_at = ?, updated_at = ?
-                WHERE message_id = ?
+                WHERE message_id = ? AND status = ?
                 """,
                 (
                     updated.job_id,
@@ -694,8 +768,11 @@ class SqliteDocumentJobCallbackMessageStore:
                     updated.created_at.isoformat(),
                     updated.updated_at.isoformat(),
                     message_id,
+                    current.status,
                 ),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError(f"document job callback message 原子更新失败: {message_id}")
         return updated
 
 

@@ -7,6 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import json
 import logging
+import threading
 from typing import Any
 
 from fastapi import FastAPI
@@ -41,8 +42,8 @@ def build_runtime(settings: Settings | None = None, *, initialize: bool = False)
     """装配运行时，API 工厂显式启用目录、数据库 schema 和种子初始化。"""
 
     resolved_settings = settings or Settings()
-    _validate_runtime_guardrails(resolved_settings)
     configure_logging(resolved_settings.app_env, resolved_settings.log_format)
+    _validate_runtime_guardrails(resolved_settings)
     system_logger = logging.getLogger("system")
     unknown_env_vars = detect_unknown_env_vars()
     if unknown_env_vars:
@@ -146,7 +147,8 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         recovery_service = app.state.runtime.document_job_recovery_service
         recovery_mode = app.state.runtime.settings.startup_recovery_mode
-        recovery_task: asyncio.Task[Any] | None = None
+        recovery_stop_event: threading.Event | None = None
+        recovery_thread: threading.Thread | None = None
 
         try:
             if recovery_mode == "disabled":
@@ -159,21 +161,36 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
                     trace_id="startup",
                 )
             else:
-                async def _run_background_recovery() -> None:
-                    await asyncio.to_thread(
-                        recovery_service.run_startup_recovery,
+                recovery_stop_event = threading.Event()
+
+                def _run_background_recovery() -> None:
+                    recovery_service.run_startup_recovery(
                         trace_id="startup",
+                        stop_event=recovery_stop_event,
                     )
 
-                recovery_task = asyncio.create_task(_run_background_recovery())
-                app.state.startup_recovery_task = recovery_task
+                recovery_thread = threading.Thread(
+                    target=_run_background_recovery,
+                    name="md2word-startup-recovery",
+                    daemon=True,
+                )
+                app.state.startup_recovery_stop_event = recovery_stop_event
+                app.state.startup_recovery_thread = recovery_thread
+                recovery_thread.start()
 
             yield
         finally:
-            if recovery_task is not None and not recovery_task.done():
-                recovery_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await recovery_task
+            if recovery_stop_event is not None:
+                recovery_stop_event.set()
+            if recovery_thread is not None and recovery_thread.is_alive():
+                shutdown_timeout = app.state.runtime.settings.startup_recovery_shutdown_timeout_seconds
+                await asyncio.to_thread(recovery_thread.join, shutdown_timeout)
+                if recovery_thread.is_alive():
+                    logging.getLogger("system").warning(
+                        "[startup_recovery=shutdown status=timeout timeout_seconds=%s] "
+                        "后台启动恢复线程未在停机宽限期内退出，将继续释放运行时资源。",
+                        shutdown_timeout,
+                    )
             if owns_runtime:
                 app.state.runtime.close()
 

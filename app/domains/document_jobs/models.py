@@ -371,6 +371,7 @@ class DocumentJobCallbackMessage(BaseModel):
     attempts: int = 0
     trace_id: str | None = None
     lease_owner: str | None = None
+    lease_token: str | None = None
     leased_at: datetime | None = None
     lease_expires_at: datetime | None = None
     error_code: str | None = None

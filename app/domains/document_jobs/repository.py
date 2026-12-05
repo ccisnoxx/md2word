@@ -304,13 +304,24 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         self,
         message_id: str,
         *,
-        attempts: int,
+        attempts: int | None = None,
         lease_owner: str | None,
+        lease_token: str | None = None,
         leased_at: Any,
         lease_expires_at: Any,
         updated_at: Any,
+        now: Any | None = None,
     ) -> DocumentJobCallbackMessage | None: ...
-    def mark_callback_message_processed(self, message_id: str, *, updated_at: Any) -> DocumentJobCallbackMessage: ...
+    def mark_callback_message_processed(
+        self,
+        message_id: str,
+        *,
+        updated_at: Any,
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
     def mark_callback_message_failed(
         self,
         message_id: str,
@@ -318,7 +329,11 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage: ...
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
     def mark_callback_message_ignored(
         self,
         message_id: str,
@@ -326,7 +341,13 @@ class DocumentJobCallbackMessageStoreProtocol(Protocol):
         error_code: str,
         error_message: str,
         updated_at: Any,
-    ) -> DocumentJobCallbackMessage: ...
+        expected_lease_owner: str | None = None,
+        expected_lease_token: str | None = None,
+        expected_attempts: int | None = None,
+        allowed_statuses: set[str] | None = None,
+        require_expired_lease_if_running: bool = False,
+        now: Any | None = None,
+    ) -> DocumentJobCallbackMessage | None: ...
     def count_callback_messages_by_status(self, job_id: str | None = None) -> dict[str, int]: ...
 
 
