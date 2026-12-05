@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     jobs_mysql_ssl_verify_cert: bool = True
     # API 启动时是否自动执行建表与 schema 维护；设为 false 时仅只读核对 schema_migrations 版本。
     jobs_mysql_auto_schema_init: bool = True
+    # Schema S2 纯索引读路径切读开关：默认 false（Fail-Safe），全量双写并完成回填校验后再显式开启。
+    jobs_mysql_indexed_reads_v2_enabled: bool = False
     jobs_artifact_storage_backend: Literal["local_file", "local_object", "s3"] = "local_file"
     jobs_artifact_object_store_path: str = "var/object_artifacts"
     jobs_artifact_s3_bucket: str = ""

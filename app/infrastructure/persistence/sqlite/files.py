@@ -47,9 +47,9 @@ class SqliteDocumentFileRepository:
         if create:
             query = (
                 "INSERT INTO document_files (file_id, payload, created_at, updated_at, "
-                "job_id, file_type, normalized_object_key, "
+                "job_id, file_type, normalized_object_key, status, size_bytes, expires_at_utc_us, has_deletion_claim, "
                 "review_query_json, review_descriptor_key, review_receipt_key) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             )
             params = (
                 record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(),
@@ -59,6 +59,7 @@ class SqliteDocumentFileRepository:
             query = (
                 "UPDATE document_files SET payload = ?, created_at = ?, updated_at = ?, "
                 "job_id = ?, file_type = ?, normalized_object_key = ?, "
+                "status = ?, size_bytes = ?, expires_at_utc_us = ?, has_deletion_claim = ?, "
                 "review_query_json = ?, review_descriptor_key = ?, review_receipt_key = ? WHERE file_id = ?"
             )
             params = (

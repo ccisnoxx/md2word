@@ -153,6 +153,7 @@ class _FakeMysqlDatabase:
         self.file_retention_cleanup_runs: dict[str, dict[str, Any]] = {}
         self.document_jobs: dict[str, dict[str, Any]] = {}
         self.document_job_publications: dict[str, dict[str, Any]] = {}
+        self.document_job_publication_protected_files: set[tuple[str, str]] = set()
         self.document_job_callback_messages: dict[str, dict[str, Any]] = {}
         self.document_job_translation_batches: dict[str, dict[str, Any]] = {}
         self.saved_views: dict[str, dict[str, Any]] = {}
@@ -318,6 +319,7 @@ class _FakeMysqlCursor:
                 "document_jobs",
                 "document_job_review_records",
                 "document_job_publications",
+                "document_job_publication_protected_files",
                 "document_job_callback_messages",
                 "document_job_translation_batches",
             ):
@@ -332,6 +334,7 @@ class _FakeMysqlCursor:
                         self.database.table_columns[table] = {
                             "job_id", "payload", "created_at", "updated_at",
                             "status", "archived", "mineru_data_id", "mineru_batch_id",
+                            "source_file_id", "cancellation_settlement_state",
                             "quality_status",
                             "review_status", "delivery_status", "quality_summary_json", "list_query_json",
                             "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key",
@@ -341,11 +344,14 @@ class _FakeMysqlCursor:
                             "idx_document_jobs_archived_status",
                             "idx_document_jobs_mineru_data_id",
                             "idx_document_jobs_mineru_batch_id",
+                            "idx_document_jobs_source_file_id",
+                            "idx_document_jobs_cancel_settlement",
                         }
                     if table == "document_files" and table not in self.database.table_columns:
                         self.database.table_columns[table] = {
                             "file_id", "payload", "created_at", "updated_at",
                             "job_id", "file_type", "normalized_object_key",
+                            "status", "size_bytes", "expires_at_utc_us", "has_deletion_claim",
                             "review_query_json",
                             "review_descriptor_key", "review_receipt_key",
                         }
@@ -353,8 +359,14 @@ class _FakeMysqlCursor:
                             "idx_document_files_created_at",
                             "idx_document_files_job_id",
                             "idx_document_files_norm_object_key",
+                            "idx_document_files_status_size",
+                            "idx_document_files_status_expires",
                         }
             self._rows = []
+            return
+        if normalized.startswith("select count(*) as table_count from information_schema.tables"):
+            table_name = str(params[0])
+            self._rows = [{"table_count": int(table_name in self.database.created_tables)}]
             return
         if normalized.startswith("select count(*) as column_count from information_schema.columns"):
             table_name, column_name = params
@@ -389,9 +401,37 @@ class _FakeMysqlCursor:
             pending = sum(1 for row in self.database.document_jobs.values() if row.get("status", "") == "")
             self._rows = [{"pending_count": pending}]
             return
+        if normalized == "select count(*) as pending_count from document_jobs where source_file_id is null":
+            pending = sum(1 for row in self.database.document_jobs.values() if row.get("source_file_id") is None)
+            self._rows = [{"pending_count": pending}]
+            return
+        if normalized == "select count(*) as pending_count from document_files where status = ''":
+            pending = sum(1 for row in self.database.document_files.values() if row.get("status", "") == "")
+            self._rows = [{"pending_count": pending}]
+            return
         if normalized == "select count(*) as pending_count from document_files where file_type = ''":
             pending = sum(1 for row in self.database.document_files.values() if row.get("file_type", "") == "")
             self._rows = [{"pending_count": pending}]
+            return
+        if normalized == "select job_id from document_jobs where archived in (0, 1) and status = '' limit 1":
+            matches = [
+                {"job_id": row["job_id"]}
+                for _, row in sorted(self.database.document_jobs.items())
+                if row.get("status", "") == ""
+            ]
+            self._rows = matches[:1]
+            return
+        if normalized in {
+            "select job_id from document_jobs where source_file_id is null limit 1",
+            "select job_id from document_jobs where source_file_id is null and job_id > %s limit 1",
+        }:
+            after_job_id = params[0] if params else None
+            matches = [
+                {"job_id": row["job_id"]}
+                for job_id, row in sorted(self.database.document_jobs.items())
+                if row.get("source_file_id") is None and (after_job_id is None or job_id > after_job_id)
+            ]
+            self._rows = matches[:1]
             return
         if normalized in {
             "select job_id, payload from document_jobs where archived in (0, 1) and status = '' order by job_id limit %s",
@@ -408,23 +448,53 @@ class _FakeMysqlCursor:
             ]
             self._rows = candidates[: int(limit)]
             return
+        if normalized in {
+            "select job_id, payload from document_jobs where source_file_id is null order by job_id limit %s",
+            "select job_id, payload from document_jobs where source_file_id is null and job_id > %s order by job_id limit %s",
+        }:
+            if " and job_id > %s " in normalized:
+                after_job_id, limit = params
+            else:
+                after_job_id, limit = None, params[0]
+            candidates = [
+                {"job_id": row["job_id"], "payload": row["payload"]}
+                for job_id, row in sorted(self.database.document_jobs.items())
+                if row.get("source_file_id") is None and (after_job_id is None or job_id > after_job_id)
+            ]
+            self._rows = candidates[: int(limit)]
+            return
         if normalized == (
-            "update document_jobs set status = %s, archived = %s, mineru_data_id = %s, mineru_batch_id = %s "
-            "where job_id = %s and status = ''"
+            "update document_jobs set status = %s, archived = %s, mineru_data_id = %s, mineru_batch_id = %s, "
+            "source_file_id = %s, cancellation_settlement_state = %s "
+            "where job_id = %s and (status = '' or source_file_id is null)"
         ):
-            status, archived, mineru_data_id, mineru_batch_id, job_id = params
+            status, archived, mineru_data_id, mineru_batch_id, source_file_id, settlement_state, job_id = params
             row = self.database.document_jobs.get(job_id)
-            if row is not None and row.get("status", "") == "":
+            if row is not None and (row.get("status", "") == "" or row.get("source_file_id") is None):
                 row.update(
                     status=status,
                     archived=archived,
                     mineru_data_id=mineru_data_id,
                     mineru_batch_id=mineru_batch_id,
+                    source_file_id=source_file_id,
+                    cancellation_settlement_state=settlement_state,
                 )
                 self.rowcount = 1
             else:
                 self.rowcount = 0
             self._rows = []
+            return
+        if normalized in {
+            "select file_id from document_files where status = '' limit 1",
+            "select file_id from document_files where status = '' and file_id > %s limit 1",
+        }:
+            after_file_id = params[0] if params else None
+            matches = [
+                {"file_id": row["file_id"]}
+                for file_id, row in sorted(self.database.document_files.items())
+                if row.get("status", "") == "" and (after_file_id is None or file_id > after_file_id)
+            ]
+            self._rows = matches[:1]
             return
         if normalized in {
             "select file_id from document_files where file_type = '' limit 1",
@@ -437,6 +507,21 @@ class _FakeMysqlCursor:
                 if row.get("file_type", "") == "" and (after_file_id is None or file_id > after_file_id)
             ]
             self._rows = matches[:1]
+            return
+        if normalized in {
+            "select file_id, payload from document_files where status = '' order by file_id limit %s",
+            "select file_id, payload from document_files where status = '' and file_id > %s order by file_id limit %s",
+        }:
+            if " and file_id > %s " in normalized:
+                after_file_id, limit = params
+            else:
+                after_file_id, limit = None, params[0]
+            candidates = [
+                {"file_id": row["file_id"], "payload": row["payload"]}
+                for file_id, row in sorted(self.database.document_files.items())
+                if row.get("status", "") == "" and (after_file_id is None or file_id > after_file_id)
+            ]
+            self._rows = candidates[: int(limit)]
             return
         if normalized in {
             "select file_id, payload from document_files where file_type = ''",
@@ -457,16 +542,21 @@ class _FakeMysqlCursor:
             self._rows = candidates[: int(limit)] if limit is not None else candidates
             return
         if normalized == (
-            "update document_files set job_id = %s, file_type = %s, normalized_object_key = %s "
-            "where file_id = %s and file_type = ''"
+            "update document_files set job_id = %s, file_type = %s, normalized_object_key = %s, "
+            "status = %s, size_bytes = %s, expires_at_utc_us = %s, has_deletion_claim = %s "
+            "where file_id = %s and (file_type = '' or status = '')"
         ):
-            job_id, file_type, normalized_key, file_id = params
+            job_id, file_type, normalized_key, status, size_bytes, expires_at_utc_us, has_deletion_claim, file_id = params
             row = self.database.document_files.get(file_id)
-            if row is not None and row.get("file_type", "") == "":
+            if row is not None and (row.get("file_type", "") == "" or row.get("status", "") == ""):
                 row.update(
                     job_id=job_id,
                     file_type=file_type,
                     normalized_object_key=normalized_key,
+                    status=status,
+                    size_bytes=size_bytes,
+                    expires_at_utc_us=expires_at_utc_us,
+                    has_deletion_claim=has_deletion_claim,
                 )
                 self.rowcount = 1
             else:
@@ -474,20 +564,105 @@ class _FakeMysqlCursor:
             self._rows = []
             return
         if normalized == (
-            "update document_files set job_id = %s, file_type = %s, normalized_object_key = %s "
+            "update document_files set job_id = %s, file_type = %s, normalized_object_key = %s, "
+            "status = %s, size_bytes = %s, expires_at_utc_us = %s, has_deletion_claim = %s "
             "where file_id = %s"
         ):
-            job_id, file_type, normalized_key, file_id = params
+            job_id, file_type, normalized_key, status, size_bytes, expires_at_utc_us, has_deletion_claim, file_id = params
             if file_id in self.database.document_files:
                 self.database.document_files[file_id].update(
                     job_id=job_id,
                     file_type=file_type,
                     normalized_object_key=normalized_key,
+                    status=status,
+                    size_bytes=size_bytes,
+                    expires_at_utc_us=expires_at_utc_us,
+                    has_deletion_claim=has_deletion_claim,
                 )
                 self.rowcount = 1
             else:
                 self.rowcount = 0
             self._rows = []
+            return
+        if normalized in {
+            "select publication_id from document_job_publications limit 1",
+            "select publication_id from document_job_publications where publication_id > %s limit 1",
+        }:
+            after_pub_id = params[0] if params else None
+            matches = [
+                {"publication_id": row["publication_id"]}
+                for pub_id, row in sorted(self.database.document_job_publications.items())
+                if after_pub_id is None or pub_id > after_pub_id
+            ]
+            self._rows = matches[:1]
+            return
+        if normalized in {
+            "select publication_id, protected_file_ids from document_job_publications order by publication_id limit %s",
+            "select publication_id, protected_file_ids from document_job_publications where publication_id > %s order by publication_id limit %s",
+        }:
+            if " where publication_id > %s " in normalized:
+                after_pub_id, limit = params
+            else:
+                after_pub_id, limit = None, params[0]
+            candidates = [
+                {"publication_id": row["publication_id"], "protected_file_ids": row["protected_file_ids"]}
+                for pub_id, row in sorted(self.database.document_job_publications.items())
+                if after_pub_id is None or pub_id > after_pub_id
+            ]
+            self._rows = candidates[: int(limit)]
+            return
+        if normalized in {
+            "select job_id, payload, cancellation_settlement_state from document_jobs where status = 'canceled' order by job_id limit %s",
+            "select job_id, payload, cancellation_settlement_state from document_jobs where status = 'canceled' and job_id > %s order by job_id limit %s",
+        }:
+            if " and job_id > %s " in normalized:
+                after_job_id, limit = params
+            else:
+                after_job_id, limit = None, params[0]
+            candidates = [
+                {
+                    "job_id": row["job_id"],
+                    "payload": row["payload"],
+                    "cancellation_settlement_state": row.get("cancellation_settlement_state"),
+                }
+                for job_id, row in sorted(self.database.document_jobs.items())
+                if row.get("status") == "canceled" and (after_job_id is None or job_id > after_job_id)
+            ]
+            self._rows = candidates[: int(limit)]
+            return
+        if normalized.startswith(
+            "select publication_id, file_id from document_job_publication_protected_files where publication_id in ("
+        ):
+            requested_pubs = set(params)
+            self._rows = [
+                {"publication_id": pub_id, "file_id": file_id}
+                for file_id, pub_id in sorted(self.database.document_job_publication_protected_files)
+                if pub_id in requested_pubs
+            ]
+            return
+        if normalized in {
+            "select distinct publication_id from document_job_publication_protected_files order by publication_id limit %s",
+            "select distinct publication_id from document_job_publication_protected_files where publication_id > %s order by publication_id limit %s",
+        }:
+            if " where publication_id > %s " in normalized:
+                after_pub_id, limit = params
+            else:
+                after_pub_id, limit = None, params[0]
+            distinct_pubs = sorted({pub_id for _, pub_id in self.database.document_job_publication_protected_files})
+            candidates = [
+                {"publication_id": pub_id}
+                for pub_id in distinct_pubs
+                if after_pub_id is None or pub_id > after_pub_id
+            ]
+            self._rows = candidates[: int(limit)]
+            return
+        if normalized.startswith("select publication_id from document_job_publications where publication_id in ("):
+            requested_pubs = set(params)
+            self._rows = [
+                {"publication_id": pub_id}
+                for pub_id in sorted(self.database.document_job_publications)
+                if pub_id in requested_pubs
+            ]
             return
         if normalized.startswith("update term_rules set normalized_term"):
             for row in self.database.term_rules.values():
@@ -691,6 +866,7 @@ class _FakeMysqlCursor:
                         payload=payload,
                         **dict(zip(
                             ("status", "archived", "mineru_data_id", "mineru_batch_id",
+                             "source_file_id", "cancellation_settlement_state",
                              "quality_status", "review_status", "delivery_status", "quality_summary_json",
                              "list_query_json", "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"),
                             state_values,
@@ -700,6 +876,7 @@ class _FakeMysqlCursor:
                 else:
                     (
                         payload, created_at, updated_at, job_id, file_type, normalized_object_key,
+                        status, size_bytes, expires_at_utc_us, has_deletion_claim,
                         projection, descriptor_key, receipt_key, record_id,
                     ) = params
                     getattr(self.database, table)[record_id].update(
@@ -709,6 +886,10 @@ class _FakeMysqlCursor:
                         job_id=job_id,
                         file_type=file_type,
                         normalized_object_key=normalized_object_key,
+                        status=status,
+                        size_bytes=size_bytes,
+                        expires_at_utc_us=expires_at_utc_us,
+                        has_deletion_claim=has_deletion_claim,
                         review_query_json=projection,
                         review_descriptor_key=descriptor_key,
                         review_receipt_key=receipt_key,
@@ -718,6 +899,7 @@ class _FakeMysqlCursor:
         if normalized.startswith("insert into document_files"):
             (
                 file_id, payload, created_at, updated_at, job_id, file_type, normalized_object_key,
+                status, size_bytes, expires_at_utc_us, has_deletion_claim,
                 projection, descriptor_key, receipt_key,
             ) = params
             if file_id in self.database.document_files and "on duplicate key" not in normalized:
@@ -730,10 +912,24 @@ class _FakeMysqlCursor:
                 "job_id": job_id,
                 "file_type": file_type,
                 "normalized_object_key": normalized_object_key,
+                "status": status,
+                "size_bytes": size_bytes,
+                "expires_at_utc_us": expires_at_utc_us,
+                "has_deletion_claim": has_deletion_claim,
                 "review_query_json": projection,
                 "review_descriptor_key": descriptor_key,
                 "review_receipt_key": receipt_key,
             }
+            self._rows = []
+            return
+        if normalized == (
+            "insert into document_job_publication_protected_files (file_id, publication_id) "
+            "values (%s, %s) on duplicate key update file_id = file_id"
+        ):
+            file_id, publication_id = str(params[0]), str(params[1])
+            existed = (file_id, publication_id) in self.database.document_job_publication_protected_files
+            self.database.document_job_publication_protected_files.add((file_id, publication_id))
+            self.rowcount = 0 if existed else 1
             self._rows = []
             return
         if normalized.startswith("insert into document_job_publications"):
@@ -1024,6 +1220,7 @@ class _FakeMysqlCursor:
                 "updated_at": updated_at,
                 **dict(zip(
                     ("status", "archived", "mineru_data_id", "mineru_batch_id",
+                     "source_file_id", "cancellation_settlement_state",
                      "quality_status", "review_status", "delivery_status", "quality_summary_json",
                      "list_query_json", "list_descriptor_key", "list_receipt_key", "list_table_snapshot_key"),
                     state_values,
@@ -1898,6 +2095,13 @@ class _FakeMysqlCursor:
             return
         raise AssertionError(f"未预期的 SQL: {sql}")
 
+    def executemany(self, sql: str, seq_of_params: Sequence[tuple[Any, ...]]) -> None:
+        total = 0
+        for item in seq_of_params:
+            self.execute(sql, item)
+            total += int(self.rowcount or 0)
+        self.rowcount = total
+
     def fetchone(self) -> dict[str, Any] | None:
         return self._rows[0] if self._rows else None
 
@@ -2046,6 +2250,7 @@ class PersistenceAdapterTests(TestCase):
                 "document_jobs",
                 "document_job_review_records",
                 "document_job_publications",
+                "document_job_publication_protected_files",
                 "document_job_callback_messages",
                 "document_job_translation_batches",
             },

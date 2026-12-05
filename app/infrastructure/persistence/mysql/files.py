@@ -52,9 +52,9 @@ class MysqlDocumentFileRepository:
         if create:
             query = (
                 "INSERT INTO document_files (file_id, payload, created_at, updated_at, "
-                "job_id, file_type, normalized_object_key, "
+                "job_id, file_type, normalized_object_key, status, size_bytes, expires_at_utc_us, has_deletion_claim, "
                 "review_query_json, review_descriptor_key, review_receipt_key) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             )
             params = (
                 record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(),
@@ -64,6 +64,7 @@ class MysqlDocumentFileRepository:
             query = (
                 "UPDATE document_files SET payload = %s, created_at = %s, updated_at = %s, "
                 "job_id = %s, file_type = %s, normalized_object_key = %s, "
+                "status = %s, size_bytes = %s, expires_at_utc_us = %s, has_deletion_claim = %s, "
                 "review_query_json = %s, review_descriptor_key = %s, review_receipt_key = %s WHERE file_id = %s"
             )
             params = (

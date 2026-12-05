@@ -135,10 +135,10 @@ class SqliteDocumentJobRepository:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "INSERT INTO document_jobs (job_id, payload, created_at, updated_at, "
-                "status, archived, mineru_data_id, mineru_batch_id, "
+                "status, archived, mineru_data_id, mineru_batch_id, source_file_id, cancellation_settlement_state, "
                 "quality_status, review_status, delivery_status, quality_summary_json, list_query_json, "
                 "list_descriptor_key, list_receipt_key, list_table_snapshot_key) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(),
                  *document_job_index_columns(record), *document_job_state_columns(record), *projection),
             )
@@ -166,6 +166,7 @@ class SqliteDocumentJobRepository:
         connection.execute(
             "UPDATE document_jobs SET payload = ?, created_at = ?, updated_at = ?, "
             "status = ?, archived = ?, mineru_data_id = ?, mineru_batch_id = ?, "
+            "source_file_id = ?, cancellation_settlement_state = ?, "
             "quality_status = ?, review_status = ?, delivery_status = ?, quality_summary_json = ?, list_query_json = ?, "
             "list_descriptor_key = ?, list_receipt_key = ?, list_table_snapshot_key = ? WHERE job_id = ?",
             (serialized, record.created_at.isoformat(), record.updated_at.isoformat(),
@@ -545,7 +546,8 @@ class SqliteDocumentJobRepository:
             validated = DocumentJobRecord.model_validate(updated)
             connection.execute(
                 "UPDATE document_jobs SET payload = ?, status = ?, archived = ?, "
-                "mineru_data_id = ?, mineru_batch_id = ?, quality_status = ?, review_status = ?, "
+                "mineru_data_id = ?, mineru_batch_id = ?, source_file_id = ?, cancellation_settlement_state = ?, "
+                "quality_status = ?, review_status = ?, "
                 "delivery_status = ?, quality_summary_json = ?, list_query_json = ?, "
                 "list_descriptor_key = ?, list_receipt_key = ?, list_table_snapshot_key = ? WHERE job_id = ?",
                 (serialized, *document_job_index_columns(validated),
@@ -730,6 +732,13 @@ class SqliteDocumentJobRepository:
             return record, created
 
     def _insert_publication(self, connection: Any, record: PublicationRecord) -> None:
+        if not isinstance(record.id, str) or not (0 < len(record.id) <= 128):
+            raise ValueError("publication_id 长度非法，无法写入发布保护映射表。")
+        protected_pairs: list[tuple[str, str]] = []
+        for file_id in dict.fromkeys(record.protected_file_ids):
+            if not isinstance(file_id, str) or not (0 < len(file_id) <= 128):
+                raise ValueError("protected_file_ids 包含长度非法的 file_id，无法写入发布保护映射表。")
+            protected_pairs.append((file_id, record.id))
         connection.execute(
             "INSERT INTO document_job_publications (publication_id, job_id, tenant_id, company_id, generation, "
             "source_file_id, result_file_id, result_sha256, request_id, published_at, protected_file_ids, payload) "
@@ -738,6 +747,13 @@ class SqliteDocumentJobRepository:
              record.source_file_id, record.result_file_id, record.result_sha256, record.request_id,
              record.published_at.isoformat(), json.dumps(record.protected_file_ids), self.backend.dump_payload(record)),
         )
+        if protected_pairs:
+            # 使用 ON CONFLICT DO NOTHING 而非 INSERT OR IGNORE，确保 NOT NULL 等非冲突违约立即报错。
+            connection.executemany(
+                "INSERT INTO document_job_publication_protected_files (file_id, publication_id) "
+                "VALUES (?, ?) ON CONFLICT(file_id, publication_id) DO NOTHING",
+                protected_pairs,
+            )
 
     def _insert_review(self, connection: Any, record: ReviewRecord) -> None:
         params = (record.id, record.job_id, record.tenant_id, record.company_id, record.sequence,

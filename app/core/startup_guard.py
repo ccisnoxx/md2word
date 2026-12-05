@@ -247,6 +247,7 @@ def build_sanitized_startup_config_summary(settings: Settings) -> dict[str, Any]
         "mysql_write_timeout_seconds": settings.jobs_mysql_write_timeout_seconds,
         "mysql_ssl_enabled": settings.jobs_mysql_ssl_enabled,
         "mysql_auto_schema_init": settings.jobs_mysql_auto_schema_init,
+        "mysql_indexed_reads_v2_enabled": settings.jobs_mysql_indexed_reads_v2_enabled,
         "jobs_access_mode": settings.jobs_access_mode,
         "jobs_ops_access_mode": settings.jobs_ops_access_mode,
         "jwt_secret_configured": bool(settings.auth_jwt_secret_key.strip()),

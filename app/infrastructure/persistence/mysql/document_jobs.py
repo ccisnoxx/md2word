@@ -135,10 +135,10 @@ class MysqlDocumentJobRepository:
             with connection.cursor() as cursor:
                 cursor.execute(
                     "INSERT INTO document_jobs (job_id, payload, created_at, updated_at, "
-                    "status, archived, mineru_data_id, mineru_batch_id, "
+                    "status, archived, mineru_data_id, mineru_batch_id, source_file_id, cancellation_settlement_state, "
                     "quality_status, review_status, delivery_status, quality_summary_json, list_query_json, "
                     "list_descriptor_key, list_receipt_key, list_table_snapshot_key) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (record.id, payload, record.created_at.isoformat(), record.updated_at.isoformat(),
                      *document_job_index_columns(record), *document_job_state_columns(record), *projection),
                 )
@@ -167,6 +167,7 @@ class MysqlDocumentJobRepository:
             cursor.execute(
                 "UPDATE document_jobs SET payload = %s, created_at = %s, updated_at = %s, "
                 "status = %s, archived = %s, mineru_data_id = %s, mineru_batch_id = %s, "
+                "source_file_id = %s, cancellation_settlement_state = %s, "
                 "quality_status = %s, review_status = %s, delivery_status = %s, quality_summary_json = %s, list_query_json = %s, "
                 "list_descriptor_key = %s, list_receipt_key = %s, list_table_snapshot_key = %s WHERE job_id = %s",
                 (serialized, record.created_at.isoformat(), record.updated_at.isoformat(),
@@ -560,7 +561,8 @@ class MysqlDocumentJobRepository:
             with connection.cursor() as cursor:
                 cursor.execute(
                     "UPDATE document_jobs SET payload = %s, status = %s, archived = %s, "
-                    "mineru_data_id = %s, mineru_batch_id = %s, quality_status = %s, review_status = %s, "
+                    "mineru_data_id = %s, mineru_batch_id = %s, source_file_id = %s, cancellation_settlement_state = %s, "
+                    "quality_status = %s, review_status = %s, "
                     "delivery_status = %s, quality_summary_json = %s, list_query_json = %s, "
                     "list_descriptor_key = %s, list_receipt_key = %s, list_table_snapshot_key = %s WHERE job_id = %s",
                     (serialized, *document_job_index_columns(validated),
@@ -756,6 +758,13 @@ class MysqlDocumentJobRepository:
             return record, created
 
     def _insert_publication(self, connection: Any, record: PublicationRecord) -> None:
+        if not isinstance(record.id, str) or not (0 < len(record.id) <= 128):
+            raise ValueError("publication_id 长度非法，无法写入发布保护映射表。")
+        protected_pairs: list[tuple[str, str]] = []
+        for file_id in dict.fromkeys(record.protected_file_ids):
+            if not isinstance(file_id, str) or not (0 < len(file_id) <= 128):
+                raise ValueError("protected_file_ids 包含长度非法的 file_id，无法写入发布保护映射表。")
+            protected_pairs.append((file_id, record.id))
         with connection.cursor() as cursor:
             cursor.execute(
                 "INSERT INTO document_job_publications (publication_id, job_id, tenant_id, company_id, generation, "
@@ -765,6 +774,13 @@ class MysqlDocumentJobRepository:
                  record.source_file_id, record.result_file_id, record.result_sha256, record.request_id,
                  record.published_at.isoformat(), json.dumps(record.protected_file_ids), self.backend.dump_payload(record)),
             )
+            if protected_pairs:
+                # 严禁使用 INSERT IGNORE，避免超长截断等非主键冲突错误被降级为警告导致静默丢保护。
+                cursor.executemany(
+                    "INSERT INTO document_job_publication_protected_files (file_id, publication_id) "
+                    "VALUES (%s, %s) ON DUPLICATE KEY UPDATE file_id = file_id",
+                    protected_pairs,
+                )
 
     def _insert_review(self, connection: Any, record: ReviewRecord) -> None:
         params = (record.id, record.job_id, record.tenant_id, record.company_id, record.sequence,

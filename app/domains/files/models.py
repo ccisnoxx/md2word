@@ -32,6 +32,8 @@ WORD_PREVIEW_FILE_TYPES = frozenset({"word_preview_pdf", "word_preview_page", "w
 
 
 DocumentFileStatus = Literal["pending_upload", "uploaded", "expired", "deleted"]
+# 与 DocumentFileStatus 严格闭合的活跃状态集合，供数据库覆盖索引聚合与到期过滤共用。
+ACTIVE_DOCUMENT_FILE_STATUSES: tuple[DocumentFileStatus, ...] = ("pending_upload", "uploaded", "expired")
 DocumentFileStorageProvider = Literal["local_file", "local_object", "s3"]
 DocumentFileArtifactLifecycle = Literal["staging", "registered", "expired", "deleting", "deleted"]
 

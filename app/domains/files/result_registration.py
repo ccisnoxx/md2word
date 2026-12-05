@@ -1,6 +1,6 @@
 """结果凭据、预览候选和文件生命周期的纯规则；在 adapter 文件锁内调用。"""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 from pathlib import PurePosixPath
@@ -20,6 +20,30 @@ REVIEW_SOURCE_FIELDS = (
 
 
 MAX_INDEXED_OBJECT_KEY_LENGTH = 768
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def normalize_expires_at_utc_us(value: datetime | str | None) -> int | None:
+    """将到期时间无精度损失地规范化为 UTC epoch 微秒整数；naive 时间按既有契约视作 UTC。"""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("expires_at 不能为空字符串。")
+        if raw.endswith(("Z", "z")):
+            raw = f"{raw[:-1]}+00:00"
+        dt = datetime.fromisoformat(raw)
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        raise ValueError("expires_at 必须为 datetime、ISO 字符串或 None。")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return (dt - _UTC_EPOCH) // timedelta(microseconds=1)
 
 
 def normalize_document_file_object_key(object_key: str) -> str:
@@ -99,8 +123,10 @@ def use_batch_protected_lookup(repository: Any) -> bool:
     )
 
 
-def document_file_index_columns(record: DocumentFileRecord) -> tuple[str | None, str, str]:
-    """返回 document_files 索引投影列：(job_id, file_type, normalized_object_key)。"""
+def document_file_index_columns(
+    record: DocumentFileRecord,
+) -> tuple[str | None, str, str, str, int, int | None, int]:
+    """返回 document_files 索引投影 7 元组：(job_id, file_type, normalized_object_key, status, size_bytes, expires_at_utc_us, has_deletion_claim)。"""
 
     normalized_key = normalize_document_file_object_key(record.object_key)
     if len(normalized_key) > MAX_INDEXED_OBJECT_KEY_LENGTH:
@@ -111,6 +137,10 @@ def document_file_index_columns(record: DocumentFileRecord) -> tuple[str | None,
         record.job_id,
         record.file_type,
         normalized_key,
+        record.status,
+        int(record.size_bytes),
+        normalize_expires_at_utc_us(record.expires_at),
+        int(record.deletion_claim is not None),
     )
 
 
